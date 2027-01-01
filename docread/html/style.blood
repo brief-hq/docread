@@ -1,0 +1,1202 @@
+/// The parts of CSS that decide whether text can be seen, and whether it is bold, italic or kept as typed.
+namespace docread.html
+
+/// How the text of an element looks.
+@derive(Copy)
+struct Look {
+    /// Why nobody sees it, whatever its children say.
+    why: Option<docread.model.Why> = .None
+    /// `visibility: hidden`, which children can undo.
+    unseen: bool = false
+    /// In CSS pixels.
+    size: f64 = 16.0
+    ink: Option<u32> = .Some(0)
+    /// What is behind the text, when that is one known colour.
+    paper: Option<u32> = .Some(0xFFFFFF)
+    bold: bool = false
+    italic: bool = false
+    /// `FLOW`, `LINES` or `CODE`.
+    pre: u8 = 0
+    heading: u8 = 0
+    /// The number of the link it is in, from 1.
+    link: u64 = 0
+    /// How far it is from where it would be without offsets, in pixels to the right and down.
+    x: f64 = 0.0
+    y: f64 = 0.0
+    /// `text-indent`, which children take over.
+    indent: f64 = 0.0
+    /// Its children share its room.
+    flex: bool = false
+    /// The custom properties that hold here: a place in `Styles.scopes`, from 1.
+    vars: u64 = 0
+}
+
+/// Text smaller than this many CSS pixels can't be read.
+const TINY: f64 = 3.0
+/// Further out than this, a box is not on the page.
+const AWAY: f64 = -900.0
+/// The same for rows of pictures that are moved along, and to the right, where a page can be wide.
+const FAR: f64 = 9_000.0
+/// The width of the window that media queries ask about.
+const WINDOW: f64 = 1280.0
+
+fn Look.hidden(l: Look) -> Option<docread.model.Why> {
+    if l.why is .Some(_) { return l.why }
+    if l.unseen { return .Some(.Invisible) }
+    if l.size < TINY { return .Some(.Tiny) }
+    if l.x + l.indent < AWAY || l.x + l.indent > FAR || l.y < AWAY { return .Some(.OffPage) }
+    if l.ink is .Some(a) { if l.paper is .Some(b) { if docread.opc.near(a, b) { return .Some(.Faint) } } }
+    .None
+}
+
+/// One declaration, as far as it matters here.
+@derive(Copy)
+enum Change {
+    Display { gone: bool, block: bool, flex: bool }
+    Unseen { on: bool }
+    /// In pixels, or a share of the size around it.
+    Size { value: f64, share: bool }
+    Ink { rgb: Option<u32> }
+    Paper { rgb: Option<u32> }
+    /// One of the things below.
+    Is { what: u32, on: bool }
+    Bold { on: bool }
+    Italic { on: bool }
+    /// `white-space`
+    Space { kept: bool, wraps: bool }
+    /// A length in pixels, for one of the places in `Sum.sizes`.
+    Length { of: u64, value: f64 }
+    /// Taken out of the flow.
+    Afloat { on: bool, placed: bool, fixed: bool }
+    /// A custom property: its number and its value in `Styles.texts`.
+    Custom { name: u64, text: u64 }
+    /// A declaration with `var()`, in `Styles.texts`.
+    Later { text: u64 }
+}
+
+/// For `Change.Is`. First, reasons why nothing of it is drawn.
+const BY_OPACITY: u32 = 1
+const BY_FILTER: u32 = 2
+const BY_COLOUR: u32 = 4
+const BY_PATH: u32 = 8
+/// This one needs a position.
+const BY_CLIP: u32 = 16
+const ANY_REASON: u32 = 31
+/// A shadow or an outline shows text in any colour.
+const SHADOW: u32 = 32
+/// What does not fit is not shown.
+const CLIPPED: u32 = 64
+/// Takes the room that is left.
+const GROWS: u32 = 128
+const SHRUNK: u32 = 256
+
+/// Places in `Sum.sizes`. Of the first four, any size may be unknown; the others are 0 then.
+const WIDTH: u64 = 0
+const HEIGHT: u64 = 1
+const MAX_WIDTH: u64 = 2
+const MAX_HEIGHT: u64 = 3
+const MIN_WIDTH: u64 = 4
+const MIN_HEIGHT: u64 = 5
+const TOP: u64 = 6
+const RIGHT: u64 = 7
+const BOTTOM: u64 = 8
+const LEFT: u64 = 9
+/// And the other three sides after it, as for the next.
+const MARGIN: u64 = 10
+const PADDING_LEFT: u64 = 14
+const MOVE_X: u64 = 15
+const MOVE_Y: u64 = 16
+/// Left, as a share of what it is in.
+const LEFT_SHARE: u64 = 17
+const INDENT: u64 = 18
+const INDENT_SHARE: u64 = 19
+/// The place for each property, as the character that is so far after a `0`.
+priv const LENGTHS: str = " width:0 height:1 max-width:2 max-height:3 min-width:4 min-height:5 top:6 right:7 bottom:8 left:9 margin-top:: margin-right:; margin-left:= margin-inline-start:= padding-left:> text-indent:B "
+const WIDE: f64 = 1_000_000.0
+
+@derive(Copy)
+struct Said { change: Change, important: bool }
+
+/// Part of a selector: what one element has to be.
+struct Compound {
+    tag: str
+    id: str
+    classes: Vec<str>
+    tests: Vec<Test>
+    /// Where the next part to the right is: inside it (a blank), its child (`>`), right after it (`+`) or after it (`~`).
+    sign: u8
+}
+
+enum Test {
+    /// Has an attribute, and if `sign` is not 0, with this value: `=`, or what stands before the equals sign.
+    Attr { name: str, sign: u8, value: str }
+    /// Number `step * n + first` of the children around it.
+    Child { step: i64, first: i64 }
+    Last
+    /// Is one of these, or none of them.
+    Any { of: Vec<Compound>, not: bool }
+}
+
+struct Rule {
+    /// From the element itself outwards.
+    parts: Vec<Compound>
+    weight: u64
+    /// Its declarations are `Styles.said[from..to]`.
+    from: u64
+    to: u64
+    /// The selector asks for more than this reader knows, so the rule may not hold.
+    maybe: bool
+    /// How deep in brackets this is.
+    inside: u64 = 0
+}
+
+/// What is known of an element when rules look at it.
+@derive(Copy)
+struct Element {
+    tag: Span
+    id: Span
+    class: Span
+    /// Its number among the children around it, from 1.
+    number: u32 = 0
+    /// The element before it there: a place in `Styles.past`, from 1.
+    before: u64 = 0
+}
+
+/// The tag whose name is at `at`.
+struct Tag { at: u64, t: Tokens }
+
+struct Styles {
+    rules: Vec<Rule>
+    said: Vec<Said>
+    /// Rules by what their element must have: `.class`, `#id`, `tag`, `[attribute` or `*`.
+    index: Map<str, Vec<u64>>
+    /// Steps left. Hostile pages could ask for rules times elements. At 0, text that should be hidden may count as shown.
+    work: u64
+    /// Whether rules look at attributes or at elements side by side.
+    attrs: bool
+    beside: bool
+    /// Elements so far, if `beside`.
+    past: Vec<Element>
+    /// The last tag whose attributes a rule asked for.
+    tag: Tag
+    /// Numbers of custom properties, and whether something asks for them.
+    names: Map<str, u64>
+    used: Vec<bool>
+    texts: Vec<str>
+    /// A custom property that holds: the one before it, its number and its text.
+    scopes: Vec<(u64, u64, u64)>
+    /// Whether anything on the page has a picture or a colour behind it.
+    painted: bool
+}
+
+fn Styles.new(work: u64) -> Styles {
+    Styles {
+        rules: [], said: [], index: Map.new(), work, attrs: false, beside: false, past: [], tag: Tag { at: 0, t: Tokens { at: 0, attrs: [], xml: false } },
+        names: Map.new(), used: [], texts: [], scopes: [], painted: false,
+    }
+}
+
+const MAX_RULES: u64 = 100_000
+/// Selectors with more parts, or with more of them inside one another, are left out.
+const MAX_PARTS: u64 = 50
+const MAX_INSIDE: u64 = 4
+/// Classes of one element that count.
+priv const MAX_CLASSES: u64 = 200
+
+/// Adds the rules of a style sheet.
+fn Styles.add(mut st: Styles, css: [u8]) {
+    let s = without_comments(css)
+    let i: u64 = 0
+    let first: u64 = 0
+    // Open at-rules.
+    let inside: u64 = 0
+    while i < s.len() && st.rules.len() < MAX_RULES {
+        let c = s[i]
+        if c == '"' || c == '\'' { i = after_quote(s, i) }
+        else if c == '(' || c == '[' { i = closing(s, i) }
+        else if c == '{' {
+            let head = std.bytes.trim_ascii(s.view_of()[first..i])
+            if head.len > 0 && head[0] == '@' {
+                // The rules inside come next.
+                if enters(head) {
+                    inside += 1
+                    i += 1
+                } else { i = block_end(s, i) }
+            } else {
+                let end = block_end(s, i)
+                st.add_rule(head, s.view_of()[i + 1..std.num.max(end - 1, i + 1)])
+                i = end
+            }
+            first = i
+        } else {
+            i += 1
+            // Anywhere else these two spoil the rule they are in.
+            if c == '}' && inside > 0 {
+                inside -= 1
+                first = i
+            }
+            if c == ';' && s[first] == '@' || is_blank(c) && first + 1 == i { first = i }
+        }
+    }
+}
+
+/// Without comments and the marks that hid style sheets from the first browsers.
+fn without_comments(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    // What is not in `out` yet.
+    let from: u64 = 0
+    while i < s.len {
+        let c = s[i]
+        if c == '"' || c == '\'' {
+            i = after_quote(s, i)
+            continue
+        }
+        let size: u64 = if c == '/' && has_at(s, i, "/*") { std.bytes.find(s, i + 2, s.len, "*/") + 2 - i } else if c == '<' && has_at(s, i, "<!--") { 4 } else if c == '-' && has_at(s, i, "-->") { 3 } else { 0 }
+        if size > 0 {
+            out.push_bytes(s[from..i])
+            from = std.num.min(i + size, s.len)
+        }
+        i += std.num.max(size, 1)
+    }
+    out.push_bytes(s[from..])
+    out
+}
+
+priv fn after_quote(s: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len && s[i] != s[at] && s[i] != '\n' { i += if s[i] == '\\' { 2 } else { 1 } }
+    std.num.min(i + 1, s.len)
+}
+
+/// The end of the block whose `{` is at `at`.
+priv fn block_end(s: [u8], at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < s.len {
+        let c = s[i]
+        if c == '"' || c == '\'' {
+            i = after_quote(s, i)
+            continue
+        }
+        i += 1
+        if c == '{' { depth += 1 }
+        if c == '}' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    s.len
+}
+
+/// Whether the rules inside an at-rule hold on a screen.
+priv fn enters(head: [u8]) -> bool {
+    if has_at(head, 0, "@media") { return holds(head[6..]) }
+    has_at(head, 0, "@supports") || has_at(head, 0, "@layer") || has_at(head, 0, "@scope")
+}
+
+/// Whether a media query holds in a wide window with light colours.
+fn holds(query: [u8]) -> bool {
+    let q = std.text.ascii_lower_str(std.text.from_utf8_lossy(query))
+    for part in q.split(",") {
+        let p = part.trim()
+        let not = p.starts_with("not ")
+        let ok = !(p.contains("print") || p.contains("speech") || p.contains("dark") || p.contains("portrait") || p.contains("forced-colors: active"))
+        if ok { if size_after(p, "max-width") is .Some(w) { ok = w >= WINDOW } }
+        if ok { if size_after(p, "min-width") is .Some(w) { ok = w <= WINDOW } }
+        if ok && p.contains("width <") { ok = false }
+        if ok != not { return true }
+    }
+    false
+}
+
+priv fn size_after(p: str, name: str) -> Option<f64> {
+    let at = std.bytes.find(p, 0, p.len(), name) + name.len()
+    if at >= p.len() { return .None }
+    let d: [u8] = p
+    let i = at
+    while i < d.len && (d[i] == ':' || d[i] == ' ') { i += 1 }
+    let .Some(v) = measure(d[i..]) else { return .None }
+    .Some(if v.1 == EM { v.0 * 16.0 } else { v.0 })
+}
+
+priv fn Styles.add_rule(mut st: Styles, head: [u8], body: [u8]) {
+    let from = st.said.len()
+    let list: Vec<Said> = []
+    st.declarations(body, mut list)
+    if list.is_empty() { return }
+    for x in list { st.said.push(x) }
+    if paints(list) { st.painted = true }
+    for part in listed(head) {
+        let rule = Rule { parts: [], weight: 0, from, to: st.said.len(), maybe: false }
+        if st.read_selector(part, mut rule) && st.rules.len() < MAX_RULES {
+            let p = rule.parts[0]
+            let key = if p.id != "" { "#${p.id}" } else if p.classes.len() > 0 { ".${p.classes[0]}" } else if p.tag != "" { p.tag.clone() } else { "*" }
+            if key == "*" { for t in p.tests { if t is .Attr { name, sign, value } { key = "[$name" } } }
+            let list = st.index.remove(key) ?? []
+            list.push(st.rules.len())
+            st.index.insert(key, list)
+            st.rules.push(move rule)
+        }
+    }
+}
+
+/// Whether one of these puts a picture or a colour behind something.
+fn paints(list: [Said]) -> bool {
+    for x in list { if x.change is .Paper { rgb } { if !docread.opc.near(rgb ?? 0, 0xFFFFFF) { return true } } }
+    false
+}
+
+/// What stands between commas outside of brackets.
+priv fn listed(s: [u8]) -> Vec<[u8]> from { s } {
+    let out: Vec<[u8]> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= s.len {
+        if i == s.len || s[i] == ',' {
+            out.push(std.bytes.trim_ascii(s[start..i]))
+            start = i + 1
+        }
+        i = if i < s.len && (s[i] == '(' || s[i] == '[') { closing(s, i) } else { i + 1 }
+    }
+    out
+}
+
+priv fn is_name(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c >= 128 || c == '\\' }
+
+priv fn anything() -> Compound { Compound { tag: "", id: "", classes: [], tests: [], sign: ' ' } }
+
+/// Reads a selector. False if it never holds for an element as it is first shown.
+priv fn Styles.read_selector(mut st: Styles, s: [u8], mut rule: Rule) -> bool {
+    let parts: Vec<Compound> = []
+    let i: u64 = 0
+    while i < s.len {
+        let c = anything()
+        if !st.read_compound(s, mut i, mut c, mut rule) { return false }
+        while i < s.len && !is_name(s[i]) && s[i] != '*' && s[i] != '.' && s[i] != '#' && s[i] != ':' && s[i] != '[' {
+            if !is_blank(s[i]) { c.sign = s[i] }
+            i += 1
+        }
+        if c.sign == '+' || c.sign == '~' { st.beside = true }
+        parts.push(move c)
+    }
+    if parts.is_empty() || parts.len() > MAX_PARTS { return false }
+    while parts.len() > 0 { rule.parts.push(parts.pop() catch { _ => return false }) }
+    true
+}
+
+/// Reads the part of a selector at `i`, up to a blank or a sign.
+priv fn Styles.read_compound(mut st: Styles, s: [u8], mut i: u64, mut p: Compound, mut rule: Rule) -> bool {
+    while i < s.len {
+        let c = s[i]
+        if c == '*' {
+            i += 1
+            continue
+        }
+        if c == '[' {
+            let end = closing(s, i)
+            if read_attr(s[i + 1..std.num.max(end - 1, i + 1)]) is .Some(t) { p.tests.push(t) } else { rule.maybe = true }
+            st.attrs = true
+            rule.weight += 1_000
+            i = end
+            continue
+        }
+        let from = if c == '.' || c == '#' || c == ':' { i + 1 } else { i }
+        let to = from
+        while to < s.len && is_name(s[to]) { to += if s[to] == '\\' { 2 } else { 1 } }
+        to = std.num.min(to, s.len)
+        // Two colons start a part of an element, such as its first line.
+        if to == from { return c != ':' && c != '.' && c != '#' && i > 0 }
+        let name = plain_name(s[from..to])
+        i = to
+        if c == ':' {
+            let inner = s[to..to]
+            if to < s.len && s[to] == '(' {
+                i = closing(s, to)
+                inner = s[to + 1..std.num.max(i - 1, to + 1)]
+            }
+            if !st.read_pseudo(std.text.ascii_lower_str(name), inner, mut p, mut rule) { return false }
+        } else if c == '.' {
+            p.classes.push(name)
+            rule.weight += 1_000
+        } else if c == '#' {
+            p.id = name
+            rule.weight += 1_000_000
+        } else {
+            p.tag = std.text.ascii_lower_str(name)
+            rule.weight += 1
+        }
+    }
+    true
+}
+
+/// Reads what stands after a colon. False if it does not hold for an element as it is first shown.
+priv fn Styles.read_pseudo(mut st: Styles, name: str, inner: [u8], mut p: Compound, mut rule: Rule) -> bool {
+    if name.starts_with("hover") || name.starts_with("focus") || name.starts_with("active") || name == "visited" || name == "target" || name == "checked" || name == "disabled" { return false }
+    // One of the pseudo-elements with a single colon.
+    if name == "before" || name == "after" || name.starts_with("first-l") && name != "first-line" || name.starts_with("-") { return false }
+    if name == "link" { return true }
+    rule.weight += if name == "where" || name == "is" || name == "not" { 0 } else { 1_000 }
+    match name {
+        "root" => { p.tag = "html" }
+        "first-child" => p.tests.push(.Child { step: 0, first: 1 }),
+        "last-child" => p.tests.push(.Last),
+        "nth-child" => if read_steps(inner) is .Some(t) { p.tests.push(t) } else { rule.maybe = true },
+        "is" | "where" | "not" => {
+            if rule.inside == MAX_INSIDE { return false }
+            let of: Vec<Compound> = []
+            let most: u64 = 0
+            for s in listed(inner) {
+                let c = anything()
+                let own = Rule { parts: [], weight: 0, from: 0, to: 0, maybe: false, inside: rule.inside + 1 }
+                let i: u64 = 0
+                if !st.read_compound(s, mut i, mut c, mut own) && i == s.len { continue }
+                // More than one element is too much for here.
+                if own.maybe || i < s.len { rule.maybe = true }
+                most = std.num.max(most, own.weight)
+                of.push(move c)
+            }
+            if name != "where" { rule.weight += most }
+            if of.is_empty() { return name == "not" }
+            p.tests.push(.Any { of, not: name == "not" })
+        }
+        _ => { rule.maybe = true }
+    }
+    true
+}
+
+/// Reads what stands in square brackets.
+priv fn read_attr(s: [u8]) -> Option<Test> {
+    let i: u64 = 0
+    while i < s.len && is_name(s[i]) { i += 1 }
+    let name = std.text.ascii_lower_str(text_of(s[0..i]))
+    let rest = std.bytes.trim_ascii(s[i..])
+    if name == "" { return .None }
+    if rest.len == 0 { return .Some(.Attr { name, sign: 0, value: "" }) }
+    let at: u64 = if rest[0] == '=' { 1 } else { 2 }
+    if rest.len < at || rest[at - 1] != '=' { return .None }
+    let value = std.bytes.trim_ascii(rest[at..])
+    if value.len > 1 && (value[0] == '"' || value[0] == '\'') {
+        // What follows may be a letter for upper and lower case.
+        if value[value.len - 1] != value[0] { return .None }
+        value = value[1..value.len - 1]
+    }
+    .Some(.Attr { name, sign: rest[0], value: plain_name(value) })
+}
+
+/// Reads `odd`, `3` or `2n+1`.
+priv fn read_steps(s: [u8]) -> Option<Test> {
+    let t = std.text.ascii_lower_str(text_of(s)).replace(" ", "")
+    if t == "odd" { return .Some(.Child { step: 2, first: 1 }) }
+    if t == "even" { return .Some(.Child { step: 2, first: 0 }) }
+    let n = std.bytes.find_byte(t, 0, t.len(), 'n')
+    let number = whole_number(if n < t.len() { t[n + 1..] } else { t }, 0)
+    let step = whole_number(if n < t.len() { t[..n] } else { "0" }, 1)
+    if number is .Some(first) { if step is .Some(k) { return .Some(.Child { step: k, first }) } }
+    .None
+}
+
+/// A whole number with or without a sign. If there are no digits, it is `bare`.
+priv fn whole_number(t: str, bare: i64) -> Option<i64> {
+    let minus = t.starts_with("-")
+    let digits = if minus || t.starts_with("+") { t[1..] } else { t }
+    let n = if digits == "" { bare } else {
+        let .Some(v) = measure(digits) else { return .None }
+        if v.1 != PX || v.0 > 1_000_000.0 { return .None }
+        v.0.to_i64()
+    }
+    .Some(if minus { -n } else { n })
+}
+
+priv fn plain_name(s: [u8]) -> str {
+    let out: Vec<u8> = []
+    for c in s { if c != '\\' { out.push(c) } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// After the bracket that closes the one at `at`.
+priv fn closing(s: [u8], at: u64) -> u64 {
+    let depth: u64 = 0
+    for i in at..s.len {
+        if s[i] == '(' || s[i] == '[' { depth += 1 }
+        if s[i] == ')' || s[i] == ']' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    s.len
+}
+
+/// Reads `name: value; ...`, without comments.
+fn Styles.declarations(mut st: Styles, s: [u8], mut out: Vec<Said>) {
+    let i: u64 = 0
+    while i < s.len {
+        let end = i
+        while end < s.len && s[end] != ';' {
+            end = if s[end] == '"' || s[end] == '\'' { after_quote(s, end) } else if s[end] == '(' { closing(s, end) } else { end + 1 }
+        }
+        let colon = std.bytes.find_byte(s, i, end, ':')
+        if colon < end {
+            let value = std.bytes.trim_ascii(s[colon + 1..end])
+            let important = false
+            let mark = std.bytes.rfind_byte(value, '!') ?? value.len
+            if mark < value.len && is_word(std.bytes.trim_ascii(value[mark + 1..]), "important") {
+                important = true
+                value = std.bytes.trim_ascii(value[0..mark])
+            }
+            st.declare(std.bytes.trim_ascii(s[i..colon]), value, important, mut out)
+        }
+        i = end + 1
+    }
+}
+
+priv fn is_word(v: [u8], word: str) -> bool { v.len == word.len() && has_at(v, 0, word) }
+
+/// Whether `v` has `word` between blanks or brackets.
+priv fn has_word(v: [u8], word: str) -> bool {
+    let i: u64 = 0
+    while i < v.len {
+        if has_at(v, i, word) && (i == 0 || !is_name(v[i - 1])) && (i + word.len() == v.len || !is_name(v[i + word.len()])) { return true }
+        i += 1
+    }
+    false
+}
+
+/// The number of a custom property. `asked` if something uses it.
+priv fn Styles.name(mut st: Styles, name: [u8], asked: bool) -> u64 {
+    let key = text_of(name)
+    let n = st.names.get(key) ?? st.used.len()
+    if n == st.used.len() {
+        st.used.push(false)
+        st.names.insert(key, n)
+    }
+    if asked { st.used[n] = true }
+    n
+}
+
+priv fn Styles.declare(mut st: Styles, name: [u8], v: [u8], important: bool, mut out: Vec<Said>) {
+    let was = out.len()
+    let var = std.bytes.find(v, 0, v.len, "var(") < v.len
+    let custom = name.starts_with(b"--")
+    if !custom && !declare(name, v, important, mut out) || !custom && !var || v.len > MAX_VALUE { return }
+    out.truncate(was)
+    // What it asks for.
+    let i = std.bytes.find(v, 0, v.len, "var(")
+    while i < v.len {
+        let _ = st.name(var_name(v, i), true)
+        i = std.bytes.find(v, i + 4, v.len, "var(")
+    }
+    out.push(Said { change: if custom { Change.Custom { name: st.name(name, false), text: st.texts.len() } } else { Change.Later { text: st.texts.len() } }, important })
+    st.texts.push(if custom { text_of(v) } else { "${text_of(name)}:${text_of(v)}" })
+}
+
+/// Longer values are not followed through `var()`.
+const MAX_VALUE: u64 = 1_000
+
+/// The name in the `var(` at `i`.
+priv fn var_name(v: [u8], i: u64) -> [u8] from { v } {
+    let from = i + 4
+    while from < v.len && is_blank(v[from]) { from += 1 }
+    let to = from
+    while to < v.len && is_name(v[to]) { to += 1 }
+    v[from..to]
+}
+
+/// `v` with the values for its `var()`, as they are at `scope`. One that is not known stays.
+priv fn Styles.filled(mut st: Styles, v: [u8], scope: u64, depth: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Values can ask for one another many times over.
+    st.work -= std.num.min(st.work, 32 + v.len)
+    let i: u64 = 0
+    while i < v.len && st.work > 0 {
+        let at = std.bytes.find(v, i, v.len, "var(")
+        out.push_bytes(v[i..at])
+        if at == v.len { break }
+        i = closing(v, at)
+        let name = var_name(v, at)
+        let n = st.name(name, true)
+        let k = scope
+        while k > 0 && st.scopes[k - 1].1 != n {
+            k = st.scopes[k - 1].0
+            st.work -= std.num.min(st.work, 1)
+        }
+        let comma = std.bytes.find_byte(v, at, i, ',')
+        let value = if k > 0 { st.texts[st.scopes[k - 1].2].clone() } else if comma < i { text_of(v[comma + 1..i - 1]) } else { "" }
+        if depth > 8 || out.len() > MAX_VALUE || k == 0 && comma == i { out.push_bytes(v[at..i]) } else { out.push_bytes(st.filled(std.bytes.trim_ascii(value), scope, depth + 1)) }
+    }
+    out
+}
+
+/// Adds what a declaration changes. False if it is none that matters.
+priv fn declare(name: [u8], v: [u8], important: bool, mut out: Vec<Said>) -> bool {
+    if name.len < 3 || name.len > 24 || v.len == 0 { return false }
+    let add = Adder { out: [] }
+    let key = std.text.ascii_lower_str(text_of(name))
+    if entry(LENGTHS, key) is .Some(i) { add.length((LENGTHS.byte(i) - '0').to_u64(), v) } else { match key {
+        "display" => add.push(.Display { gone: is_word(v, "none"), block: is_word(v, "block") || is_word(v, "flex") || is_word(v, "grid") || is_word(v, "table") || is_word(v, "list-item"), flex: has_word(v, "flex") || has_word(v, "inline-flex") }),
+        "visibility" => add.push(.Unseen { on: is_word(v, "hidden") || is_word(v, "collapse") }),
+        "content-visibility" => if is_word(v, "hidden") { add.push(.Display { gone: true, block: false, flex: false }) },
+        "opacity" => add.push(.Is { what: BY_OPACITY, on: is_none(measure(v)) }),
+        "filter" => add.push(.Is { what: BY_FILTER, on: has_at(v, 0, "opacity(") && is_none(measure(within(v))) }),
+        "color" | "-webkit-text-fill-color" => if !is_word(v, "inherit") && !is_word(v, "currentcolor") {
+            let c = colour(v)
+            add.push(.Is { what: BY_COLOUR, on: c is .Clear })
+            if !(c is .Clear) { add.push(.Ink { rgb: if c is .Plain { rgb, thin } { .Some(rgb) } else { .None } }) }
+        },
+        "background" | "background-color" | "background-image" => if paper(v) is .Some(c) { add.push(c) },
+        // Letters can be cut out of a picture.
+        "background-clip" | "-webkit-background-clip" => if is_word(v, "text") { add.push(.Is { what: SHADOW, on: true }) },
+        "text-shadow" | "-webkit-text-stroke" => if !is_word(v, "none") { add.push(.Is { what: SHADOW, on: true }) },
+        "font-size" => if size(v) is .Some(c) { add.push(c) },
+        "font" => if font_size(v) is .Some(c) { add.push(c) },
+        "font-weight" => add.push(.Bold { on: has_at(v, 0, "bold") || v[0] >= '6' && v[0] <= '9' }),
+        "font-style" => add.push(.Italic { on: is_word(v, "italic") || is_word(v, "oblique") }),
+        "white-space" => add.push(.Space { kept: has_at(v, 0, "pre") || is_word(v, "break-spaces"), wraps: !is_word(v, "nowrap") }),
+        "flex" | "flex-grow" => add.push(.Is { what: GROWS, on: v[0] >= '1' && v[0] <= '9' || is_word(v, "auto") }),
+        "overflow" | "overflow-x" | "overflow-y" => add.push(.Is { what: CLIPPED, on: !has_word(v, "visible") }),
+        "position" => add.push(.Afloat { on: is_word(v, "absolute") || is_word(v, "fixed"), placed: !is_word(v, "static"), fixed: is_word(v, "fixed") }),
+        "inset" => add.sides(TOP, v),
+        "margin" => add.sides(MARGIN, v),
+        "padding" => add.length(PADDING_LEFT, v[std.num.min((std.bytes.rfind_byte(v, ' ') ?? v.len) + 1, v.len) % v.len..]),
+        "clip" => add.push(.Is { what: BY_CLIP, on: is_cut(v) }),
+        "clip-path" => add.push(.Is { what: BY_PATH, on: is_cut(v) }),
+        "transform" => {
+            add.push(.Is { what: SHRUNK, on: false })
+            add.length(MOVE_X, "0")
+            add.length(MOVE_Y, "0")
+            let i: u64 = 0
+            while i < v.len {
+                let open = std.bytes.find_byte(v, i, v.len, '(')
+                let end = if open < v.len { closing(v, open) } else { v.len }
+                add.transform(std.bytes.trim_ascii(v[i..open]), v[std.num.min(open + 1, v.len)..std.num.max(end - 1, std.num.min(open + 1, v.len))])
+                i = end
+            }
+        }
+        "scale" | "translate" => add.transform(name, v),
+        _ => return false,
+    } }
+    for change in add.out { out.push(Said { change, important }) }
+    true
+}
+
+struct Adder { out: Vec<Change> }
+
+priv fn Adder.push(mut a: Adder, c: Change) { a.out.push(c) }
+
+priv fn Adder.length(mut a: Adder, of: u64, v: [u8]) {
+    let m = measure(v)
+    a.push(.Length { of, value: pixels(m) ?? (if of <= MAX_HEIGHT { WIDE } else { 0.0 }) })
+    if of == LEFT || of == INDENT { a.push(.Length { of: if of == LEFT { LEFT_SHARE } else { INDENT_SHARE }, value: if m is .Some(x) && x.1 == SHARE { x.0 } else { 0.0 } }) }
+}
+
+/// One to four lengths, from the top clockwise.
+priv fn Adder.sides(mut a: Adder, first: u64, v: [u8]) {
+    let n = four(v)
+    for k in 0u64..4 { a.out.push(.Length { of: first + k, value: pixels(n[k]) ?? 0.0 }) }
+}
+
+priv fn Adder.transform(mut a: Adder, name: [u8], v: [u8]) {
+    let n = lengths(v)
+    if n.is_empty() { return }
+    if has_at(name, 0, "scale") && !is_word(name, "scalez") && (is_none(n[0]) || n.len() > 1 && is_none(n[1])) { a.push(.Is { what: SHRUNK, on: true }) }
+    if !has_at(name, 0, "translate") || is_word(name, "translatez") { return }
+    let down = is_word(name, "translatey")
+    if !down { a.out.push(.Length { of: MOVE_X, value: pixels(n[0]) ?? 0.0 }) }
+    if down || n.len() > 1 { a.out.push(.Length { of: MOVE_Y, value: pixels(n[if down { 0 } else { 1 }]) ?? 0.0 }) }
+}
+
+/// What is between the first bracket and the last.
+priv fn within(v: [u8]) -> [u8] from { v } {
+    let from = std.num.min(std.bytes.find_byte(v, 0, v.len, '(') + 1, v.len)
+    v[from..std.num.max(std.bytes.rfind_byte(v, ')') ?? v.len, from)]
+}
+
+/// The end of the word at `i` in a list with blanks or commas.
+priv fn word_end(v: [u8], i: u64) -> u64 {
+    let end = i
+    while end < v.len && !is_blank(v[end]) && v[end] != ',' { end = if v[end] == '(' { closing(v, end) } else { end + 1 } }
+    end
+}
+
+/// The lengths in a list with blanks or commas. What is none is `.None`.
+priv fn lengths(v: [u8]) -> Vec<Option<(f64, u8)>> {
+    let out: Vec<Option<(f64, u8)>> = []
+    let i: u64 = 0
+    while i < v.len {
+        let end = word_end(v, i)
+        if end > i { out.push(measure(v[i..end])) }
+        i = end + 1
+    }
+    out
+}
+
+/// The same for the four sides, where those that are left out are like the side across.
+priv fn four(v: [u8]) -> [Option<(f64, u8)>; 4] {
+    let n = lengths(v)
+    let at = side(n, 0, 0)
+    [at, side(n, 1, 0), side(n, 2, 0), side(n, 3, 1)]
+}
+
+priv fn side(n: Vec<Option<(f64, u8)>>, k: u64, other: u64) -> Option<(f64, u8)> { if k < n.len() { n[k] } else if other < n.len() { n[other] } else if n.len() > 0 { n[0] } else { .None } }
+
+/// Nearly nothing of a whole.
+priv fn is_none(m: Option<(f64, u8)>) -> bool { if m is .Some(x) { x.0 < 0.05 && x.0 > -0.05 } else { false } }
+
+/// Whether `clip` or `clip-path` leaves nothing to be seen.
+priv fn is_cut(v: [u8]) -> bool {
+    let n = four(within(v))
+    let top = n[0] ?? (0.0, PX)
+    if has_at(v, 0, "circle(") { return n[0] is .Some(r) && r.0 <= 0.0 }
+    if has_at(v, 0, "rect(") {
+        // The places of the four sides, not their distance.
+        if n[1] is .Some(right) { if n[3] is .Some(left) { if right.0 - left.0 <= 1.0 { return true } } }
+        return n[2] is .Some(bottom) && bottom.0 - top.0 <= 1.0
+    }
+    if has_at(v, 0, "inset(") {
+        let share = [if x is .Some(s) && s.1 == SHARE { s.0 } else { 0.0 } for x in n]
+        return share[0] + share[2] > 0.99 || share[1] + share[3] > 0.99
+    }
+    if !has_at(v, 0, "polygon(") { return false }
+    // On one line, points have no room between them.
+    let p = lengths(within(v))
+    let across = p.len() > 1
+    let down = across
+    for k in 2..p.len() {
+        if p[k] != p[k % 2] { if k % 2 == 0 { across = false } else { down = false } }
+    }
+    (across || down) && p[0] is .Some(_)
+}
+
+priv fn text_of(v: [u8]) -> str { std.text.from_utf8_lossy(v) }
+
+/// `measure`'s units.
+priv const PX: u8 = 0
+priv const EM: u8 = 1
+priv const SHARE: u8 = 2
+
+/// The number that `v` starts with and its unit. `.None` if the unit is not known.
+priv fn measure(v: [u8]) -> Option<(f64, u8)> {
+    let i: u64 = 0
+    while i < v.len && i < 24 && (std.text.is_ascii_digit(v[i]) || v[i] == '.' || v[i] == '-' || v[i] == '+' || i > 0 && (v[i] | 32) == 'e' && i + 1 < v.len && (std.text.is_ascii_digit(v[i + 1]) || v[i + 1] == '-')) { i += 1 }
+    let from = if v.len > 0 && v[0] == '+' { 1u64 } else { 0u64 }
+    if i == from { return .None }
+    let text = text_of(v[from..i])
+    if text.starts_with(".") { text = "0$text" }
+    if text.starts_with("-.") { text = "-0${text[1..]}" }
+    let n: Option<f64> = try std.num.parse_f64(text)
+    let .Some(value) = n else { return .None }
+    let end = i
+    while end < v.len && std.text.is_ascii_alpha(v[end]) { end += 1 }
+    if i < v.len && v[i] == '%' { return .Some((value / 100.0, SHARE)) }
+    let (each, unit): (f64, u8) = match std.text.ascii_lower_str(text_of(v[i..end])) {
+        "" | "px" | "deg" => (1.0, PX),
+        "em" => (1.0, EM),
+        "ex" | "ch" => (0.5, EM),
+        "rem" | "pc" => (16.0, PX),
+        "pt" => (4.0 / 3.0, PX),
+        "in" => (96.0, PX),
+        "cm" => (37.8, PX),
+        "mm" => (3.78, PX),
+        "vw" | "vmax" => (WINDOW / 100.0, PX),
+        "vh" | "vmin" => (7.2, PX),
+        _ => return .None,
+    }
+    .Some((value * each, unit))
+}
+
+/// A length in pixels. Shares of something else are not known.
+priv fn pixels(m: Option<(f64, u8)>) -> Option<f64> {
+    let .Some(x) = m else { return .None }
+    if x.1 == SHARE && x.0 != 0.0 { return .None }
+    .Some(if x.1 == EM { x.0 * 16.0 } else { x.0 })
+}
+
+priv fn size(v: [u8]) -> Option<Change> {
+    if measure(v) is .Some(m) { return .Some(.Size { value: m.0, share: m.1 != PX }) }
+    // The named sizes are all readable.
+    if !std.text.is_ascii_alpha(v[0]) || has_word(v, "inherit") || std.bytes.find_byte(v, 0, v.len, '(') < v.len { .None } else { .Some(.Size { value: 16.0, share: false }) }
+}
+
+/// The size in `font: italic bold 12px/30px Georgia`.
+priv fn font_size(v: [u8]) -> Option<Change> {
+    let i: u64 = 0
+    while i < v.len {
+        let end = word_end(v, i)
+        // A bare number of hundreds is a weight.
+        let bare = i
+        while bare < end && std.text.is_ascii_digit(v[bare]) { bare += 1 }
+        if measure(v[i..end]) is .Some(m) { if m.0 == 0.0 || bare < end { return .Some(.Size { value: m.0, share: m.1 != PX }) } }
+        i = end + 1
+    }
+    .None
+}
+
+priv fn paper(v: [u8]) -> Option<Change> {
+    if is_word(v, "none") || is_word(v, "inherit") || is_word(v, "transparent") || is_word(v, "initial") { return .None }
+    if std.bytes.find(v, 0, v.len, "url(") < v.len || std.bytes.find(v, 0, v.len, "gradient") < v.len { return .Some(.Paper { rgb: .None }) }
+    // The shorthand has other words too.
+    let i: u64 = 0
+    while i < v.len {
+        let end = word_end(v, i)
+        match colour(v[i..end]) {
+            .Plain { rgb, thin } => return .Some(.Paper { rgb: if thin { .None } else { .Some(rgb) } }),
+            .Clear => return .None,
+            .Other => {}
+        }
+        i = end + 1
+    }
+    .Some(.Paper { rgb: .None })
+}
+
+@derive(Copy)
+enum Colour {
+    /// `thin` if what is behind it shows through.
+    Plain { rgb: u32, thin: bool }
+    /// Nothing to be seen.
+    Clear
+    Other
+}
+
+/// The basic names, and those that are close to white.
+priv const COLOURS: str = " black:000000 white:ffffff red:ff0000 green:008000 blue:0000ff yellow:ffff00 gray:808080 grey:808080 silver:c0c0c0 maroon:800000 purple:800080 fuchsia:ff00ff magenta:ff00ff lime:00ff00 olive:808000 navy:000080 teal:008080 aqua:00ffff cyan:00ffff orange:ffa500 darkblue:00008b darkred:8b0000 darkgreen:006400 darkgray:a9a9a9 darkgrey:a9a9a9 dimgray:696969 dimgrey:696969 lightgray:d3d3d3 lightgrey:d3d3d3 gainsboro:dcdcdc whitesmoke:f5f5f5 snow:fffafa ivory:fffff0 azure:f0ffff ghostwhite:f8f8ff floralwhite:fffaf0 mintcream:f5fffa honeydew:f0fff0 aliceblue:f0f8ff seashell:fff5ee lavenderblush:fff0f5 oldlace:fdf5e6 linen:faf0e6 beige:f5f5dc lightyellow:ffffe0 cornsilk:fff8dc "
+
+/// Where the value for `key` is in a list such as ` a:1 b:2 `.
+priv fn entry(list: str, key: str) -> Option<u64> {
+    let i = std.bytes.find(list, 0, list.len(), " $key:") + key.len() + 2
+    if i < list.len() { .Some(i) } else { .None }
+}
+
+/// Reads a colour. `bare` is for old attributes, which may leave out the `#`.
+fn colour(v: [u8], bare: bool = false) -> Colour {
+    if v.len == 0 { return .Other }
+    if v[0] == '#' { return hex(v[1..]) }
+    if is_word(v, "transparent") { return .Clear }
+    if has_at(v, 0, "rgb") || has_at(v, 0, "hsl") { return mixed(v) }
+    if entry(COLOURS, std.text.ascii_lower_str(text_of(v))) is .Some(i) { return hex(std.bytes.of_str(COLOURS[i..i + 6])) }
+    if bare { hex(v) } else { .Other }
+}
+
+priv fn hex(v: [u8]) -> Colour {
+    if v.len != 3 && v.len != 4 && v.len != 6 && v.len != 8 { return .Other }
+    let n: u32 = 0
+    for c in v {
+        if !std.text.is_ascii_hexdigit(c) { return .Other }
+        let digit = (if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 }).to_u32()
+        n = if v.len < 5 { n << 8 | digit * 17 } else { n << 4 | digit }
+    }
+    if v.len == 3 || v.len == 6 { return .Plain { rgb: n, thin: false } }
+    if (n & 255) < 12 { .Clear } else { .Plain { rgb: n >> 8, thin: (n & 255) < 230 } }
+}
+
+/// `rgb(...)` and `hsl(...)`.
+priv fn mixed(v: [u8]) -> Colour {
+    let n: Vec<(f64, u8)> = []
+    let i = std.bytes.find_byte(v, 0, v.len, '(') + 1
+    while i < v.len {
+        if measure(v[i..]) is .Some(m) {
+            n.push(m)
+            while i < v.len && !is_blank(v[i]) && v[i] != ',' && v[i] != '/' { i += 1 }
+        }
+        i += 1
+    }
+    if n.len() < 3 { return .Other }
+    if n.len() > 3 && n[3].0 < 0.05 { return .Clear }
+    let thin = n.len() > 3 && n[3].0 < 0.9
+    if (v[0] | 32) == 'h' {
+        return if n[2].0 > 0.99 { .Plain { rgb: 0xFFFFFF, thin } } else if n[2].0 < 0.01 { .Plain { rgb: 0, thin } } else { .Other }
+    }
+    let rgb: u32 = 0
+    for k in 0u64..3 { rgb = rgb << 8 | std.f64.min(std.f64.max(if n[k].1 == SHARE { n[k].0 * 255.0 } else { n[k].0 }, 0.0), 255.0).to_u32() }
+    .Plain { rgb, thin }
+}
+
+/// What the declarations of one element add up to before it is clear what they mean together.
+@derive(Copy)
+struct Sum {
+    look: Look
+    /// The size around it, which shares are of.
+    around: f64
+    gone: bool
+    /// Whether the element around it shares out its room.
+    flex: bool
+    /// Whether what it lies on can have another colour.
+    painted: bool
+    /// Whether a style sheet says that it is a block, or is not.
+    block: Option<bool> = .None
+    /// Of `SHADOW` and the others.
+    has: u32 = 0
+    afloat: bool = false
+    placed: bool = false
+    fixed: bool = false
+    wraps: bool = true
+    /// Has a colour or a picture of its own behind it.
+    covers: bool = false
+    /// Lengths, by the places above.
+    sizes: [f64; 20] = [WIDE, WIDE, WIDE, WIDE, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+priv fn Sum.take(mut s: Sum, c: Change) {
+    match c {
+        .Display { gone, block, flex } => {
+            s.gone = gone
+            s.block = .Some(block)
+            s.look.flex = flex
+        }
+        .Unseen { on } => { s.look.unseen = on }
+        .Size { value, share } => { s.look.size = if share { s.around * value } else { value } }
+        .Ink { rgb } => { s.look.ink = rgb }
+        .Paper { rgb } => {
+            s.look.paper = rgb
+            s.covers = !docread.opc.near(rgb ?? 0, 0xFFFFFF)
+        }
+        .Is { what, on } => { s.has = if on { s.has | what } else { s.has & ~what } }
+        .Bold { on } => { s.look.bold = on }
+        .Italic { on } => { s.look.italic = on }
+        .Space { kept, wraps } => {
+            if s.look.pre != CODE { s.look.pre = if kept { LINES } else { FLOW } }
+            s.wraps = wraps
+        }
+        .Length { of, value } => {
+            s.sizes[of] = value
+            if of == INDENT { s.look.indent = value }
+        }
+        .Afloat { on, placed, fixed } => {
+            s.afloat = on
+            s.placed = placed
+            s.fixed = fixed
+            // It may lie on top of anything.
+            if on && s.painted { s.look.paper = .None }
+        }
+        _ => {}
+    }
+}
+
+/// No wider, or no higher, than a pixel.
+priv fn Sum.is_small(s: Sum, of: u64) -> bool { std.f64.min(s.sizes[of], s.sizes[of + 2]) <= 1.0 && s.sizes[of + 4] <= 1.0 && !(s.flex && s.has & GROWS != 0) }
+
+/// Whether it lies over what comes next to it.
+fn Sum.covers_others(s: Sum) -> bool { s.afloat && s.covers && !s.is_small(WIDTH) && !s.is_small(HEIGHT) }
+
+fn Sum.end(s: Sum) -> Look {
+    let l = s.look
+    let z = s.sizes
+    // Out on both sides, it is only wide, and its text can be in the middle.
+    let margin = if z[MARGIN + 1] < AWAY && z[PADDING_LEFT] <= 0.0 { 0.0 } else { z[MARGIN + 3] }
+    let x = margin + z[PADDING_LEFT] + (if z[MOVE_X] < -FAR { z[MOVE_X] } else { 0.0 })
+    let y = z[MARGIN] + (if z[MOVE_Y] < AWAY { z[MOVE_Y] } else { 0.0 })
+    let out = false
+    if s.placed {
+        let (left, top) = (z[LEFT], z[TOP])
+        if z[RIGHT] < AWAY { if left < AWAY { left = 0.0 } else { out = true } }
+        if z[BOTTOM] < AWAY { if top < AWAY { top = 0.0 } else { out = true } }
+        x += left
+        y += top
+        if s.afloat {
+            x += z[LEFT_SHARE] * WINDOW
+            // Wholly to the left, and by more than the margin that wide windows leave.
+            out = out || left < -400.0 && left + z[WIDTH] <= 0.0
+        }
+    }
+    l.x = if s.fixed { x } else { l.x + x }
+    l.y = if s.fixed { y } else { l.y + y }
+    let (shadow, clipped) = (s.has & SHADOW != 0, s.has & CLIPPED != 0)
+    if shadow { l.ink = .None }
+    if l.why is .Some(_) { return l }
+    if s.gone { l.why = .Some(.Marked) }
+    else if s.has & ANY_REASON & ~(if s.afloat { 0u32 } else { BY_CLIP }) & ~(if shadow { BY_COLOUR } else { 0u32 }) != 0 { l.why = .Some(.Invisible) }
+    else if out || z[INDENT_SHARE] >= 1.0 && clipped && !s.wraps { l.why = .Some(.OffPage) }
+    else if s.has & SHRUNK != 0 || clipped && (s.is_small(WIDTH) || s.is_small(HEIGHT)) { l.why = .Some(.Tiny) }
+    l
+}
+
+/// Applies the rules that hold for `e` inside `around`, and then its own `style`. `t` has its attributes.
+fn Styles.apply(mut st: Styles, d: [u8], around: [Frame], e: Element, tag: str, t: Tokens, mut sum: Sum) {
+    let found: Vec<(u64, u64)> = []
+    if st.rules.len() > 0 {
+        st.look_up("*", d, around, e, mut found)
+        st.look_up(tag, d, around, e, mut found)
+        if e.id.to > e.id.from { st.look_up("#${text_of(d[e.id.from..e.id.to])}", d, around, e, mut found) }
+        if st.attrs { for a in t.attrs { st.look_up("[${std.text.ascii_lower_str(text_of(d[a.name.from..a.name.to]))}", d, around, e, mut found) } }
+        let i = e.class.from
+        for _ in 0..MAX_CLASSES {
+            if i >= e.class.to { break }
+            let end = i
+            while end < e.class.to && !is_blank(d[end]) { end += 1 }
+            if end > i { st.look_up(".${text_of(d[i..end])}", d, around, e, mut found) }
+            i = end + 1
+        }
+        if found.len() > 1 { found.sort() }
+    }
+    let own: Vec<Said> = []
+    if t.attr(d, "style") is .Some(s) {
+        let text: Vec<u8> = []
+        decode(d[s.from..s.to], true, mut text)
+        st.declarations(without_comments(text), mut own)
+    }
+    if st.names.len() > 0 {
+        // Custom properties hold for the element itself, wherever they stand.
+        for f in found { for k in st.rules.view_of()[f.1].from..st.rules.view_of()[f.1].to { st.define(st.said[k].change, mut sum) } }
+        for x in own { st.define(x.change, mut sum) }
+    }
+    let loud = false
+    for important in [false, true] {
+        if important && !loud { break }
+        for f in found {
+            let (from, to, maybe) = (st.rules.view_of()[f.1].from, st.rules.view_of()[f.1].to, st.rules.view_of()[f.1].maybe)
+            st.work -= std.num.min(st.work, to - from + 8)
+            for k in from..to {
+                let x = st.said[k]
+                if x.important == important { st.take(x, maybe, mut sum) } else { loud = loud || x.important }
+            }
+        }
+        for x in own { if x.important == important { st.take(x, false, mut sum) } else { loud = loud || x.important } }
+    }
+}
+
+/// Makes a custom property hold from here on.
+priv fn Styles.define(mut st: Styles, c: Change, mut sum: Sum) {
+    if c is .Custom { name, text } { if st.used[name] && st.work > 0 {
+        st.scopes.push((sum.look.vars, name, text))
+        sum.look.vars = st.scopes.len()
+        st.work -= std.num.min(st.work, 8)
+    } }
+}
+
+/// Applies a declaration. Of one that may not hold, only what it does to colours counts: they are not known then.
+priv fn Styles.take(mut st: Styles, x: Said, maybe: bool, mut sum: Sum) {
+    if x.change is .Later { text } {
+        let whole = st.texts[text].clone()
+        st.work -= std.num.min(st.work, whole.len() / 8)
+        let colon = std.bytes.find_byte(whole, 0, whole.len(), ':')
+        let list: Vec<Said> = []
+        let _ = declare(std.bytes.of_str(whole)[..colon], st.filled(std.bytes.of_str(whole)[colon + 1..], sum.look.vars, 0), false, mut list)
+        for y in list { st.take(y, maybe, mut sum) }
+    } else if !maybe { sum.take(x.change) } else if x.change is .Paper(_) { sum.look.paper = .None } else if x.change is .Ink(_) { sum.look.ink = .None }
+}
+
+/// Adds the rules under `key` that hold, by weight and order.
+priv fn Styles.look_up(mut st: Styles, key: str, d: [u8], around: [Frame], e: Element, mut found: Vec<(u64, u64)>) {
+    let .Some(list) = st.index.get_view(key) else { return }
+    for n in list {
+        if st.work == 0 { return }
+        st.work -= 1
+        let r = st.rules.view_of()[n]
+        if fits(r.parts[0], d, e, mut st.tag, mut st.work) && is_in(r.parts, 1, d, around, e, st.past, mut st.tag, mut st.work) {
+            found.push((r.weight, n))
+            st.work -= std.num.min(st.work, 16)
+        }
+    }
+}
+
+/// Whether the rest of a selector, from part `k`, holds for what is around and before `e`.
+priv fn is_in(parts: Vec<Compound>, k: u64, d: [u8], around: [Frame], e: Element, past: Vec<Element>, mut tag: Tag, mut work: u64) -> bool {
+    if k == parts.len() { return true }
+    let sign = parts[k].sign
+    let beside = sign == '+' || sign == '~'
+    let i = around.len
+    let at = e
+    loop {
+        if work == 0 || (if beside { at.before } else { i }) == 0 { return false }
+        work -= 1
+        if beside { at = past[at.before - 1] } else {
+            i -= 1
+            at = around[i].element
+        }
+        if fits(parts[k], d, at, mut tag, mut work) {
+            if is_in(parts, k + 1, d, around[..i], at, past, mut tag, mut work) { return true }
+            // Another one further out would not help.
+            if k + 1 < parts.len() && !beside && parts[k + 1].sign == ' ' { return false }
+        }
+        if sign == '>' || sign == '+' { return false }
+    }
+}
+
+priv fn fits(c: Compound, d: [u8], e: Element, mut tag: Tag, mut work: u64) -> bool {
+    // What is around everything stands for a missing `html`.
+    if c.tag != "" && !(if e.tag.to == 0 { c.tag == "html" } else { e.tag.to - e.tag.from == c.tag.len() && has_at(d, e.tag.from, c.tag) }) { return false }
+    if c.id != "" && d[e.id.from..e.id.to] != std.bytes.of_str(c.id) { return false }
+    for name in c.classes {
+        work -= std.num.min(work, 1 + (e.class.to - e.class.from) / 8)
+        if work == 0 || !has_class(d[e.class.from..e.class.to], name) { return false }
+    }
+    for t in c.tests {
+        let ok = match t {
+            .Attr { name, sign, value } => has_value(name, sign, value, d, e, mut tag, mut work),
+            .Child { step, first } => {
+                let n = e.number.to_i64() - first
+                if step == 0 { n == 0 } else { n % step == 0 && n / step >= 0 }
+            }
+            .Last => is_last(d, e, mut work),
+            .Any { of, not } => {
+                let any = false
+                for x in of { any = any || fits(x, d, e, mut tag, mut work) }
+                any != not
+            }
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn has_value(name: str, sign: u8, value: str, d: [u8], e: Element, mut tag: Tag, mut work: u64) -> bool {
+    if e.tag.to == 0 { return false }
+    if tag.at != e.tag.from {
+        tag.at = e.tag.from
+        tag.t.at = e.tag.from - 1
+        let _ = tag.t.next(d)
+        work -= std.num.min(work, (tag.t.at - e.tag.from) / 8)
+    }
+    if tag.t.attr(d, name) is .None { return false }
+    let has = tag.t.value(d, name)
+    work -= std.num.min(work, has.len() / 16)
+    if value == "" && sign != 0 && sign != '=' { return false }
+    match sign {
+        0 => true,
+        '=' => has == value,
+        '~' => has_class(has, value),
+        '^' => has.starts_with(value),
+        '$' => has.ends_with(value),
+        '*' => has.contains(value),
+        _ => has == value || has.starts_with("$value-"),
+    }
+}
+
+/// Whether nothing comes after the element before the one around it ends.
+priv fn is_last(d: [u8], e: Element, mut work: u64) -> bool {
+    if e.tag.to == 0 { return true }
+    let t = Tokens { at: e.tag.from - 1, attrs: [], xml: false }
+    let depth: u64 = 0
+    let first = true
+    while work > 0 {
+        let from = t.at
+        let k = t.next(d)
+        work -= std.num.min(work, 1 + (t.at - from) / 16)
+        if k.kind is .End { return true }
+        if k.kind is .Open {
+            if depth == 0 && !first { return false }
+            first = false
+            match kind_of(std.text.ascii_lower_str(text_of(d[k.from..k.to]))) {
+                .Break | .Rule | .Image | .Input | .Sheet | .Void => {}
+                _ => if !k.empty { depth += 1 },
+            }
+        }
+        if k.kind is .Close {
+            if depth == 0 { return true }
+            depth -= 1
+            // Without its own end tag, this is no way to tell.
+            if depth == 0 && !same_name(d, e.tag, std.text.ascii_lower_str(text_of(d[k.from..k.to]))) { return false }
+        }
+    }
+    false
+}
+
+priv fn has_class(list: [u8], name: [u8]) -> bool {
+    let i: u64 = 0
+    while i < list.len {
+        let end = i
+        while end < list.len && !is_blank(list[end]) { end += 1 }
+        if list[i..end] == name { return true }
+        i = end + 1
+    }
+    false
+}

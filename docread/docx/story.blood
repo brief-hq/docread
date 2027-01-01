@@ -1,60 +1,66 @@
 namespace docread.docx
 
+/// A name in XML, as `docread.markup` compares them.
+@inline(always)
+fn code(name: [u8]) -> u64 { docread.markup.code(name) }
+
+@inline(always)
+fn child(d: [u8], mut at: u64) -> Option<docread.markup.Token> { docread.markup.child(d, mut at) }
+
 /// An XML vocabulary this reader knows.
 @derive(Copy, Eq)
 enum Space { Other, Word, Math, Compat }
 
 /// Every tag may have to look through all of them.
 priv const MAX_BINDINGS: u64 = 64
+/// Word has no text boxes inside text boxes, except in groups. Each level moves the text once.
+priv const MAX_BOXES: u32 = 8
 
-struct Binding { prefix: Vec<u8>, space: Space }
+@derive(Copy)
+struct Binding { prefix: u64, space: Space }
 
 /// What an open element means for the text.
 @derive(Copy, Eq)
 enum Kind {
     Plain
-    /// Everything inside is left out.
+    /// Everything inside is left out. Never the kind of a frame, like the next one.
     Skip
+    /// The element has been read to its end.
+    Done
     Para
-    ParaProps
-    ParaMark
     Run
-    RunProps
-    /// `w:t` or `m:t`, whose character data is text.
-    Chars
-    /// `w:tbl`, told apart from `Plain` only when marking, like the four kinds after it.
     Table
-    TableProps
-    CellProps
-    NumProps
-    /// `w:hyperlink`
-    Link
-    /// `w:instrText`
-    Code
     Row
-    RowProps
     Cell
+    Link
+    /// `w:del`, when marking.
+    Deleted
     /// A text box. Its text moves to the end of the paragraph it is anchored in.
     Box
     /// `mc:AlternateContent`, until `done` is set by a branch with text in it.
     Alternate
     Branch
+    Note { id: i64, separator: bool }
     /// Brackets in a formula.
     Brackets { open: u32, close: u32, between: u32, used: bool }
-    BracketProps
-    /// An operator such as a sum or an integral.
-    Operator { sign: u32 }
-    Note { id: i64, separator: bool }
+    /// Part of a formula that has to read as one thing, from `from` on. `tied` if a sign such as `^` is right before it.
+    Operand { from: u64, tied: bool }
+    /// The degree of a root.
+    Degree
+    /// The rows of a matrix, or the cells of a row.
+    List { between: u32, used: bool }
+    /// A mark over or under a letter.
+    Accent { mark: u32 }
 }
 
 @derive(Copy)
 struct Frame {
     kind: Kind
-    /// Where the tag name starts in `Story.names`.
     name: u64
+    prefix: u64
     /// Length of `Story.out` at the start.
     at: u64
-    /// Length of `Story.boxes` at the start.
+    /// Length of `Story.boxes` at the start. For a branch, `Story.written`.
     boxes: u64
     bindings: u64
     preserve: bool
@@ -62,21 +68,39 @@ struct Frame {
     font: u8
     /// Directly in a table row, not in one of its cells.
     row: bool
-    /// Deleted paragraph mark, dropped capital, deleted row, hidden run, or a finished `mc:AlternateContent`.
+    /// A paragraph without its end, a link with an address, or a finished `mc:AlternateContent`.
     done: bool
-    /// What the next six say is only known when marking. Why text in here cannot be seen: 0, or one of `SEEN_BUT` on.
+    /// Why text in here cannot be seen: 0, or one of `MARKED` on.
     why: u8
+    /// The same for everything in here, whatever it looks like.
+    shut: u8
+    /// Why a whole row cannot be seen.
+    gone: u8
+    /// Bold, italic and struck through, as in `Story.emphasis`.
+    bits: u8
     /// The colour behind the text, or `UNKNOWN`.
     fill: u32
-    /// Index of the paragraph, cell, row or character style this element stands for.
+    /// Index of the paragraph, cell or row this element stands for.
     item: u32
     /// One more than the index of the table around this element, or 0.
     table: u32
-    /// A row that is hidden, not deleted.
-    unseen: bool
+    /// Text boxes around this element.
+    nested: u32
 }
 
+/// What is known about the shape that the next text box belongs to.
 @derive(Copy)
+struct Box {
+    /// Why nobody can see it, or 0.
+    why: u8
+    fill: u32
+    /// Where it starts from the left, in English Metric Units, and the same if that is counted from the far edge of the page.
+    left: i64
+    least: i64
+}
+
+const NO_BOX: Box = Box { why: 0, fill: UNKNOWN, left: 0, least: 0 }
+
 struct Field {
     at: u64
     /// Before the separator, where the field's instruction is.
@@ -85,6 +109,8 @@ struct Field {
     from: u64
     /// The result is the text of a link.
     link: bool
+    /// What a check box or a list in a form shows. Word stores no result for these.
+    shown: str
 }
 
 @derive(Copy)
@@ -98,129 +124,211 @@ struct Story {
     foot: Vec<i64>
     end: Vec<i64>
     frames: Vec<Frame>
-    /// The names of the open elements, to check the end tags.
-    names: std.bytes.Bytes
     bindings: Vec<Binding>
-    /// One more than the index in `bindings` that the last prefix was found at, or 0. Most tags have the same prefix.
-    recent: u64
+    /// What the last prefix stands for. Most tags have the same one.
+    last: Option<Binding>
     fields: Vec<Field>
     /// Text boxes that wait for the end of their paragraph.
     boxes: std.bytes.Bytes
     chars: std.bytes.Bytes
     /// The instructions of the open fields, when marking.
     code: std.bytes.Bytes
-    hidden: u64
-    /// How much text has been written, including text that moved or was removed since.
+    /// How much has been written, including text that moved or was removed since.
     written: u64
     spans: Vec<NoteSpan>
+    /// The comments, which are read before the body and written after it.
+    remarks: std.bytes.Bytes
+    remark_spans: Vec<NoteSpan>
+    remark_count: u32
     /// Marks up the text for `read`.
     marking: bool
+    /// The last `EMPH` mark in `out`.
+    emph: u8
+    /// How many of `m.drawings` have been looked up.
+    loaded: u64
+    /// Cells in the charts read so far.
+    charted: u64
+    /// How long the part that is being read may make `out`.
+    most: u64
+    /// Bytes of addresses so far.
+    linked: u64
+    /// Bytes that may still be looked at to learn whether a shape without size grows with its text.
+    ahead: u64
+    box: Box
+    /// The colour of the page, and whether the document says that it is shown.
+    paper: u32
+    tinted: bool
+    /// How wide the widest page is, in English Metric Units, or 0 before anybody asked.
+    width: i64
+    /// The small text over the next characters, which says how to read them.
+    reading: std.bytes.Bytes
     m: Marks
 }
 
 fn Story.new() -> Story {
     Story {
-        out: std.bytes.Bytes.new(), warnings: [], foot: [], end: [], frames: [], names: std.bytes.Bytes.new(), bindings: [], recent: 0, fields: [],
-        boxes: std.bytes.Bytes.new(), chars: std.bytes.Bytes.new(), code: std.bytes.Bytes.new(), hidden: 0, written: 0, spans: [], marking: false, m: Marks.new(Styles.new(), Map.new()),
+        out: std.bytes.Bytes.new(), warnings: [], foot: [], end: [], frames: [], bindings: [], last: .None, fields: [], boxes: std.bytes.Bytes.new(),
+        chars: std.bytes.Bytes.new(), code: std.bytes.Bytes.new(), written: 0, spans: [], remarks: std.bytes.Bytes.new(), remark_spans: [],
+        remark_count: 0, marking: false, emph: 0, loaded: 0, charted: 0, most: 0, linked: 0, ahead: 16_777_216, box: NO_BOX, paper: WHITE, tinted: false, width: 0, reading: std.bytes.Bytes.new(), m: Marks.new(Styles.new(), Map.new()),
     }
 }
 
-/// Reads one part whose root element is `w:root`.
-fn Story.read(mut s: Story, move data: Vec<u8>, root: str, limits: Limits) fails { Error } {
-    let src = Source.new(move data)
+/// Reads one part whose root element is `w:root`. Of a damaged part it keeps what comes before the fault.
+fn Story.read(mut s: Story, d: [u8], root: u64, limits: Limits) fails { Error } {
+    let at: u64 = 0
+    let before = s.written
+    let whole = false
     let seen = false
-    while src.next()? is .Some(t) {
+    s.most = limits.text_bytes
+    while s.out.len() <= limits.text_bytes {
+        let t = docread.markup.next(d, mut at)
         match t.kind {
-            .StartTag | .EmptyTag => {
-                let buf = src.buffer()
-                let empty = t.kind is .EmptyTag
-                if s.frames.len() == 0 {
-                    if seen { fail Error.BadXml { at: src.scanner.offset() } }
+            .Start | .Empty => {
+                if s.frames.is_empty() {
+                    if seen { break }
                     seen = true
-                    s.open(t, buf)
-                    if !(s.frames[0].kind is .Plain && t.named(buf, root)) || s.space(t.prefix(buf)) != .Word { fail .NotDocx }
-                } else {
-                    s.open(t, buf)
-                }
+                    s.bind(t, d)
+                    if t.name != root || s.space(t.prefix) != .Word { fail .NotDocx }
+                    s.push(t, .Plain, 0, false)
+                } else { s.open(t, d, mut at) }
                 if s.frames.len() > limits.depth || s.bindings.len() > MAX_BINDINGS { fail .TooDeep }
-                if empty { s.close() }
             }
-            .EndTag => {
+            .End => {
                 let n = s.frames.len()
-                if n == 0 || s.names.view_range(s.frames[n - 1].name, s.names.len()) != t.qualified(src.buffer()) {
-                    fail Error.BadXml { at: src.scanner.offset() }
-                }
+                if n == 0 || s.frames[n - 1].name != t.name || s.frames[n - 1].prefix != t.prefix { break }
                 s.close()
             }
-            .Text => if s.in_chars() { xml.decode_into(t.content(src.buffer()), mut s.chars) },
-            .Cdata => if s.in_chars() { s.chars.push_bytes(t.content(src.buffer())) },
+            .Eof => {
+                whole = seen && s.frames.is_empty()
+                break
+            }
+            .Broken => break,
             _ => {}
         }
-        // Text boxes wait in `boxes`, so this is a little late but still bounds the memory.
-        if s.out.len() > limits.text_bytes { break }
     }
-    if s.frames.len() > 0 && s.out.len() <= limits.text_bytes || !seen { fail Error.BadXml { at: src.scanner.offset() } }
+    if s.out.len() > limits.text_bytes { warn(mut s.warnings, .Truncated) } else if !whole {
+        if s.written == before && s.m.secrets.is_empty() { fail .BadXml }
+        warn(mut s.warnings, .Damaged)
+    }
     s.out.push_bytes(s.boxes)
     s.boxes.clear()
     s.frames.clear()
-    s.names.clear()
     s.bindings.clear()
-    s.recent = 0
+    s.last = .None
     s.fields.clear()
     s.code.clear()
-    s.hidden = 0
 }
 
-/// Reads a notes part and keeps the cited notes, in the order they are cited.
-fn Story.notes(mut s: Story, move data: Vec<u8>, root: str, limits: Limits) fails { Error } {
+/// Reads a part with notes. It keeps the cited ones, in the order they are cited; comments wait for the body.
+fn Story.notes(mut s: Story, d: [u8], root: str, limits: Limits) fails { Error } {
     let body = std.mem.take(mut s.out)
-    let room = Limits { text_bytes: std.num.max(limits.text_bytes, body.len()) - body.len(), depth: limits.depth }
+    let room = Limits { text_bytes: std.num.max(limits.text_bytes, body.len()) - body.len(), ..limits }
     s.spans.clear()
-    s.read(move data, root, room)?
+    let read = try s.read(d, code(root), room)
     let all = std.mem.take(mut s.out)
     s.out = body
+    read?
     std.sort.sort_by_key(mut s.spans) { n => n.id }
+    if root == "comments" {
+        s.remarks = all
+        std.mem.swap(mut s.remark_spans, mut s.spans)
+        return
+    }
     let foot = root == "footnotes"
     let cited = if foot { s.foot.clone() } else { s.end.clone() }
     let count: u32 = 0
     for id in cited {
-        let lo: u64 = 0
-        let hi = s.spans.len()
-        while lo < hi {
-            let mid = (lo + hi) / 2
-            if s.spans[mid].id < id { lo = mid + 1 } else { hi = mid }
-        }
         let number: u32 = 0
-        if lo < s.spans.len() && s.spans[lo].id == id {
-            if s.spans[lo].number == 0 {
+        if find(s.spans, id) is .Some(i) {
+            if s.spans[i].number == 0 {
                 count += 1
-                s.spans[lo].number = count
+                s.spans[i].number = count
                 if s.marking { s.mark(if foot { FOOT } else { END }, count) }
             }
-            number = s.spans[lo].number
-            s.out.push_bytes(all.view_range(s.spans[lo].from, s.spans[lo].to))
+            number = s.spans[i].number
+            s.out.push_bytes(all.view_range(s.spans[i].from, s.spans[i].to))
             // A note that is cited twice is listed once.
-            s.spans[lo].to = s.spans[lo].from
+            s.spans[i].to = s.spans[i].from
         }
         if s.marking { if foot { s.m.foot.push(number) } else { s.m.end.push(number) } }
     }
+    for i in 0..s.spans.len() {
+        let n = s.spans[i]
+        if n.number == 0 { s.hide(MARKED, std.bytes.of_str(only_text(all.view_range(n.from, n.to)))) }
+    }
 }
 
-priv fn Story.in_chars(s: Story) -> bool {
-    s.frames.len() > 0 && (s.frames[s.frames.len() - 1].kind is .Chars || s.frames[s.frames.len() - 1].kind is .Code)
+/// The note with this id.
+priv fn find(spans: Vec<NoteSpan>, id: i64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = spans.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if spans[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < spans.len() && spans[lo].id == id { .Some(lo) } else { .None }
 }
 
-priv fn Story.space(mut s: Story, prefix: [u8]) -> Space {
-    if s.recent > 0 && s.bindings[s.recent - 1].prefix.view_of() == prefix { return s.bindings[s.recent - 1].space }
+/// Marks where a comment is cited.
+priv fn Story.cite_comment(mut s: Story, id: i64) {
+    let .Some(i) = find(s.remark_spans, id) else { return }
+    if s.frames[s.frames.len() - 1].why > 0 { return }
+    if s.remark_spans[i].number == 0 {
+        s.remark_count += 1
+        s.remark_spans[i].number = s.remark_count
+    }
+    s.mark(CITE_COMMENT, s.remark_spans[i].number)
+}
+
+/// Writes the comments in the order they are cited. Word does not show one that is not.
+fn Story.tell_comments(mut s: Story) {
+    std.sort.sort_by_key(mut s.remark_spans) { n => n.number }
+    for i in 0..s.remark_spans.len() {
+        let n = s.remark_spans[i]
+        if n.number == 0 {
+            s.hide(MARKED, std.bytes.of_str(only_text(s.remarks.view_range(n.from, n.to))))
+        } else {
+            s.mark(COMMENT, n.number)
+            s.out.push_bytes(s.remarks.view_range(n.from, n.to))
+        }
+    }
+}
+
+/// Takes in the prefixes that a tag declares, and `xml:space`.
+@cold
+priv fn Story.bind(mut s: Story, t: docread.markup.Token, d: [u8]) -> Option<bool> {
+    let keep: Option<bool> = .None
+    let at = t.rest
+    while t.next_attr(d, mut at) is .Some(a) {
+        if a.prefix == code("xml") {
+            if a.name == code("space") { keep = .Some(d[a.from..a.to] == b"preserve") }
+        } else if a.prefix == code("xmlns") || a.prefix == 0 && a.name == code("xmlns") {
+            let prefix = if a.prefix == 0 { 0 } else { a.name }
+            let space = space_of(xml.decode(d[a.from..a.to]))
+            // Only names this reader knows matter, and what hides them.
+            if space != .Other || s.space(prefix) != .Other {
+                s.bindings.push(Binding { prefix, space })
+                s.last = .None
+            }
+        }
+    }
+    keep
+}
+
+@inline
+fn Story.space(mut s: Story, prefix: u64) -> Space {
+    if s.last is .Some(b) { if b.prefix == prefix { return b.space } }
+    let space: Space = .Other
     let i = s.bindings.len()
     while i > 0 {
         i -= 1
-        if s.bindings[i].prefix.view_of() == prefix {
-            s.recent = i + 1
-            return s.bindings[i].space
+        if s.bindings[i].prefix == prefix {
+            space = s.bindings[i].space
+            break
         }
     }
-    .Other
+    s.last = .Some(Binding { prefix, space })
+    space
 }
 
 priv fn space_of(uri: str) -> Space {
@@ -232,165 +340,324 @@ priv fn space_of(uri: str) -> Space {
     }
 }
 
-priv fn Story.open(mut s: Story, t: xml.Token, buf: [u8]) {
-    let n = s.frames.len()
-    let f = Frame {
-        kind: .Skip, name: s.names.len(), at: s.out.len(), boxes: s.boxes.len(), bindings: s.bindings.len(),
-        preserve: false, font: 0, row: false, done: false, why: 0, fill: WHITE, item: 0, table: 0, unseen: false,
+/// Takes in a start tag. `at` is right after it, and moves to the end of elements that need no frame.
+@inline
+priv fn Story.open(mut s: Story, t: docread.markup.Token, d: [u8], mut at: u64) {
+    let bindings = s.bindings.len()
+    let keep: Option<bool> = if t.has_x { s.bind(t, d) } else { .None }
+    let kind = match s.space(t.prefix) {
+        .Word => s.word(t, d, mut at, keep),
+        .Math => s.math(t, d, mut at, keep),
+        .Compat => s.compat(t),
+        .Other => s.other(t, d, at),
     }
-    s.names.push_bytes(t.qualified(buf))
-    let parent: Kind = .Plain
-    if n > 0 {
-        let up = s.frames[n - 1]
-        parent = up.kind
-        f.preserve = up.preserve
+    if kind is .Skip || kind is .Done {
+        if kind is .Skip { t.skip(d, mut at) }
+        if s.bindings.len() > bindings {
+            s.bindings.truncate(bindings)
+            s.last = .None
+        }
+        return
+    }
+    s.push(t, kind, bindings, keep ?? s.top().preserve)
+    if s.marking { s.opened(t, d) }
+    if t.kind is .Empty { s.close() }
+}
+
+fn Story.push(mut s: Story, t: docread.markup.Token, kind: Kind, bindings: u64, preserve: bool) {
+    let f = Frame {
+        kind, name: t.name, prefix: t.prefix, at: s.out.len(), boxes: s.boxes.len(), bindings, preserve, font: 0, row: false, done: false, why: 0, shut: 0,
+        gone: 0, bits: 0, fill: s.paper, item: 0, table: 0, nested: 0,
+    }
+    if s.frames.len() > 0 {
+        let up = s.top()
         f.font = up.font
         f.row = up.row
         f.why = up.why
+        f.shut = up.shut
+        f.bits = up.bits
         f.fill = up.fill
         f.item = up.item
         f.table = up.table
+        f.nested = up.nested
     }
-    if parent is .Skip || parent is .Chars || parent is .Code {
-        s.frames.push(f)
-        return
-    }
-    let attrs = t.attrs(buf)
-    while attrs.next(buf) is .Some(a) {
-        if buf[a.name_start] != 'x' { continue }
-        let name = a.qualified(buf)
-        if name.starts_with(b"xmlns") && (name.len == 5 || name[5] == ':') {
-            let prefix: [u8] = if name.len == 5 { [] } else { name[6..] }
-            let space = space_of(a.value(buf))
-            // Only names this reader knows matter, and what hides them.
-            if space != .Other || s.space(prefix) != .Other {
-                s.bindings.push(Binding { prefix: prefix.to_vec(), space: space })
-                s.recent = 0
-            }
-        } else if name == b"xml:space" {
-            f.preserve = a.raw_value(buf) == b"preserve"
+    match kind {
+        // `written` at the start of a branch tells whether it has text.
+        .Branch => f.boxes = s.written,
+        .Row => f.row = true,
+        .Cell => f.row = false,
+        .Deleted => {
+            f.why = DELETED
+            f.shut = DELETED
         }
-    }
-    let local = std.text.from_utf8_slice(t.local(buf)) ?? ""
-    f.kind = match s.space(t.prefix(buf)) {
-        .Word => s.word(t, buf, local, parent),
-        .Math => s.math(t, buf, local, parent),
-        .Compat => {
-            if local == "AlternateContent" { .Alternate }
-            else if parent is .Alternate { if s.frames[n - 1].done { .Skip } else { .Branch } }
-            else { .Plain }
+        .Box => {
+            f.row = false
+            f.nested += 1
         }
-        .Other => .Plain,
+        _ => {}
     }
-    // `written` at the start of a branch tells whether it has text.
-    if f.kind is .Branch { f.boxes = s.written }
-    if f.kind is .Row { f.row = true }
-    if f.kind is .Cell || f.kind is .Box { f.row = false }
-    if f.kind is .Chars || f.kind is .Code { s.chars.clear() }
-    if s.marking { s.opened(mut f, t, buf) }
     s.frames.push(f)
 }
 
+@inline
+fn Story.top(s: Story) -> Frame { s.frames[s.frames.len() - 1] }
+
 /// Whether an on/off property is on: it is unless its value says otherwise.
-priv fn is_on(t: xml.Token, buf: [u8]) -> bool {
-    match value(t, buf, "val") { "0" | "false" | "off" => false, _ => true }
+priv fn is_on(t: docread.markup.Token, d: [u8]) -> bool {
+    let v = t.raw(d, code("val"))
+    !(v == b"0" || v == b"false" || v == b"off")
 }
 
-priv fn Story.word(mut s: Story, t: xml.Token, buf: [u8], local: str, parent: Kind) -> Kind {
-    // Inside properties only a few flags matter.
+priv fn Story.word(mut s: Story, t: docread.markup.Token, d: [u8], mut at: u64, keep: Option<bool>) -> Kind {
+    let x = t.name
+    if x == code("r") { return .Run }
+    if x == code("t") {
+        if t.kind is .Start { s.read_chars(d, mut at, keep) }
+        return .Done
+    }
+    if x == code("rPr") {
+        if t.kind is .Start { s.run_props(d, mut at) }
+        return .Done
+    }
+    if x == code("p") { return .Para }
+    if x == code("pPr") {
+        if t.kind is .Start { s.para_props(d, mut at) }
+        return .Done
+    }
+    if x == code("tc") { return if s.top().row { .Cell } else { .Plain } }
+    if x == code("tr") { return .Row }
+    if x == code("tcPr") || x == code("tblPr") || x == code("trPr") {
+        if t.kind is .Start { s.table_props(x, d, mut at) }
+        return .Done
+    }
+    if x == code("tbl") { return if s.marking { .Table } else { .Plain } }
+    if x == code("br") || x == code("cr") { s.put('\n') }
+    else if x == code("tab") || x == code("ptab") { s.put('\t') }
+    else if x == code("noBreakHyphen") { s.put(0x2011) }
+    else if x == code("sym") { s.symbol(t.value(d, code("font")), t.value(d, code("char"))) }
+    else if x == code("fldChar") {
+        s.field(t.raw(d, code("fldCharType")))
+        if t.kind is .Start { s.form_field(d, mut at) }
+        return .Done
+    }
+    else if x == code("instrText") {
+        if s.marking && t.kind is .Start {
+            s.gather(d, mut at)
+            s.code.push_bytes(s.chars)
+            return .Done
+        }
+        return .Skip
+    }
+    else if x == code("delText") {
+        if t.kind is .Start && s.top().why == DELETED {
+            s.read_chars(d, mut at, keep)
+            return .Done
+        }
+        return .Skip
+    }
+    else if x == code("hyperlink") { return if s.marking { .Link } else { .Plain } }
+    else if x == code("del") { return if s.marking { .Deleted } else { .Skip } }
+    else if x == code("txbxContent") { return if s.top().nested < MAX_BOXES { .Box } else { .Plain } }
+    else if x == code("footnoteReference") {
+        s.cite(FOOT, s.foot.len())
+        s.foot.push(id_of(t, d))
+    }
+    else if x == code("endnoteReference") {
+        s.cite(END, s.end.len())
+        s.end.push(id_of(t, d))
+    }
+    else if x == code("commentReference") { if s.marking { s.cite_comment(id_of(t, d)) } }
+    else if x == code("altChunk") {
+        warn(mut s.warnings, .EmbeddedDocument)
+        return .Skip
+    }
+    else if x == code("footnote") || x == code("endnote") {
+        let kind = t.raw(d, code("type"))
+        return Kind.Note { id: id_of(t, d), separator: kind.len > 0 && kind != b"normal" }
+    }
+    else if x == code("comment") { return Kind.Note { id: id_of(t, d), separator: false } }
+    // The text of a move is where it went to.
+    else if x == code("moveFrom") || x == code("delInstrText") || x == code("sectPr") { return .Skip }
+    else if x == code("background") && s.tinted {
+        // With something inside, it is more than a colour.
+        s.paper = if t.kind is .Empty { s.m.styles.theme.colour(t, d, code("themeColor"), code("themeTint"), code("themeShade")) ?? hex(t.raw(d, code("color"))) } else { UNKNOWN }
+        s.frames[s.frames.len() - 1].fill = s.paper
+        return .Skip
+    }
+    .Plain
+}
+
+priv fn id_of(t: docread.markup.Token, d: [u8]) -> i64 { t.int(d, code("id")) ?? 0 }
+
+/// Elements of other vocabularies, which are in a drawing or in an older picture. The next token is at `at`.
+priv fn Story.other(mut s: Story, t: docread.markup.Token, d: [u8], at: u64) -> Kind {
+    let x = t.name
+    if x == code("OLEObject") { warn(mut s.warnings, .EmbeddedDocument) }
+    if x == code("chart") || x == code("relIds") {
+        let chart = x == code("chart")
+        let id = t.value(d, if chart { code("id") } else { code("dm") })
+        if id != "" {
+            if s.marking { s.draw(Drawing.Later { chart, id }) } else { warn(mut s.warnings, .Drawing) }
+        }
+        return .Skip
+    }
     if s.marking {
-        if s.marked_word(t, buf, local, parent) is .Some(k) { return k }
+        s.place(t, d, at)
+        if x == code("docPr") || x == code("cNvPr") { s.describe(t.value(d, code("descr")), s.box.why == MARKED) }
+        if x == code("shape") { s.describe(t.value(d, code("alt")), s.box.why == MARKED) }
+        if x == code("textpath") { s.word_art(t.value(d, code("string"))) }
     }
-    let flag = match parent {
-        // A dropped capital is a paragraph of its own, but reads as part of the next one.
-        .ParaProps => if local == "rPr" { return .ParaMark } else {
-            local == "framePr" && value(t, buf, "dropCap") != "" && value(t, buf, "dropCap") != "none"
-        },
-        .ParaMark => local == "del" || local == "moveFrom",
-        .RunProps => {
-            if local == "rFonts" { s.frames[s.frames.len() - 1].font = docread.symbols.symbol_font(value(t, buf, "ascii")) }
-            local == "vanish" && is_on(t, buf)
-        }
-        .RowProps => {
-            let hides = local == "hidden" && is_on(t, buf)
-            if hides { warn(mut s.warnings, .HiddenText) }
-            hides || local == "del"
-        }
-        _ => {
-            match local {
-                "p" => return .Para,
-                "r" => return .Run,
-                "t" => return .Chars,
-                "pPr" => return .ParaProps,
-                "rPr" => return .RunProps,
-                "trPr" => return .RowProps,
-                "tr" => return .Row,
-                "tc" => return if s.frames[s.frames.len() - 1].row { .Cell } else { .Plain },
-                "txbxContent" => return .Box,
-                "br" | "cr" => s.put('\n'),
-                "tab" | "ptab" => s.put('\t'),
-                "noBreakHyphen" => s.put(0x2011),
-                "sym" => s.symbol(value(t, buf, "font"), value(t, buf, "char")),
-                "fldChar" => s.field(value(t, buf, "fldCharType")),
-                "footnoteReference" => {
-                    s.cite(FOOT, s.foot.len())
-                    s.foot.push(id_of(t, buf))
-                }
-                "endnoteReference" => {
-                    s.cite(END, s.end.len())
-                    s.end.push(id_of(t, buf))
-                }
-                "altChunk" => warn(mut s.warnings, .EmbeddedDocument),
-                "footnote" | "endnote" => {
-                    let kind = value(t, buf, "type")
-                    return Kind.Note { id: id_of(t, buf), separator: kind != "" && kind != "normal" }
-                }
-                "del" | "moveFrom" | "delText" | "instrText" | "delInstrText" | "rt" | "tblPr" | "tcPr" | "sectPr" => return .Skip,
-                _ => {}
-            }
-            return .Plain
-        }
-    }
-    if flag { s.frames[s.frames.len() - 1].done = true }
-    .Skip
+    .Plain
 }
 
-priv fn id_of(t: xml.Token, buf: [u8]) -> i64 { std.num.parse_i64(value(t, buf, "id")) ?? 0 }
+/// Takes in what the elements around a text box say about where it is and what it looks like.
+priv fn Story.place(mut s: Story, t: docread.markup.Token, d: [u8], at: u64) {
+    let x = t.name
+    let i = at
+    if x == code("anchor") || x == code("inline") { s.box = NO_BOX } else if x == code("positionH") {
+        if s.width == 0 { s.width = widest(d) }
+        let next = child(d, mut i)
+        if next is .Some(p) { if p.name == code("posOffset") {
+            let n = docread.markup.next(d, mut i)
+            s.box.left = std.num.clamp((try std.num.parse_i64(std.text.from_utf8_lossy(d[n.from..n.to]))).ok() ?? 0, -FAR, FAR)
+            // Other edges, such as that of the text, are somewhere on the page.
+            s.box.least = s.box.left + (if t.raw(d, code("relativeFrom")) == b"page" { 0 } else { s.width })
+        } }
+    } else if x == code("extent") {
+        let (wide, high) = (t.int(d, code("cx")) ?? FAR, t.int(d, code("cy")) ?? FAR)
+        if s.box.left >= std.num.max(s.width, 1) || s.box.least + wide < 0 { s.box.why = OFF_PAGE }
+        // A shape that grows with its text may say 0.
+        if std.num.min(wide, high) < 2 * EMU && s.ahead > 0 {
+            let end = std.bytes.find(d, at, std.num.min(at + 65_536, d.len), "anchor>")
+            s.ahead -= std.num.min(s.ahead, end - at)
+            if std.bytes.find(d, at, end, "AutoFit") == end { s.box.why = TINY }
+        }
+    } else if x == code("docPr") { if t.raw(d, code("hidden")) == b"1" || t.raw(d, code("hidden")) == b"true" { s.box.why = MARKED } } else if x == code("spPr") {
+        s.box.fill = UNKNOWN
+        while child(d, mut i) is .Some(c) {
+            if c.name == code("solidFill") && c.kind is .Start { s.box.fill = s.m.styles.theme.solid(d, i) }
+            c.skip(d, mut i)
+        }
+    } else if x == code("shape") || x == code("rect") || x == code("roundrect") { s.box = old_box(t.value(d, docread.markup.code("style")), t.value(d, code("fillcolor")), t.raw(d, code("filled"))) } else if x == code("fill") { s.box.fill = UNKNOWN }
+}
 
-/// Formulas are written on one line, with the brackets, operators, roots and fraction bars that are
-/// stored as properties.
-priv fn Story.math(mut s: Story, t: xml.Token, buf: [u8], local: str, parent: Kind) -> Kind {
+const EMU: i64 = 12_700
+const FAR: i64 = 1_000_000_000
+
+/// The widest page of the document, in English Metric Units.
+priv fn widest(d: [u8]) -> i64 {
+    let most: i64 = 0
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(d, at, d.len, "pgSz ")
+        if at >= d.len { break }
+        // Back to the `<`.
+        at -= std.num.min(at, 3)
+        let t = docread.markup.next(d, mut at)
+        most = std.num.max(most, t.int(d, code("w")) ?? 0)
+        at = std.num.min(at + 5, d.len)
+    }
+    if most > 0 { most * EMU / 20 } else { 12_240 * EMU / 20 }
+}
+
+/// What a shape of an older document says in its style, such as `width:90pt;visibility:hidden`.
+priv fn old_box(style: str, fill: str, filled: [u8]) -> Box {
+    let b = NO_BOX
+    for x in style.split(";") {
+        let p = x.split(":")
+        if p.len() < 2 { continue }
+        let v = p[1].trim()
+        match p[0].trim() {
+            "visibility" => if v == "hidden" { b.why = MARKED },
+            "width" | "height" => if v == "0" || v == "0pt" { b.why = TINY },
+            "margin-left" => if v.ends_with("pt") && v.contains("-") && (try std.num.parse_i64(v.split(".")[0].split("pt")[0])).ok() is .Some(n) { if n < -2_000 { b.why = OFF_PAGE } },
+            _ => {}
+        }
+    }
+    // `white [3212]` also gives its number in the theme.
+    let own = fill.split(" ")[0]
+    if filled != b"f" && filled != b"false" { b.fill = if own == "white" { WHITE } else if own == "black" { 0 } else if own.len() == 7 { hex(std.bytes.of_str(own[1..])) } else { UNKNOWN } }
+    b
+}
+
+priv fn Story.compat(mut s: Story, t: docread.markup.Token) -> Kind {
+    if t.name == code("AlternateContent") { return .Alternate }
+    let up = s.top()
+    if !(up.kind is .Alternate) { return .Plain }
+    if up.done { .Skip } else { .Branch }
+}
+
+/// Formulas are written on one line as Word's linear format has them: `x^2`, `a/b`, `√(x+1)`.
+priv fn Story.math(mut s: Story, t: docread.markup.Token, d: [u8], mut at: u64, keep: Option<bool>) -> Kind {
+    let x = t.name
     let top = s.frames.len() - 1
-    match parent {
-        .Brackets { open, close, between, used } => if local == "e" {
+    let up = s.frames[top]
+    let from = s.out.len()
+    if x == code("t") {
+        if t.kind is .Start { s.read_chars(d, mut at, keep) }
+        return .Done
+    }
+    if x == code("r") { return .Run }
+    match up.kind {
+        .Brackets { open, close, between, used } => if x == code("e") {
             s.put(if used { between } else { open })
             s.frames[top].kind = Kind.Brackets { open, close, between, used: true }
         },
-        .BracketProps => if s.frames[top - 1].kind is .Brackets { open, close, between, used } {
-            let c = first_char(value(t, buf, "val"))
-            match local {
-                "begChr" => s.frames[top - 1].kind = Kind.Brackets { open: c, close, between, used },
-                "endChr" => s.frames[top - 1].kind = Kind.Brackets { open, close: c, between, used },
-                "sepChr" => s.frames[top - 1].kind = Kind.Brackets { open, close, between: c, used },
-                _ => {}
+        .List { between, used } => if x == code("mr") || x == code("e") {
+            if used {
+                s.put(between)
+                s.put(' ')
             }
-        },
-        .Operator { .. } => if local == "chr" {
-            s.frames[top].kind = Kind.Operator { sign: first_char(value(t, buf, "val")) }
+            s.frames[top].kind = Kind.List { between, used: true }
         },
         _ => {}
     }
-    match local {
-        "t" => return .Chars,
-        "r" => return .Run,
-        "d" => return Kind.Brackets { open: '(', close: ')', between: '|', used: false },
-        "dPr" => if parent is .Brackets { .. } { return .BracketProps },
-        "naryPr" => return Kind.Operator { sign: 0x222B },
-        "den" => s.put('/'),
-        "rad" => s.put(0x221A),
-        _ => {}
+    if x == code("e") {
+        if up.name == code("nary") || up.name == code("func") { if from > 0 && s.out.byte(from - 1) > ' ' { s.put(' ') } }
+        if up.name == code("rad") || up.name == code("sSup") || up.name == code("sSub") || up.name == code("sSubSup") { return Kind.Operand { from, tied: false } }
     }
+    if x == code("d") { return Kind.Brackets { open: '(', close: ')', between: '|', used: false } }
+    if x == code("m") || x == code("eqArr") { return Kind.List { between: ';', used: false } }
+    if x == code("mr") { return Kind.List { between: ',', used: false } }
+    let sign: u32 = if x == code("den") { '/' }
+        else if x == code("sup") || x == code("lim") && up.name == code("limUpp") { '^' }
+        else if x == code("sub") || x == code("lim") { '_' }
+        else { 0 }
+    if sign != 0 || x == code("num") {
+        s.put(sign)
+        return Kind.Operand { from: s.out.len(), tied: s.out.len() == from + 1 }
+    }
+    if x == code("rad") { s.put(0x221A) }
+    if x == code("deg") {
+        s.put('[')
+        return .Degree
+    }
+    if x == code("bar") { return Kind.Accent { mark: 0x305 } }
+    if x == code("acc") { return Kind.Accent { mark: 0x302 } }
+    if x == code("naryPr") || x == code("dPr") || x == code("accPr") || x == code("barPr") {
+        if t.kind is .Start { s.math_props(x, d, mut at) } else if x == code("naryPr") { s.put(0x222B) }
+        return .Done
+    }
+    if x == code("rPr") || x == code("ctrlPr") { return .Skip }
     .Plain
+}
+
+priv fn Story.math_props(mut s: Story, x: u64, d: [u8], mut at: u64) {
+    let top = s.frames.len() - 1
+    let sign: u32 = 0x222B
+    while child(d, mut at) is .Some(t) {
+        let c = first_char(t.value(d, code("val")))
+        if t.name == code("chr") { sign = c }
+        if t.name == code("chr") && x == code("accPr") { s.frames[top].kind = Kind.Accent { mark: c } }
+        if t.name == code("pos") && x == code("barPr") && t.raw(d, code("val")) == b"bot" { s.frames[top].kind = Kind.Accent { mark: 0x332 } }
+        if s.frames[top].kind is .Brackets { open, close, between, used } {
+            if t.name == code("begChr") { s.frames[top].kind = Kind.Brackets { open: c, close, between, used } }
+            if t.name == code("endChr") { s.frames[top].kind = Kind.Brackets { open, close: c, between, used } }
+            if t.name == code("sepChr") { s.frames[top].kind = Kind.Brackets { open, close, between: c, used } }
+        }
+        t.skip(d, mut at)
+    }
+    if x == code("naryPr") { s.put(sign) }
 }
 
 priv fn first_char(v: str) -> u32 {
@@ -401,51 +668,117 @@ priv fn first_char(v: str) -> u32 {
     0
 }
 
+/// Ends a part of a formula that has to read as one thing.
+priv fn Story.end_operand(mut s: Story, from: u64, tied: bool) {
+    if s.out.len() == from && tied { s.cut(from - 1) }
+    if s.out.len() <= from || is_one(s.out.view_range(from, s.out.len())) { return }
+    let inside = s.out.view_range(from, s.out.len()).to_vec()
+    s.out.truncate(from)
+    s.out.push_byte('(')
+    s.out.push_bytes(inside)
+    s.out.push_byte(')')
+}
+
+/// A number, a name or one character needs no brackets, nor does what has them. Long parts go without.
+priv fn is_one(b: [u8]) -> bool {
+    if b.len > 1_024 { return true }
+    let depth: u64 = 0
+    let plain = true
+    let closed = b[0] == '('
+    for i in 0..b.len {
+        let c = b[i]
+        if c == '(' { depth += 1 }
+        if c == ')' { depth -= std.num.min(depth, 1) }
+        if depth == 0 && i + 1 < b.len { closed = false }
+        if c < 0x80 && !std.text.is_ascii_alnum(c) && c != '.' { plain = false }
+    }
+    plain || closed || b.len == 1
+}
+
 /// Writes one character, unless it is 0 or hidden.
 priv fn Story.put(mut s: Story, c: u32) {
-    if s.marking {
-        // Control characters are marks here, and a formula can name any character.
-        if c < ' ' && c != '\t' && c != '\n' || s.frames.is_empty() { return }
-        let why = s.frames[s.frames.len() - 1].why
-        if why > 0 {
-            let one = std.bytes.Bytes.new()
-            let _ = one.push_scalar(c)
-            s.hide(why, one)
-            return
-        }
+    // Control characters are marks here, and a formula can name any character.
+    if c < ' ' && c != '\t' && c != '\n' || s.frames.is_empty() { return }
+    let f = s.top()
+    if f.why > 0 {
+        let one = std.bytes.Bytes.new()
+        let _ = one.push_scalar(c)
+        s.hide(f.why, one)
+        return
     }
-    if s.hidden == 0 && c != 0 { let _ = s.out.push_scalar(c) }
+    let _ = s.out.push_scalar(c)
 }
 
 priv fn Story.symbol(mut s: Story, font: str, hex: str) {
-    if s.hidden > 0 { return }
-    let code = (std.num.parse_u64_radix(hex, 16) ?? 0).to_u32()
-    let c = docread.symbols.symbol(docread.symbols.symbol_font(font), code)
+    let n = (std.num.parse_u64_radix(hex, 16) ?? 0).to_u32()
+    let c = docread.symbols.symbol(docread.symbols.symbol_font(font), n)
     if c == 0xFFFD { warn(mut s.warnings, .UnknownSymbol) }
     s.put(c)
     s.written += 1
 }
 
 /// A field is an instruction, a separator and a result. Only the result is shown.
-priv fn Story.field(mut s: Story, kind: str) {
-    if kind == "begin" { s.fields.push(Field { at: s.out.len(), code: true, from: s.code.len(), link: false }) }
+priv fn Story.field(mut s: Story, kind: [u8]) {
+    if kind == b"begin" { s.fields.push(Field { at: s.out.len(), code: true, from: s.code.len(), link: false, shown: "" }) }
     if s.fields.len() == 0 { return }
     let top = s.fields.len() - 1
-    if kind == "separate" || kind == "end" {
+    let last = kind == b"end"
+    if kind == b"separate" || last {
         // Results of fields inside the instruction are in `out` and have to go.
-        if s.fields[top].code { s.cut(s.fields[top].at) }
-        if s.fields[top].code && kind == "separate" { s.fields[top].link = s.field_link(s.fields[top].from) }
+        if s.fields[top].code {
+            s.cut(s.fields[top].at)
+            let from = s.fields[top].from
+            if !last { s.fields[top].link = s.field_link(from) }
+            let shown = s.fields[top].shown.clone()
+            if shown != "" {
+                s.characters(shown)
+                // What follows is the same once more, if anything.
+                if !last { s.fields[top].shown = "" }
+            }
+        }
         s.fields[top].code = false
     }
-    if kind == "end" {
+    if last {
         if s.fields[top].link { s.mark(LINK_END, 0) }
         s.code.truncate(s.fields[top].from)
         s.fields.truncate(top)
     }
 }
 
+/// Reads what is in `w:fldChar`: the state of a check box or a list in a form.
+priv fn Story.form_field(mut s: Story, d: [u8], mut at: u64) {
+    let shown = ""
+    while child(d, mut at) is .Some(data) {
+        if data.name != code("ffData") || !(data.kind is .Start) {
+            data.skip(d, mut at)
+            continue
+        }
+        while child(d, mut at) is .Some(t) {
+            if !(t.kind is .Start) || t.name != code("checkBox") && t.name != code("ddList") {
+                t.skip(d, mut at)
+                continue
+            }
+            let entries: Vec<str> = []
+            let pick: u64 = 0
+            let on = false
+            while child(d, mut at) is .Some(x) {
+                if x.name == code("checked") || x.name == code("default") && t.name == code("checkBox") { on = is_on(x, d) }
+                if x.name == code("result") { pick = std.num.max(x.int(d, code("val")) ?? 0, 0).to_u64() }
+                if x.name == code("listEntry") { entries.push(x.value(d, code("val"))) }
+                x.skip(d, mut at)
+            }
+            shown = if t.name == code("checkBox") { if on { "\u{2612}" } else { "\u{2610}" } } else if pick < entries.len() { entries[pick].clone() } else { "" }
+        }
+    }
+    if s.fields.len() > 0 { s.fields[s.fields.len() - 1].shown = shown }
+}
+
 fn Story.cut(mut s: Story, at: u64) {
-    if at < s.out.len() { s.out.truncate(at) }
+    if at < s.out.len() {
+        s.out.truncate(at)
+        // The mark that counted may be gone.
+        s.emph = UNSET
+    }
 }
 
 priv fn Story.close(mut s: Story) {
@@ -462,86 +795,113 @@ priv fn Story.close(mut s: Story) {
                 s.boxes.truncate(f.boxes)
             }
         }
-        .Run => if f.done { s.hidden -= 1 },
-        .RunProps => if s.frames[top - 1].kind is .Run {
-            s.frames[top - 1].font = f.font
-            if f.done && !s.frames[top - 1].done {
-                s.frames[top - 1].done = true
-                s.hidden += 1
-            }
-        },
-        .ParaMark => if f.done { s.frames[top - 1].done = true },
-        .ParaProps => if f.done && s.frames[top - 1].kind is .Para { s.frames[top - 1].done = true },
-        .RowProps => if f.done && s.frames[top - 1].kind is .Row { s.frames[top - 1].done = true },
-        .Chars => s.characters(f.preserve, f.font),
-        .Code => s.code.push_bytes(s.chars),
         .Cell => if s.marking { s.out.push_byte(CELL_END) } else {
             if s.out.len() > f.at && s.out.byte(s.out.len() - 1) == '\n' { s.cut(s.out.len() - 1) }
             s.out.push_byte('\t')
         }
-        .Row => if f.unseen {} else if f.done { s.cut(f.at) } else if !s.marking {
-            // The tab after the last cell.
-            if s.out.len() > f.at && s.out.byte(s.out.len() - 1) == '\t' { s.cut(s.out.len() - 1) }
-            s.out.push_byte('\n')
+        .Row => if !s.marking {
+            if f.gone > 0 {
+                if f.gone == MARKED { warn(mut s.warnings, .HiddenText) }
+                s.cut(f.at)
+            } else {
+                // The tab after the last cell.
+                if s.out.len() > f.at && s.out.byte(s.out.len() - 1) == '\t' { s.cut(s.out.len() - 1) }
+                s.out.push_byte('\n')
+            }
         },
         .Box => if f.at < s.out.len() {
             let inside = s.out.view_range(f.at, s.out.len())
             if !(if s.marking { is_bare(inside) } else { is_blank(inside) }) { s.boxes.push_bytes(inside) }
             s.cut(f.at)
         },
-        .Branch => if s.written > f.boxes { s.frames[top - 1].done = true },
+        .Branch => if s.written > f.boxes && top > 0 { s.frames[top - 1].done = true },
+        .Plain => if f.name == code("rt") {
+            s.reading.clear()
+            s.reading.push_bytes(s.out.view_range(f.at, s.out.len()))
+            s.cut(f.at)
+        } else if f.name == code("rubyBase") && s.reading.len() > 0 {
+            let shown = !(if s.marking { is_bare(s.reading) } else { is_blank(s.reading) })
+            if shown { s.put('(') }
+            s.out.push_bytes(s.reading)
+            s.emph = UNSET
+            if shown { s.put(')') }
+            s.reading.clear()
+        },
         .Brackets { close, used, .. } => if used { s.put(close) },
-        .Operator { sign } => s.put(sign),
+        .Operand { from, tied } => s.end_operand(from, tied),
+        .Degree => if s.out.len() == f.at { s.cut(f.at - std.num.min(f.at, 1)) } else { s.put(']') },
+        .Accent { mark } => if s.out.len() > f.at { s.put(mark) },
         .Note { id, separator } => if !separator && f.at < s.out.len() {
             s.spans.push(NoteSpan { id: id, from: f.at, to: s.out.len(), number: 0 })
         },
         _ => {}
     }
-    s.names.truncate(f.name)
-    if s.bindings.len() > f.bindings {
+    if s.bindings.len() > f.bindings && top > 0 {
         s.bindings.truncate(f.bindings)
-        s.recent = 0
+        s.last = .None
     }
 }
 
 priv fn is_blank(b: [u8]) -> bool {
-    for i in 0..b.len { if b[i] > ' ' { return false } }
+    for c in b { if c > ' ' { return false } }
     true
 }
 
-/// Writes the collected character data as Word shows it.
-priv fn Story.characters(mut s: Story, preserve: bool, font: u8) {
-    let from: u64 = 0
-    let to = s.chars.len()
-    if !preserve {
-        while from < to && s.chars.byte(from) <= ' ' { from += 1 }
-        while to > from && s.chars.byte(to - 1) <= ' ' { to -= 1 }
-    }
-    if s.hidden > 0 {
-        if !is_blank(s.chars) { warn(mut s.warnings, .HiddenText) }
-        return
-    }
-    let why: u8 = if s.marking { s.frames[s.frames.len() - 1].why } else { 0 }
-    if why == 0 { s.written += to - from }
-    if font > 0 {
-        let typed = s.chars.to_str_range(from, to) ?? ""
-        for ch in typed.chars() {
-            let c: u32 = ch
-            // Characters outside the symbol font come from another one.
-            let of_font = (c > 0x20 && c <= 0xFF) || (c >= 0xF020 && c <= 0xF0FF)
-            if of_font { c = docread.symbols.symbol(font, c) }
-            if of_font && c == 0xFFFD { warn(mut s.warnings, .UnknownSymbol) }
-            s.put(c)
+/// Collects the character data up to the end tag in `chars`.
+priv fn Story.gather(mut s: Story, d: [u8], mut at: u64) {
+    s.chars.clear()
+    loop {
+        let t = docread.markup.next(d, mut at)
+        match t.kind {
+            .Text | .Cdata => t.text(d, mut s.chars),
+            .Start => docread.markup.skip(d, mut at),
+            .Empty => {}
+            _ => break,
         }
+    }
+}
+
+/// Reads the text of `w:t` up to its end tag and writes it as Word shows it.
+@inline
+priv fn Story.read_chars(mut s: Story, d: [u8], mut at: u64, keep: Option<bool>) {
+    let preserve = keep ?? s.top().preserve
+    let start = at
+    let t = docread.markup.next(d, mut at)
+    if t.kind is .End { return }
+    if t.kind is .Text && docread.markup.next(d, mut at).kind is .End && std.bytes.find_byte(d, t.from, t.to, '&') == t.to {
+        s.characters(if preserve { d[t.from..t.to] } else { std.bytes.trim_ascii(d[t.from..t.to]) })
         return
     }
-    if s.marking {
-        s.marked_text(s.chars.view_range(from, to).to_vec(), why)
+    at = start
+    s.gather(d, mut at)
+    let chars = std.mem.take(mut s.chars)
+    s.characters(if preserve { chars.view_of() } else { std.bytes.trim_ascii(chars) })
+    s.chars = chars
+}
+
+fn Story.characters(mut s: Story, text: [u8]) {
+    if text.len == 0 || s.frames.is_empty() { return }
+    if text.len > s.most {
+        // One text over the limit: a little more than what fits, so that it is seen to be over.
+        let some = std.num.max(s.most + 4, s.out.len()) - s.out.len()
+        if some < text.len {
+            s.characters(text[..std.bytes.utf8_safe_prefix_len(text, some)])
+            return
+        }
+    }
+    let f = s.top()
+    if f.why == 0 { s.written += text.len }
+    if f.font == 0 {
+        if f.why == 0 { s.emphasis(f.bits) }
+        s.marked_text(text, f.why)
         return
     }
-    let at = s.out.len()
-    s.out.push_bytes(s.chars.view_range(from, to))
-    for i in at..s.out.len() {
-        if s.out.byte(i) == '\n' || s.out.byte(i) == '\r' { s.out.set(i, ' ') }
+    for ch in std.text.from_utf8_lossy(text).chars() {
+        let c: u32 = ch
+        // Characters outside the symbol font come from another one.
+        let of_font = (c > 0x20 && c <= 0xFF) || (c >= 0xF020 && c <= 0xF0FF)
+        if of_font { c = docread.symbols.symbol(f.font, c) }
+        if of_font && c == 0xFFFD { warn(mut s.warnings, .UnknownSymbol) }
+        s.put(c)
     }
 }

@@ -1,0 +1,167 @@
+namespace docread.html
+
+priv fn page(s: str) -> docread.model.Document { read(std.bytes.of_str(s), Limits {}).document }
+
+/// The hidden text, each piece with its reason.
+priv fn unseen(s: str) -> str {
+    let out: Vec<str> = []
+    for h in page(s).hidden {
+        let why = match h.why {
+            .Faint => "faint",
+            .Tiny => "tiny",
+            .OffPage => "off-page",
+            .Invisible => "invisible",
+            .Covered => "covered",
+            .Marked => "marked",
+            .Deleted => "deleted",
+            .Shapeless => "shapeless",
+        }
+        out.push("$why:${h.text}")
+    }
+    std.text.join(out, " ")
+}
+
+test "tags that end others, that are missing and that are wrongly nested" {
+    assert page("<p>a<p>b<h2>c</h3>d<ul><li>e<li>f<ol start=3><li>g</ul>h").text == "a\n\nb\n\n## c\n\nd\n\n- e\n- f\n   3. g\n\nh\n"
+    assert page("<p>1<b>2<i>3</b> 4</i>5</p></div></p>6").text == "1**2*3*** *4*5\n\n6\n"
+}
+
+test "blanks count as in a browser" {
+    assert page("<p> a \n b <b> c </b>d<br> e\u{a0}f</p><pre>\n x\n  y</pre>").text == "a b **c** d\ne f\n\n```\n x\n  y\n```\n"
+}
+
+test "entities in text and in attributes" {
+    assert page("<p>&lt;b&gt; &amp;amp; &eacute;&copy &#x80;&#8364;&#0;&#xD800;&bogus; &notit;").text == "\\<b> \\&amp; é© €€\u{FFFD}\u{FFFD}\\&bogus; ¬it;\n"
+    assert page("<a href='http://a.b/?x=1&copy=2&amp;y=3'>l</a>").text == "[l](http://a.b/?x=1&copy=2&y=3)\n"
+}
+
+test "a table with cells over more rows and columns keeps every cell in its column" {
+    let d = page("<table><tr><th>a<th colspan=2>b<tr><td rowspan=2>c<td>d<td>e<tr><td>f<td>g</table>")
+    assert d.text == "| a | b | |\n| --- | --- | --- |\n| c | d | e |\n| | f | g |\n"
+    assert d.spots[5].place.row == 3 && d.spots[5].place.col == 2
+}
+
+test "a table that only serves the layout is read as its contents" {
+    assert page("<table><tr><td><h1>a</h1><p>b<td><ul><li>c</ul></table>").text == "# a\n\nb\n\n- c\n"
+}
+
+test "text that is not shown is hidden with the reason" {
+    assert unseen("<p>x<span style='display:none'>a</span><i hidden>b</i><span style='font-size:0'>c</span><span style='color:#fefefe'>d</span><template>e</template>") == "marked:a marked:b tiny:c faint:d marked:e"
+    assert unseen("<div style='position:absolute;left:-9999px'>a</div><div style='opacity:0'>b</div><div style='visibility:hidden'>c<u style='visibility:visible'>d</u></div><div style='width:1px;height:1px;overflow:hidden'>e</div>") == "off-page:a invisible:b invisible:c tiny:e"
+}
+
+test "rules in style sheets hide text, by weight and only where they hold" {
+    let css = "<style>/* } */ .n{display:none} p.n.y{display:block} #z{display:none!important} div > .k{display:none} @media print{b{display:none}} @media screen{u{display:none}} u:hover{display:block} .dark{background:#111} .dark p{color:#111}</style>"
+    assert unseen("$css<p class=n>a</p><p class='n y'>b</p><p id=z style='display:block'>c</p><div><s><i class=k>d</i></s><i class=k>e</i></div><b>f</b><u>g</u><div class=dark><p>h</p></div>") == "marked:a marked:c marked:e marked:g faint:h"
+}
+
+test "selectors by attribute, by number, by what is beside it and by what it is not" {
+    let css = "<style>[title=z]{display:none} [data-a^='x'],[data-b~=q]{display:none} li:nth-child(2n+1){display:none} u:last-child{display:none} s+i{display:none} s~em{display:none} p:not(.k,#k)>b{display:none} :is(h3,h4) b{display:none}</style>"
+    assert unseen("$css<a title=z>a</a><a title=zz>A</a><a data-a=xy>b</a><a data-b='p q'>c</a><a data-b=pq>C</a><ul><li>d<li>D<li>e</ul><p class=k><u>F</u>x<u>f</u></p><p class=k><s>G</s><i>g</i><i>H</i><em>h</em></p><p><b>i</b></p><p class=k><b>I</b></p><h3><b>j</b></h3>") == "marked:a marked:b marked:c marked:d marked:e marked:f marked:g marked:h marked:i marked:j"
+}
+
+test "custom properties, in style sheets and where they are used" {
+    assert unseen("<html><style>:root{--a:var(--b);--b:none;--w:#fff} .n{display:var(--a)} .f{color:var(--w)} .d{display:var(--x,none)} .i{--b:inline}</style><p><i class=n>a</i><i class=f>b</i><i class=d>c</i><i style='--c:0;opacity:var(--c)'>d</i><i style='display:var(--x)'>e</i>") == "marked:a faint:b marked:c invisible:d"
+}
+
+test "boxes that are cut, moved away, shrunk or see-through" {
+    for style in ["clip-path:inset(50%)", "clip-path:circle(0)", "position:absolute;clip:rect(0,0,0,0)", "position:absolute;clip:rect(1px 1px 1px 1px)", "transform:scale(0)", "transform:translateX(-9999px)", "scale:0", "text-indent:-9999px", "text-indent:100%;white-space:nowrap;overflow:hidden", "margin-left:-9999px", "position:absolute;right:-9999px", "position:relative;left:-99em", "position:fixed;top:-100vh;margin-top:-50vh", "max-height:0;overflow:hidden", "max-width:1px;overflow:hidden", "filter:opacity(0)", "color:transparent", "color:#0000", "color:rgb(255 255 255 / 1%)", "color:rgba(0,0,0,0)", "color:snow", "color:hsl(0 0% 100%)", "font:0/0 a", "font-size:.1ex", "-webkit-text-fill-color:#fff", "display:none ! important"] {
+        assert unseen("<p>x<div style='$style'>a</div>").ends_with(":a")
+    }
+}
+
+test "what looks hidden and is not" {
+    for style in ["clip:rect(0,0,0,0)", "clip-path:inset(1px)", "font-size:2zz", "font-size:3ex", "font-size:5mm", "font-size:1pc", "font-size:.2in", "font-size:3vmin", "width:0", "width:0;overflow:hidden;min-width:9px", "height:0;min-height:1em;overflow:hidden", "text-indent:-10px", "margin-left:-20px", "color:#fff;text-shadow:0 0 2px #000", "color:#fff;background:url(a)", "color:transparent;-webkit-background-clip:text", "left:-9999px", "margin:0 -9999px;padding:0 9999px", "opacity:.3", "visibility:visible"] {
+        assert unseen("<p>x<div style='$style'>a</div>") == ""
+    }
+    assert unseen("<div style='text-indent:-9999px'><p style='text-indent:0'>a</p></div>") == ""
+    assert unseen("<div style='position:absolute;left:-2000px'><p style='position:absolute;left:2000px'>a</p></div>") == ""
+    assert page("<details><summary>a</summary>b</details>").text == "a\n\nb\n" && unseen("<details><summary>a</summary>b</details>") == ""
+}
+
+test "a tag left open in hidden text hides nothing after it" {
+    for style in ["display:none", "visibility:hidden", "font-size:0", "color:#fff"] { assert page("a<div style='$style'><i>b</div>c").text == "a\n\n*c*\n" }
+    assert page("a<p><i style='display:none'>b</p>c").text == "a\n"
+}
+
+test "a page shows what is in fields, on buttons and on options" {
+    let d = page("<input value=a placeholder=x> <input placeholder=b> <input type=submit value=c> <input type=hidden value=x> <input type=password value=x><select><optgroup label=d><option label=e>x<option>f</select>")
+    for s in ["a", "b", "c", "d", "e", "f"] { assert d.text.contains(s) }
+    assert !page("<input type=hidden value=x><input type=password value=x>y").text.contains("x")
+    // A field has its own colours.
+    assert unseen("<div style='background:#000;color:#fff'><input value=a><input value=b style='color:#fff'></div>") == "faint:b"
+}
+
+test "style sheets in drawings, comments in noscript and pages in frames" {
+    assert page("<p>a<svg><style><p>b</svg><p>c").text == "a\n\nb\n\nc\n"
+    let d = page("a<noscript><!-- </noscript>b<!-- --><noscript><i>c</noscript>d")
+    assert d.text == "abd\n" && d.hidden.len() == 1 && d.hidden[0].text == "c"
+    let f = page("<style>p{display:none}</style>a<iframe srcdoc='&lt;style>b{display:none}&lt;/style>&lt;p>b&lt;b>c'>x</iframe><b>d</b>")
+    assert f.text == "a\n\nb\n\n**d**\n" && f.hidden.len() == 1 && f.hidden[0].text == "c"
+}
+
+test "scripts and style sheets are left out, and listed when asked for" {
+    let s = "<style>a{}</style><p>x<script>if (1 < 2) '</p>'</script>y"
+    assert page(s).text == "xy\n" && page(s).hidden.is_empty()
+    assert read(std.bytes.of_str(s), Limits { code: true }).document.hidden.len() == 2
+}
+
+test "nothing in a page can become a link or a picture that a reader loads" {
+    let d = page("<a href=javascript:x>a</a> <a href='java&#10;script:x'>b</a> <a href=data:text/html,x>c</a> <a href=//h/x>d</a> <a href='file:///x'>e</a> <img src=http://t/p.gif alt='f](http://x)'> [g](http://x) &lt;img src=x>")
+    assert !d.text.contains("](") && !d.text.replace("\\<", "").contains("<")
+    assert page("<a href='https://h/a b)c\"<'>t</a>").text == "[t](https://h/a%20b%29c%22%3C)\n"
+}
+
+test "characters without a shape are hidden text" {
+    assert unseen("<p>a&#xE0068;&#xE0069;b") == "shapeless:hi"
+}
+
+test "the encoding comes from the mark, the page or the bytes" {
+    let cases: [(Vec<u8>, str)] = [
+        (b"<meta charset=windows-1251><p>\xCF\xF0".to_vec(), "Пр\n"),
+        (b"\xEF\xBB\xBF<meta charset=windows-1251><p>\xC3\xA9".to_vec(), "é\n"),
+        (b"<p>caf\xE9".to_vec(), "café\n"),
+        (b"\xFF\xFE<\0p\0>\0a\0\n\0\xE9\0".to_vec(), "a é\n"),
+        (b"<meta http-equiv=a content='text/html; charset=iso-8859-1'><p>\xC3\xA9".to_vec(), "é\n"),
+        // Without the tables for Japanese, only the letters of one byte are known.
+        (b"<meta charset=iso-2022-jp><p>\x1B$B!!\x1B(Ba\x1B(I1".to_vec(), "\u{FFFD}a\u{FF71}\n"),
+    ]
+    for (data, text) in cases { assert read(data, Limits {}).document.text == text }
+}
+
+test "hostile pages stay within bounds" {
+    let deep = read(std.bytes.of_str("${"<div><b>".repeat(20_000)}x${"<table><tr><td>".repeat(5_000)}y"), Limits {}).document
+    assert deep.text.contains("x") && deep.text.contains("y")
+    let wide = page("<table>${"<tr><td rowspan=65534 colspan=1000>a<td>b".repeat(3_000)}</table>")
+    assert wide.text.len() < 2_000_000
+    let rules = "<style>${"b b b b b i{display:none}".repeat(3_000)}</style>${"<b>".repeat(400)}${"<i>x</i>".repeat(5_000)}"
+    assert page(rules).blocks.len() > 0
+    let cut = read(std.bytes.of_str("<p>abc".repeat(1_000)), Limits { text_bytes: 100 })
+    assert cut.document.text.len() < 200 && cut.warnings.len() == 1
+}
+
+test "one long text is cut at the limit" {
+    let r = read(std.bytes.of_str("<p>${"é".repeat(1_000)}</p><p>after</p>"), Limits { text_bytes: 101 })
+    assert r.document.text == "${"é".repeat(50)}\n" && r.warnings.len() == 1
+}
+
+test "a table in the deepest place keeps its cells" {
+    for n in 500..512 { assert page("${"<q>".repeat(n)}<table><tr><td>a<td colspan=5 rowspan=3><table></table><td rowspan=3><table></table><tr><td>b</table>").text.contains("b") }
+}
+
+test "what style sheets cost is counted" {
+    let long = "x ".repeat(1_000)
+    let asks = ""
+    for i in 0u64..9 { asks = "$asks--a$i:${"var(--a${i + 1})".repeat(9)};" }
+    let cases = [
+        "<style>${".x".repeat(1_000)}{top:1px}</style><i class='$long'>a</i>",
+        "<style>b:last-child{top:1px}</style>${"<b>".repeat(200)}",
+        "<style>b~s~i{top:1px}</style>${"<s></s>".repeat(300)}<i></i>",
+        "<style>${"[a*=y]{top:1px}".repeat(300)}</style><i a='$long'>a</i>",
+        "<style>:root{$asks}</style>${"<i style='color:var(--a0)'>a</i>".repeat(100)}",
+    ]
+    for s in cases {
+        let r = read(std.bytes.of_str("<html>$s"), Limits { work: 5_000 })
+        assert r.warnings.len() == 1
+    }
+}

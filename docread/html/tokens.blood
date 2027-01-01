@@ -1,0 +1,169 @@
+/// Splits HTML into tags and text, the way browsers do.
+namespace docread.html
+
+@derive(Copy, Eq)
+enum TokenKind { Text, Open, Close, Verbatim, End }
+
+/// Bytes `from..to` of the page: the name of a tag, or text.
+@derive(Copy)
+struct Token {
+    kind: TokenKind
+    from: u64
+    to: u64
+    /// The tag ends with `/>`.
+    empty: bool = false
+}
+
+@derive(Copy)
+struct Span { from: u64 = 0, to: u64 = 0 }
+
+struct Attr { name: Span, value: Span }
+
+/// Where reading is, and the attributes of the last opening tag.
+struct Tokens {
+    at: u64
+    attrs: Vec<Attr>
+    /// Whether the page follows the rules of XML.
+    xml: bool
+}
+
+fn is_blank(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 && c != 11 }
+
+priv fn is_letter(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' }
+
+/// Whether `d` has `word` at `at`, in any case. `word` is in lower case.
+fn has_at(d: [u8], at: u64, word: str) -> bool {
+    at + word.len() <= d.len && std.bytes.eq_ignore_ascii_case(d, at, at + word.len(), word)
+}
+
+fn Tokens.next(mut t: Tokens, d: [u8]) -> Token {
+    let from = t.at
+    while t.at < d.len {
+        t.at = std.bytes.find_byte(d, t.at, d.len, '<')
+        if t.at + 1 >= d.len {
+            t.at = d.len
+            break
+        }
+        let c = d[t.at + 1]
+        let closes = c == '/' && t.at + 2 < d.len
+        if !is_letter(c) && c != '!' && c != '?' && !closes {
+            t.at += 1
+            continue
+        }
+        if t.at > from { return Token { kind: .Text, from, to: t.at } }
+        if is_letter(c) { return t.tag(d, .Open) }
+        if closes && is_letter(d[t.at + 2]) { return t.tag(d, .Close) }
+        if t.xml && has_at(d, t.at, "<![cdata[") {
+            let start = t.at + 9
+            let end = std.bytes.find(d, start, d.len, "]]>")
+            t.at = std.num.min(end + 3, d.len)
+            return Token { kind: .Verbatim, from: start, to: end }
+        }
+        t.at = after_comment(d, t.at)
+        from = t.at
+    }
+    if t.at > from { Token { kind: .Text, from, to: t.at } } else { Token { kind: .End, from, to: from } }
+}
+
+/// The end of the comment, declaration or instruction that starts at `at`.
+priv fn after_comment(d: [u8], at: u64) -> u64 {
+    if !has_at(d, at, "<!--") { return std.num.min(std.bytes.find_byte(d, at, d.len, '>') + 1, d.len) }
+    let i = at + 4
+    if i < d.len && d[i] == '>' { return i + 1 }
+    if has_at(d, i, "->") { return i + 2 }
+    while i < d.len {
+        i = std.bytes.find(d, i, d.len, "--")
+        if has_at(d, i, "-->") { return i + 3 }
+        if has_at(d, i, "--!>") { return i + 4 }
+        i += 1
+    }
+    d.len
+}
+
+/// Reads the tag at `t.at`.
+priv fn Tokens.tag(mut t: Tokens, d: [u8], kind: TokenKind) -> Token {
+    let i = t.at + (if kind is .Open { 1 } else { 2 })
+    let name = i
+    while i < d.len && !is_blank(d[i]) && d[i] != '>' && d[i] != '/' { i += 1 }
+    let out = Token { kind, from: name, to: i }
+    t.attrs.clear()
+    while i < d.len && d[i] != '>' {
+        if is_blank(d[i]) || d[i] == '/' {
+            out.empty = d[i] == '/'
+            i += 1
+            continue
+        }
+        let a = Attr { name: Span { from: i }, value: Span {} }
+        // An equals sign in front belongs to the name.
+        i += 1
+        while i < d.len && !is_blank(d[i]) && d[i] != '>' && d[i] != '/' && d[i] != '=' { i += 1 }
+        a.name.to = i
+        while i < d.len && is_blank(d[i]) { i += 1 }
+        if i < d.len && d[i] == '=' {
+            i += 1
+            while i < d.len && is_blank(d[i]) { i += 1 }
+            if i < d.len && (d[i] == '"' || d[i] == '\'') {
+                a.value = Span { from: i + 1, to: std.bytes.find_byte(d, i + 1, d.len, d[i]) }
+                i = std.num.min(a.value.to + 1, d.len)
+            } else {
+                a.value.from = i
+                while i < d.len && !is_blank(d[i]) && d[i] != '>' { i += 1 }
+                a.value.to = i
+            }
+        }
+        out.empty = false
+        if kind is .Open && t.attrs.len() < MAX_ATTRS { t.attrs.push(a) }
+    }
+    t.at = std.num.min(i + 1, d.len)
+    // A tag that the end of the file cuts off is dropped.
+    if i == d.len { Token { kind: .End, from: i, to: i } } else { out }
+}
+
+priv const MAX_ATTRS: u64 = 256
+
+/// The value of an attribute of the last opening tag, as it is written.
+fn Tokens.attr(t: Tokens, d: [u8], name: str) -> Option<Span> {
+    for a in t.attrs {
+        if a.name.to - a.name.from == name.len() && has_at(d, a.name.from, name) { return .Some(a.value) }
+    }
+    .None
+}
+
+/// The same with its character references resolved, or "".
+fn Tokens.value(t: Tokens, d: [u8], name: str) -> str {
+    let .Some(s) = t.attr(d, name) else { return "" }
+    let out: Vec<u8> = []
+    decode(d[s.from..s.to], true, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// The number an attribute starts with.
+fn Tokens.number(t: Tokens, d: [u8], name: str) -> Option<u64> {
+    let .Some(s) = t.attr(d, name) else { return .None }
+    let v: u64 = 0
+    let i = s.from
+    while i < s.to && is_blank(d[i]) { i += 1 }
+    let first = i
+    while i < s.to && d[i] >= '0' && d[i] <= '9' && v < 100_000_000 {
+        v = v * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    if i > first { .Some(v) } else { .None }
+}
+
+/// Skips to the end tag `name`, and returns what was before it.
+fn Tokens.raw(mut t: Tokens, d: [u8], name: str) -> Span {
+    let from = t.at
+    let i = from
+    while i < d.len {
+        i = std.bytes.find(d, i, d.len, "</")
+        let end = i + 2 + name.len()
+        if has_at(d, i + 2, name) && (end == d.len || is_blank(d[end]) || d[end] == '>' || d[end] == '/') {
+            t.at = i
+            return Span { from, to: i }
+        }
+        i = std.num.min(i + 2, d.len)
+    }
+    t.at = d.len
+    Span { from, to: d.len }
+}

@@ -1,0 +1,571 @@
+/// Writes the text of a Word file with the marks that the `.docx` reader uses.
+namespace docread.doc
+
+/// A paragraph: it ends before position `to`.
+struct Line { to: u32, mark: u8, look: Lines }
+
+/// A long text of nothing but paragraph marks would take much more memory than the file.
+priv const MAX_LINES: u64 = 2_000_000
+/// Tables inside one another.
+priv const MAX_DEPTH: u32 = 32
+/// Edges of cells nearer than this, in twentieths of a point, are meant to be in line.
+priv const SNAP: i32 = 60
+priv const MAX_BUTTON: u64 = 300
+/// The most columns the `.docx` reader keeps.
+priv const MAX_COLUMNS: u64 = 63
+
+/// What is at a place in the text: a note, a comment or an anchor of text boxes.
+struct Cite { at: u32, kind: u8, number: u32 }
+
+/// Text that is shown after the paragraph at `at`.
+struct Box { at: u32, from: u32, to: u32 }
+
+struct Field {
+    /// How many of the fields around it are before their separator.
+    outer: u64
+    /// Before the separator, where the field's instruction is.
+    code: bool
+    /// Where the instruction starts in `Story.code`.
+    from: u64
+    link: bool
+}
+
+/// A table that is being written.
+struct Table {
+    /// Its index in `Marks.tables`.
+    index: u64
+    rows: Vec<Row>
+    row: bool
+    cell: bool
+    /// Colours behind the cells of the open row.
+    fills: Vec<u32>
+    /// Behind cells without a colour of their own.
+    fill: u32
+}
+
+struct Row {
+    /// Indexes in `Marks.cells`.
+    row: u64
+    first: u64
+    edges: Vec<i32>
+    /// Goes on from the cell above.
+    merged: Vec<bool>
+}
+
+struct Teller {
+    lines: Vec<Line>
+    /// For each paragraph in a table, the one that ends its row, or 0.
+    row_ends: Vec<u32>
+    /// Fields that never end, by position.
+    strays: Vec<u32>
+    cites: Vec<Cite>
+    boxes: Vec<Box>
+    pages: Vec<docread.codepage.Page>
+    cjk: Option<docread.cjk.Pages>
+    /// Text that waits to be written.
+    text: Vec<u8>
+    /// How many bytes of text and of changes were looked at. A small file can point to the same ones again and again.
+    work: u64
+}
+
+/// The most of them. Real files stay below a tenth of it.
+const MAX_WORK: u64 = 400_000_000
+
+/// Finds the paragraphs. `ends` are the positions after which another part of the text starts.
+fn Word.load_lines(w: Word, mut t: Teller, ends: Vec<u32>) -> bool {
+    let sections: Vec<u32> = []
+    let p = w.plc(6, 12)
+    for k in 1..=p.count { sections.push(w.pos(p, k)) }
+    let open: Vec<u32> = []
+    let part: u64 = 0
+    let all = true
+    for piece in w.pieces {
+        if !all { break }
+        let size: u64 = if piece.wide { 2 } else { 1 }
+        for i in 0..piece.to - piece.from {
+            let at = piece.at + i.to_u64() * size
+            let c = w.main[at]
+            if c > 0x15 || piece.wide && w.main[at + 1] != 0 { continue }
+            let cp = piece.from + i
+            while part < ends.len() && ends[part] <= cp {
+                for x in open { t.strays.push(x) }
+                open.clear()
+                part += 1
+            }
+            if c == 0x13 { open.push(cp) }
+            if c == 0x15 && open.len() > 0 { open.truncate(open.len() - 1) }
+            // Without a section that ends here it is only a page break.
+            if c == 0x0D || c == 7 || c == 0x0C && is_in(sections, cp + 1) {
+                if t.lines.len() >= MAX_LINES || t.work > MAX_WORK {
+                    all = false
+                    break
+                }
+                let look = w.look_of(piece, at)
+                t.work += 100 + piece.extra.to - piece.extra.from + look.row_more.to - look.row_more.from
+                t.lines.push(Line { to: cp + 1, mark: c, look })
+            }
+        }
+    }
+    for x in open { t.strays.push(x) }
+    let n = w.pieces.len()
+    if n > 0 && (t.lines.is_empty() || t.lines[t.lines.len() - 1].to < w.pieces[n - 1].to) { t.lines.push(Line { to: w.pieces[n - 1].to, mark: 0, look: Lines {} }) }
+    t.strays.sort()
+    t.row_ends = Vec.filled(t.lines.len(), 0)
+    let next: Vec<u32> = Vec.filled(MAX_DEPTH.to_u64() + 1, 0)
+    let i = t.lines.len()
+    while i > 0 {
+        i -= 1
+        let d = depth_of(t.lines[i].look).to_u64()
+        for k in d + 1..next.len() { next[k] = 0 }
+        if d == 0 { continue }
+        if ends_row(t.lines[i]) { next[d] = i.to_u32() }
+        t.row_ends[i] = next[d]
+    }
+    all
+}
+
+priv fn is_in(v: Vec<u32>, x: u32) -> bool {
+    let i = after(v, x.to_u64())
+    i > 0 && v[i - 1] == x
+}
+
+/// The properties of the paragraph whose mark is at `at`.
+priv fn Word.look_of(w: Word, piece: Piece, at: u64) -> Lines {
+    let (s, _, _) = w.look_up(w.paras, at)
+    let style: u64 = 0
+    let own = s
+    if s.to >= s.from + 2 {
+        style = docread.ole.u16_at(w.main, s.from).to_u64()
+        own.from += 2
+    }
+    let p = Lines {}
+    w.start_lines(mut p, style)
+    w.change_lines(mut p, own)
+    w.change_lines(mut p, piece.extra)
+    if piece.single is .Some(x) { change_line(mut p, of_old(x.0), x.1.to_u32()) }
+    p
+}
+
+priv fn depth_of(p: Lines) -> u32 { if p.in_table || p.depth > 0 { std.num.clamp(p.depth, 1, MAX_DEPTH) } else { 0 } }
+
+priv fn ends_row(l: Line) -> bool { if depth_of(l.look) > 1 { l.look.inner_row } else { l.look.row_end } }
+
+priv fn ends_cell(l: Line) -> bool { if depth_of(l.look) > 1 { l.look.inner_cell } else { l.mark == 7 } }
+
+/// Writes the text from `from` up to `to`. `fill` is the colour behind it.
+fn Word.tell(w: Word, mut t: Teller, mut s: docread.docx.Story, from: u32, to: u32, fill: u32, most: u64) {
+    let fields: Vec<Field> = []
+    let open: Vec<Table> = []
+    let cp = from
+    let i = first_line(t, from)
+    t.work += (to - from).to_u64()
+    while cp < to && i < t.lines.len() && s.out.len() <= most && t.work <= MAX_WORK {
+        let end = std.num.min(t.lines[i].to, to)
+        let depth = depth_of(t.lines[i].look).to_u64()
+        while open.len() > depth { end_table(mut s, mut open) }
+        while open.len() < depth {
+            if open.len() > 0 { w.start_cell(mut t, mut s, mut open, i) }
+            let index = s.m.tables.len()
+            s.mark(docread.docx.TABLE, index.to_u32())
+            s.m.tables.push(docread.docx.TableInfo { rows: 0, cells: 0, paras: 0, nested: false })
+            open.push(Table { index, rows: [], row: false, cell: false, fills: [], fill })
+        }
+        if depth > 0 && ends_row(t.lines[i]) {
+            end_row(mut s, mut open)
+        } else {
+            let behind = fill
+            if depth > 0 { behind = w.start_cell(mut t, mut s, mut open, i) }
+            w.tell_line(mut t, mut s, mut fields, cp, end, i, behind)
+            if depth > 0 {
+                s.m.tables[open[depth - 1].index].paras += 1
+                if ends_cell(t.lines[i]) { end_cell(mut s, mut open) }
+            }
+        }
+        cp = end
+        i += 1
+    }
+    while open.len() > 0 { end_table(mut s, mut open) }
+    s.code.clear()
+}
+
+/// The first paragraph that ends after `cp`.
+priv fn first_line(t: Teller, cp: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = t.lines.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.lines[mid].to <= cp { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Opens a row and a cell in the innermost table, if there is none, and returns the colour behind the cell.
+priv fn Word.start_cell(w: Word, mut t: Teller, mut s: docread.docx.Story, mut open: Vec<Table>, line: u64) -> u32 {
+    let k = open.len() - 1
+    if !open[k].row {
+        open[k].row = true
+        let at = s.m.cells.len()
+        s.mark(docread.docx.ROW, at.to_u32())
+        s.m.cells.push(docread.docx.CellInfo { span: 0, merged: false })
+        let row = Row { row: at, first: at + 1, edges: [], merged: [] }
+        // `line` can be deeper than this table, and then its row is not known here.
+        let end = t.row_ends[line].to_u64()
+        open[k].fills.clear()
+        if end > 0 && depth_of(t.lines[line].look).to_u64() == k + 1 {
+            w.describe(t.lines[end].look.row, mut row, mut open[k])
+            let more = t.lines[end].look.row_more
+            w.describe(more, mut row, mut open[k])
+            t.work += more.to - more.from + row.edges.len() * 16
+        }
+        open[k].rows.push(row)
+    }
+    if !open[k].cell {
+        open[k].cell = true
+        let at = s.m.cells.len()
+        s.mark(docread.docx.CELL, at.to_u32())
+        s.m.cells.push(docread.docx.CellInfo { span: 1, merged: false })
+    }
+    let n = open[k].rows.len() - 1
+    let i = s.m.cells.len() - 1 - open[k].rows[n].first
+    if i < open[k].fills.len() { open[k].fills[i] } else { open[k].fill }
+}
+
+/// Reads what the changes in `span` say about a row.
+priv fn Word.describe(w: Word, span: Span, mut row: Row, mut table: Table) {
+    let placed = false
+    let d = w.bytes(span)
+    let at: u64 = 0
+    while next_change(d, mut at, w.old) is .Some(x) {
+        let v = d[x.at..x.at + x.len]
+        if x.code == TABLE_ROW && v.len > 0 {
+            let n = v[0].to_u64()
+            if n > MAX_COLUMNS || v.len < 3 + n * 2 { continue }
+            row.edges.clear()
+            row.merged.clear()
+            for i in 0..=n { row.edges.push(signed(docread.ole.u16_at(v, 1 + i * 2))) }
+            let size: u64 = if w.old { 10 } else { 20 }
+            for i in 0..n { row.merged.push(docread.ole.u16_at(v, 3 + n * 2 + i * size) & 0x60 == 0x20) }
+        }
+        let first: u64 = match x.code { CELL_FILLS => 0, CELL_FILLS_2 => 22, CELL_FILLS_3 => 44, _ => 99 }
+        if first < 99 { for i in 0..v.len / 10 { table.shade(first + i, fill_at(v, i * 10)) } }
+        if x.code == CELL_FILLS_OLD { for i in 0..v.len / 2 { table.shade(i, old_fill_at(v, i * 2)) } }
+        // In a table in the middle or on the right, the rows do not start at the same place.
+        if x.code == TABLE_PLACE { placed = docread.ole.u16_at(v, 0) & 3 != 0 }
+        if x.code == TABLE_STYLE {
+            let style = docread.ole.u16_at(v, 0).to_u64()
+            // The plain table and the one with only lines have no colours. Others are not looked into.
+            if style < w.styles.len() && w.styles[style].id != 105 && w.styles[style].id != 154 { table.fill = docread.docx.UNKNOWN }
+        }
+    }
+    if placed && row.edges.len() > 0 {
+        let first = row.edges[0]
+        for i in 0..row.edges.len() { row.edges[i] -= first }
+    }
+}
+
+priv fn signed(v: u32) -> i32 { if v >= 0x8000 { v.to_i32() - 0x1_0000 } else { v.to_i32() } }
+
+priv fn Table.shade(mut t: Table, i: u64, fill: Option<u32>) {
+    let .Some(c) = fill else { return }
+    if i >= MAX_COLUMNS { return }
+    while t.fills.len() <= i { t.fills.push(t.fill) }
+    t.fills[i] = c
+}
+
+priv fn end_cell(mut s: docread.docx.Story, mut open: Vec<Table>) {
+    let k = open.len() - 1
+    if !open[k].cell { return }
+    open[k].cell = false
+    s.m.tables[open[k].index].cells += 1
+    s.mark(docread.docx.CELL_END, 0)
+}
+
+priv fn end_row(mut s: docread.docx.Story, mut open: Vec<Table>) {
+    let k = open.len() - 1
+    if !open[k].row { return }
+    end_cell(mut s, mut open)
+    open[k].row = false
+    s.m.tables[open[k].index].rows += 1
+    let n = open[k].rows.len() - 1
+    let first = open[k].rows[n].first
+    for i in 0..open[k].rows[n].merged.len() {
+        if first + i < s.m.cells.len() { s.m.cells[first + i].merged = open[k].rows[n].merged[i] }
+    }
+}
+
+/// Ends the innermost table, and lines up its cells: a cell that is as wide as several of another row covers their columns.
+priv fn end_table(mut s: docread.docx.Story, mut open: Vec<Table>) {
+    end_row(mut s, mut open)
+    let .Ok(t) = try open.pop() else { return }
+    s.mark(docread.docx.TABLE_END, 0)
+    if open.len() > 0 && s.m.tables[t.index].cells > 1 { s.m.tables[open[open.len() - 1].index].nested = true }
+    let all: Vec<i32> = []
+    for r in t.rows { for e in r.edges { all.push(e) } }
+    all.sort()
+    let edges: Vec<i32> = []
+    for e in all { if edges.is_empty() || e - edges[edges.len() - 1] > SNAP { edges.push(e) } }
+    if edges.len() < 2 || edges.len() > MAX_COLUMNS + 1 { return }
+    for k in 0..t.rows.len() {
+        let r = t.rows.view_of()[k]
+        if r.edges.is_empty() { continue }
+        let last = if k + 1 < t.rows.len() { t.rows[k + 1].row } else { s.m.cells.len() }
+        // Cells of a table in this one come in between, and then the cells can't be told apart by number.
+        if r.first + r.edges.len() - 1 != last { continue }
+        let column = column_of(edges, r.edges[0])
+        s.m.cells[r.row].span = column.to_u32()
+        for i in 1..r.edges.len() {
+            let next = column_of(edges, r.edges[i])
+            s.m.cells[r.first + i - 1].span = if next > column { (next - column).to_u32() } else { 1 }
+            column = std.num.max(next, column)
+        }
+    }
+}
+
+/// The last of `edges` that is not after `x`.
+priv fn column_of(edges: Vec<i32>, x: i32) -> u64 {
+    let lo: u64 = 0
+    let hi = edges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if edges[mid] <= x { lo = mid + 1 } else { hi = mid }
+    }
+    if lo > 0 { lo - 1 } else { 0 }
+}
+
+/// Writes the paragraph from `from` up to `to`.
+priv fn Word.tell_line(w: Word, mut t: Teller, mut s: docread.docx.Story, mut fields: Vec<Field>, from: u32, to: u32, line: u64, fill: u32) {
+    let look = t.lines[line].look
+    s.mark(docread.docx.PARA, s.m.paras.len().to_u32())
+    s.m.paras.push(look.para)
+    let style = look.para.style.to_u64()
+    let base = if style > 0 { w.styles[style - 1].chars } else { Chars {} }
+    let behind = look.fill ?? fill
+    let cites = t.cites_from(from)
+    let cp = from
+    let joined = false
+    while cp < to {
+        let k = w.piece(cp)
+        if k >= w.pieces.len() { break }
+        let piece = w.pieces.view_of()[k]
+        cp = std.num.max(cp, piece.from)
+        let size: u64 = if piece.wide { 2 } else { 1 }
+        let at = piece.at + (cp - piece.from).to_u64() * size
+        let (span, _, until) = w.look_up(w.chars, at)
+        let end = std.num.min(to, piece.to)
+        if end <= cp { break }
+        // Properties can change in the middle of a character only in a damaged file.
+        if until - at < (end - cp).to_u64() * size { end = cp + std.num.max((until - at) / size, 1).to_u32() }
+        if end <= cp { break }
+        while cites < t.cites.len() && t.cites[cites].at < cp { cites += 1 }
+        while cites < t.cites.len() && t.cites[cites].at == cp {
+            if count_code(fields) == 0 { s.mark(t.cites[cites].kind, t.cites[cites].number) }
+            cites += 1
+        }
+        if cites < t.cites.len() { end = std.num.min(end, t.cites[cites].at) }
+        let c = base
+        w.change_chars(mut c, base, w.bytes(span))
+        w.change_chars(mut c, base, w.bytes(piece.extra))
+        t.work += 20 + span.to - span.from + piece.extra.to - piece.extra.from
+        if piece.single is .Some(x) { change_char(mut c, base, of_old(x.0), x.1.to_u32(), [x.1, 0]) }
+        w.tell_run(mut t, mut s, mut fields, c, w.main.view_of()[at..at + (end - cp).to_u64() * size], piece.wide, cp, behind)
+        joined = c.deleted
+        cp = end
+    }
+    // Without its mark a paragraph runs on into the next one.
+    if joined && !ends_cell(t.lines[line]) { return }
+    s.mark(docread.docx.PARA_END, 0)
+    let b = t.boxes_from(from)
+    while b < t.boxes.len() && t.boxes[b].at < to {
+        let x = t.boxes.view_of()[b]
+        let (a, z) = (x.from, x.to)
+        t.boxes[b].from = z
+        if a < z { w.tell(mut t, mut s, a, z, docread.docx.UNKNOWN, std.u64.MAX) }
+        b += 1
+    }
+}
+
+priv fn Teller.cites_from(t: Teller, cp: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = t.cites.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.cites[mid].at < cp { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn Teller.boxes_from(t: Teller, cp: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = t.boxes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.boxes[mid].at < cp { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn count_code(fields: Vec<Field>) -> u64 {
+    if fields.is_empty() { return 0 }
+    let top = fields.view_of()[fields.len() - 1]
+    top.outer + if top.code { 1 } else { 0 }
+}
+
+/// Writes characters that look the same. The first is at position `cp`.
+priv fn Word.tell_run(w: Word, mut t: Teller, mut s: docread.docx.Story, mut fields: Vec<Field>, c: Chars, d: [u8], wide: bool, cp: u32, fill: u32) {
+    let why = if c.deleted { docread.docx.DELETED } else { c.look.why(c.look.fill ?? fill) }
+    let bits: u8 = (if c.bold ?? false { 1u8 } else { 0 }) | (if c.italic ?? false { 2u8 } else { 0 })
+    let font = (c.font ?? 0).to_u64()
+    let symbol: u8 = 0
+    let page = w.page
+    if font < w.fonts.len() {
+        symbol = w.fonts[font].symbol
+        if w.old && w.fonts[font].page != 0 { page = w.fonts[font].page }
+    }
+    // The symbol stands in for an opening bracket.
+    if c.symbol is .Some(x) && d.len == (if wide { 2u64 } else { 1 }) && d[0] == '(' {
+        let of = if x.0.to_u64() < w.fonts.len() { w.fonts[x.0.to_u64()].symbol } else { 0u8 }
+        let _ = t.text.push_scalar(docread.symbols.symbol(of, x.1))
+        t.flush(mut s, fields, why, bits)
+        return
+    }
+    let size: u64 = if wide { 2 } else { 1 }
+    let n = d.len / size
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < n {
+        let u = d[i * size].to_u32() | (if wide { d[i * 2 + 1].to_u32() << 8 } else { 0 })
+        if u >= 32 && (symbol == 0 || u == 32 || u > 0xFF && (u < 0xF020 || u > 0xF0FF)) {
+            i += 1
+            continue
+        }
+        t.add(w, page, d[from * size..i * size], wide)
+        from = i + 1
+        match u {
+            0x09 => t.text.push('\t'),
+            0x1E => t.text.push_str("\u{2011}"),
+            0x0B | 0x0C | 0x0E => {
+                t.flush(mut s, fields, why, bits)
+                if why == 0 && count_code(fields) == 0 { s.out.push_byte('\n') }
+            }
+            0x13 | 0x14 | 0x15 => {
+                t.flush(mut s, fields, why, bits)
+                field(mut s, mut fields, u, is_in(t.strays, cp + i.to_u32()), why)
+            }
+            _ => if u >= 32 { let _ = t.text.push_scalar(docread.symbols.symbol(symbol, u)) },
+        }
+        i += 1
+    }
+    t.add(w, page, d[from * size..n * size], wide)
+    t.flush(mut s, fields, why, bits)
+}
+
+/// Adds text to what waits.
+priv fn Teller.add(mut t: Teller, w: Word, page: u32, d: [u8], wide: bool) {
+    if d.len == 0 { return }
+    if wide && !w.old {
+        docread.ole.push_utf16(d, mut t.text)
+        return
+    }
+    if !wide {
+        t.decode(page, d)
+        return
+    }
+    // One or two bytes in the code page of the font.
+    let far = if is_far(page) { page } else { w.far_page }
+    let near = if !is_far(page) { page } else if is_far(w.page) { 1252u32 } else { w.page }
+    let bytes: Vec<u8> = []
+    let of = near
+    for i in 0..d.len / 2 {
+        let (low, high) = (d[i * 2], d[i * 2 + 1])
+        // Other high bytes do not stand for anything.
+        let two = high >= 0x80
+        let next = if two || far == 932 && page == far && low >= 0xA1 && low < 0xE0 { far } else { near }
+        if next != of {
+            t.decode(of, bytes)
+            bytes.clear()
+            of = next
+        }
+        if two { bytes.push(high) }
+        bytes.push(low)
+    }
+    t.decode(of, bytes)
+}
+
+priv fn Teller.decode(mut t: Teller, page: u32, d: [u8]) {
+    let k: u64 = 0
+    while k < t.pages.len() && t.pages[k].id != page { k += 1 }
+    if k == t.pages.len() { t.pages.push(docread.codepage.Page.new(page, t.cjk)) }
+    t.pages[k].decode(d, mut t.text)
+}
+
+/// Writes what waits, unless it is part of a field's instruction.
+priv fn Teller.flush(mut t: Teller, mut s: docread.docx.Story, fields: Vec<Field>, why: u8, bits: u8) {
+    if t.text.is_empty() { return }
+    let text = std.mem.take(mut t.text)
+    if count_code(fields) == 0 {
+        if why == 0 { s.emphasis(bits) }
+        s.marked_text(text, why)
+    } else if fields[fields.len() - 1].code { s.code.push_bytes(text) }
+}
+
+/// A field is an instruction, a separator and a result. Only the result is shown.
+priv fn field(mut s: docread.docx.Story, mut fields: Vec<Field>, c: u32, stray: bool, why: u8) {
+    if c == 0x13 {
+        if !stray { fields.push(Field { outer: count_code(fields), code: true, from: s.code.len(), link: false }) }
+        return
+    }
+    if fields.is_empty() { return }
+    let top = fields.len() - 1
+    if c == 0x14 && fields[top].code {
+        fields[top].code = false
+        if count_code(fields) == 0 {
+            quote(mut s, fields[top].from)
+            fields[top].link = s.field_link(fields[top].from)
+        }
+    }
+    if c == 0x15 {
+        if fields[top].link { s.mark(docread.docx.LINK_END, 0) }
+        let text: Vec<u8> = if fields[top].code { shown_by(s.code.view_of()[fields[top].from..]) } else { [] }
+        s.code.truncate(fields[top].from)
+        fields.truncate(top)
+        if text.len() == 0 { return }
+        if count_code(fields) == 0 { s.marked_text(text, why) } else { s.code.push_bytes(text) }
+    }
+}
+
+/// Puts quotes around the address of a link that has none, as `Story.field_link` looks for them.
+priv fn quote(mut s: docread.docx.Story, from: u64) {
+    let d = s.code.view_of()[from..]
+    if std.bytes.find_byte(d, 0, d.len, '"') < d.len { return }
+    let text = std.text.from_utf8_lossy(d).trim().clone()
+    if !text.starts_with("HYPERLINK ") { return }
+    let rest = text[10..].trim()
+    if rest.starts_with("\\") { return }
+    let to = std.bytes.find_byte(std.bytes.of_str(rest), 0, rest.len(), ' ')
+    s.code.truncate(from)
+    s.code.push_str("HYPERLINK \"${rest[..to]}\"")
+}
+
+/// What a field without a result shows: the symbol it names, or the text of a button. It is only looked at, never run.
+priv fn shown_by(code: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let text = std.text.from_utf8_lossy(code).trim().clone()
+    let low = std.text.ascii_lower_str(text)
+    if low.starts_with("macrobutton ") {
+        let rest = text[12..].trim()
+        let d = std.bytes.of_str(rest)
+        let name = std.bytes.find_byte(d, 0, d.len(), ' ')
+        // It is copied again for each field around it.
+        if d.len() <= MAX_BUTTON { out.push_bytes(d[name..]) }
+    }
+    if low.starts_with("symbol ") {
+        let words: Vec<str> = []
+        for x in low.split(" ") { if x != "" && words.len() < 20 { words.push(x.clone()) } }
+        if words.len() < 2 { return out }
+        let sign = if words[1].starts_with("0x") { std.num.parse_u64_radix(words[1][2..], 16) ?? 0 } else { std.num.parse_u64(words[1]) ?? 0 }
+        let font: u8 = 0
+        for i in 1..words.len() { if words[i - 1] == "\\f" { font = docread.symbols.symbol_font(words[i].replace("\"", "")) } }
+        if sign >= 32 && sign < 0xD800 { let _ = out.push_scalar(docread.symbols.symbol(font, sign.to_u32())) }
+    }
+    out
+}

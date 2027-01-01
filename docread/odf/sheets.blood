@@ -1,0 +1,373 @@
+/// Spreadsheets: the cells as the program last showed them.
+namespace docread.odf
+
+const COLUMN: u64 = docread.markup.code("table-column")
+const SHAPES: u64 = docread.markup.code("shapes")
+const TRACKED: u64 = docread.markup.code("tracked-changes")
+const CONDITION: u64 = docread.markup.code("conditional-format")
+const TARGET: u64 = docread.markup.code("target-range-address")
+const TABLE_SOURCE: u64 = docread.markup.code("table-source")
+const CELL_STYLE: u64 = docread.markup.code("default-cell-style-name")
+const VALUE_TYPE: u64 = docread.markup.code("value-type")
+
+const MAX_SHEETS: u64 = 10_000
+const MAX_COLUMNS: u64 = 16_384
+const MAX_ROWS: u64 = 1_048_576
+/// Cells and hidden rows that a file may have through repeats, where a few bytes stand for millions. Long texts count for more.
+const MAX_COPIES: u64 = 1_000_000
+
+/// A sheet while it is read. Rows and columns count from 1.
+struct Grid {
+    s: docread.xlsx.Sheet
+    row: u64
+    col: u64
+    /// The styles that whole columns and the current row give to their cells.
+    columns: Vec<(u64, Ink)>
+    row_ink: Option<Ink>
+    /// Where shapes start that float over the cells.
+    shapes: Vec<u64>
+}
+
+/// What is known about a cell before its content is read.
+@derive(Copy)
+struct Ink {
+    look: Look = Look {}
+    paper: i64 = WHITE
+    /// Conditions may colour it, so that it may well be seen.
+    varies: bool = false
+}
+
+/// Reads every sheet up to the end of the body.
+fn Reader.sheets(mut r: Reader, d: [u8], mut at: u64) {
+    r.is_sheets = true
+    while !r.f.full {
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .Eof || t.kind is .End { return }
+        if t.kind is .Broken {
+            r.damaged = true
+            return
+        }
+        if t.name == TRACKED { r.left_out = true }
+        if !(t.kind is .Start) { continue }
+        if r.tags.lookup(t.name) != .Some(Tag.Table) {
+            docread.markup.skip(d, mut at)
+            continue
+        }
+        r.f.part += 1
+        if r.f.part > MAX_SHEETS {
+            r.f.full = true
+            return
+        }
+        let name = t.value(d, NAME)
+        let gone = if r.s.find(r.part, "table", t.value(d, STYLE_NAME)) is .Some(i) { r.s.list[i].hidden } else { false }
+        let g = Grid { s: docread.xlsx.Sheet.new(), row: 1, col: 1, columns: [], row_ink: .None, shapes: [] }
+        r.grid(d, mut at, mut g)
+        r.f.b.parts.push(docread.model.Part { name: name.clone(), width: 0.0, height: 0.0 })
+        let before = r.f.b.blocks.len()
+        docread.xlsx.write_sheet(mut r.f.b, mut g.s, name, r.f.part, gone)
+        if g.shapes.is_empty() { continue }
+        if !gone && r.f.b.blocks.len() == before { r.f.b.block(.Heading { level: 1 }, docread.model.Place { part: r.f.part }, name, []) }
+        for from in g.shapes { r.shape(d, from, if gone { .Some(.Marked) } else { .None }) }
+        r.f.flush()
+    }
+}
+
+/// Reads a sheet, whose start tag was just read.
+priv fn Reader.grid(mut r: Reader, d: [u8], mut at: u64, mut g: Grid) {
+    // Groups of rows and columns only hold others.
+    let depth: u64 = 1
+    while depth > 0 && !r.f.full {
+        let from = at
+        let t = docread.markup.next(d, mut at)
+        match t.kind {
+            .End => depth -= 1,
+            .Start | .Empty => {
+                let open = t.kind is .Start
+                let tag = r.tags.lookup(t.name) ?? Tag.Other
+                if t.name == COLUMN {
+                    let n = std.num.clamp(t.int(d, COLUMNS_REPEATED) ?? 1, 1, MAX_COLUMNS.to_i64()).to_u64()
+                    if r.is_folded(d, t, "table-column") { g.s.hide_columns(g.col, g.col + n - 1) }
+                    g.col += n
+                    if g.columns.len() < MAX_COLUMNS { g.columns.push((g.col, r.ink(t.value(d, CELL_STYLE)))) }
+                    if open { docread.markup.skip(d, mut at) }
+                } else if tag is .Row {
+                    let n = std.num.clamp(t.int(d, ROWS_REPEATED) ?? 1, 1, MAX_ROWS.to_i64()).to_u64()
+                    g.row_ink = if t.raw(d, CELL_STYLE).len > 0 { .Some(r.ink(t.value(d, CELL_STYLE))) } else { .None }
+                    g.col = 1
+                    let first = g.s.cells.len()
+                    if open { r.row(d, mut at, mut g) }
+                    r.repeat_row(mut g, first, n, r.is_folded(d, t, "table-row"))
+                } else if t.name == SHAPES {
+                    if open { r.floating(d, mut at, mut g) }
+                } else if t.name == TABLE_SOURCE {
+                    r.left_out = true
+                    if open { docread.markup.skip(d, mut at) }
+                } else if tag is .Forms || t.name == CONDITION || t.name == docread.markup.code("named-expressions") {
+                    if t.name == CONDITION { g.s.paint(without_sheets(t.value(d, TARGET))) }
+                    if open { docread.markup.skip(d, mut at) }
+                } else if tag is .Frame || tag is .Shape {
+                    g.shapes.push(from)
+                    if open { docread.markup.skip(d, mut at) }
+                } else if open { depth += 1 }
+            }
+            .Text | .Cdata => {}
+            _ => {
+                r.damaged = true
+                return
+            }
+        }
+    }
+}
+
+/// `'My sheet'.A1:'My sheet'.B5` as `A1:B5`.
+priv fn without_sheets(ranges: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let quoted = false
+    for c in std.bytes.of_str(ranges) {
+        if c == '\'' { quoted = !quoted } else if !quoted {
+            if c == '.' { while out.len() > 0 && out[out.len() - 1] != ' ' && out[out.len() - 1] != ':' { out.truncate(out.len() - 1) } } else { out.push(c) }
+        }
+    }
+    out
+}
+
+priv fn Reader.is_folded(mut r: Reader, d: [u8], t: docread.markup.Token, family: str) -> bool {
+    let v = t.raw(d, VISIBILITY)
+    let style = r.s.find(r.part, family, t.value(d, STYLE_NAME))
+    v == b"collapse" || v == b"filter" || style is .Some(i) && r.s.list[i].thin
+}
+
+/// Notes where each shape starts, up to the end of the element around them.
+priv fn Reader.floating(mut r: Reader, d: [u8], mut at: u64, mut g: Grid) {
+    loop {
+        let from = at
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .End || t.kind is .Eof || t.kind is .Broken { return }
+        if t.kind is .Start {
+            g.shapes.push(from)
+            docread.markup.skip(d, mut at)
+        }
+    }
+}
+
+/// Moves on to the next row, after `n` times the one whose cells start at `first`.
+priv fn Reader.repeat_row(mut r: Reader, mut g: Grid, first: u64, n: u64, hidden: bool) {
+    let last = g.s.cells.len()
+    if last > first {
+        for k in 1..n {
+            if g.row + k > MAX_ROWS || r.f.full { break }
+            for i in first..last {
+                let c = g.s.cells[i]
+                if !r.copies((c.to - c.from) + 1) { break }
+                g.s.cells.push(docread.xlsx.Cell { row: (g.row + k).to_u32(), ..c })
+            }
+        }
+    }
+    if hidden {
+        for k in 0..n {
+            if g.row + k > MAX_ROWS || r.copied >= MAX_COPIES { break }
+            r.copied += 1
+            g.s.hidden_rows.push((g.row + k).to_u32())
+        }
+    }
+    g.row += n
+}
+
+/// Counts one more copy of a cell with `size` bytes. False if there were too many.
+priv fn Reader.copies(mut r: Reader, size: u64) -> bool {
+    r.copied += 1 + size / 16
+    r.size += size
+    if r.copied > MAX_COPIES || r.size > r.room { r.f.full = true }
+    !r.f.full
+}
+
+/// Reads the cells of a row, whose start tag was just read.
+priv fn Reader.row(mut r: Reader, d: [u8], mut at: u64, mut g: Grid) {
+    while !r.f.full {
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .End || t.kind is .Eof || t.kind is .Broken { return }
+        if t.kind is .Text || t.kind is .Cdata { continue }
+        let tag = r.tags.lookup(t.name) ?? Tag.Other
+        if !(tag is .Cell || tag is .Covered) {
+            if t.kind is .Start { docread.markup.skip(d, mut at) }
+            continue
+        }
+        let n = std.num.clamp(t.int(d, COLUMNS_REPEATED) ?? 1, 1, MAX_COLUMNS.to_i64()).to_u64()
+        if g.row > MAX_ROWS || g.col > MAX_COLUMNS {
+            r.damaged = true
+            if t.kind is .Start { docread.markup.skip(d, mut at) }
+            continue
+        }
+        r.cell(d, t, mut at, mut g)
+        let wide = std.num.clamp(t.int(d, COLUMNS_SPANNED) ?? 1, 1, MAX_COLUMNS.to_i64()).to_u64()
+        let high = std.num.clamp(t.int(d, ROWS_SPANNED) ?? 1, 1, MAX_ROWS.to_i64()).to_u64()
+        if wide > 1 || high > 1 {
+            g.s.merges.push(docread.xlsx.Area {
+                row0: g.row.to_u32(), col0: g.col.to_u32(), row1: std.num.min(g.row + high - 1, MAX_ROWS).to_u32(), col1: std.num.min(g.col + wide - 1, MAX_COLUMNS).to_u32(),
+            })
+        }
+        g.col += n
+    }
+}
+
+/// Reads a cell, whose start tag is `t`, with its copies to the right.
+priv fn Reader.cell(mut r: Reader, d: [u8], t: docread.markup.Token, mut at: u64, mut g: Grid) {
+    let from = g.s.text.len()
+    let ink = r.cell_ink(d, t, g)
+    let (gone, said) = if t.kind is .Start { r.content(d, mut at, ink, mut g) } else { (0u8, false) }
+    if g.s.text.len() == from {
+        // Programs that only store the value leave out the text. An empty one is from a format that shows nothing.
+        let value = stored(d, t)
+        if value == "" || said && (value == "0" || t.raw(d, VALUE_TYPE) == b"string") { return }
+        g.s.text.push_str(value)
+        gone = if said { docread.xlsx.INVISIBLE } else { r.ink_gone(ink) }
+    }
+    r.size += g.s.text.len() - from
+    if r.size > r.room { r.f.full = true }
+    let n = std.num.clamp(t.int(d, COLUMNS_REPEATED) ?? 1, 1, (MAX_COLUMNS - g.col + 1).to_i64()).to_u64()
+    for k in 0..n {
+        if k > 0 && !r.copies(g.s.text.len() - from + 1) { return }
+        g.s.cells.push(docread.xlsx.Cell { row: g.row.to_u32(), col: (g.col + k).to_u32(), from, to: g.s.text.len(), gone })
+    }
+}
+
+/// The result that a cell keeps next to its text, as far as the file says it.
+priv fn stored(d: [u8], t: docread.markup.Token) -> str {
+    let name = match t.value(d, VALUE_TYPE) { "date" => "date-value", "time" => "time-value", "boolean" => "boolean-value", "string" => "string-value", _ => "value" }
+    t.value(d, docread.markup.code(name))
+}
+
+/// The cell's own style counts, then that of its row, then that of its column.
+priv fn Reader.cell_ink(mut r: Reader, d: [u8], t: docread.markup.Token, g: Grid) -> Ink {
+    if t.raw(d, STYLE_NAME).len > 0 { return r.ink(t.value(d, STYLE_NAME)) }
+    if g.row_ink is .Some(ink) { return ink }
+    let i = std.slice.partition_point(g.columns) { c => c.0 <= g.col }
+    if i < g.columns.len() { g.columns[i].1 } else { r.ink("") }
+}
+
+priv fn Reader.ink(mut r: Reader, name: str) -> Ink {
+    let .Some(i) = r.s.find(r.part, "table-cell", name) else { return Ink {} }
+    let fill = r.s.list[i].fill
+    Ink { look: r.s.list[i].look, paper: if fill >= 0 || fill == UNKNOWN { fill } else { WHITE }, varies: r.s.list[i].varies }
+}
+
+/// Why text that looks like this can't be seen, as `Cell.gone` says it.
+priv fn Reader.ink_gone(r: Reader, ink: Ink) -> u8 {
+    if (ink.look.size ?? 9.0) <= 2.0 { return docread.xlsx.TINY }
+    if !ink.varies && ink.look.ink >= 0 && ink.paper >= 0 && docread.opc.near(ink.look.ink.to_u32(), ink.paper.to_u32()) { docread.xlsx.FAINT } else { 0 }
+}
+
+/// Reads what is in a cell up to its end: text, comments and shapes. Returns whether the text can be seen, as `Cell.gone`
+/// says it, and whether there was a paragraph at all.
+priv fn Reader.content(mut r: Reader, d: [u8], mut at: u64, ink: Ink, mut g: Grid) -> (u8, bool) {
+    let from = g.s.text.len()
+    let looks: Vec<Look> = [ink.look]
+    let paras: u64 = 0
+    // What of the text is in view, and the links in it.
+    let gone = docread.xlsx.FAINT
+    let links: u64 = 0
+    let url = ""
+    let space = true
+    let depth: u64 = 1
+    while depth > 0 {
+        let start = at
+        let t = docread.markup.next(d, mut at)
+        let out: Vec<u8> = []
+        match t.kind {
+            .End => {
+                depth -= 1
+                looks.truncate(std.num.max(depth, 1))
+                continue
+            }
+            .Text | .Cdata => if paras > 0 && depth > 1 { squeeze(d, t, mut space, mut out) },
+            .Start | .Empty => {
+                let tag = r.tags.lookup(t.name) ?? Tag.Other
+                let enter = true
+                let look = looks[looks.len() - 1]
+                match tag {
+                    .Para => {
+                        if paras > 0 { g.s.text.push('\n') }
+                        paras += 1
+                        space = true
+                    }
+                    .Span => if r.s.find(r.part, "text", t.value(d, STYLE_NAME)) is .Some(i) { look = look.under(r.s.list[i].look) },
+                    .Spaces => for _ in 0..std.num.clamp(t.int(d, COUNT) ?? 1, 1, 64) { out.push(' ') },
+                    .Tab => out.push(' '),
+                    .LineBreak => out.push('\n'),
+                    .Anchor => {
+                        links += 1
+                        url = t.value(d, HREF)
+                    }
+                    .Annotation => {
+                        if t.kind is .Start { g.s.comment(g.row, g.col, r.remark(d, mut at), false) }
+                        continue
+                    }
+                    .Frame | .Shape => {
+                        g.shapes.push(start)
+                        enter = false
+                    }
+                    .Table | .Skipped | .Ruby | .Forms => {
+                        r.left_out = r.left_out || tag is .Table
+                        enter = false
+                    }
+                    _ => {}
+                }
+                if t.kind is .Start {
+                    if enter {
+                        depth += 1
+                        if depth < MAX_DEPTH { looks.push(look) }
+                    } else { docread.markup.skip(d, mut at) }
+                }
+            }
+            _ => {
+                r.damaged = true
+                break
+            }
+        }
+        if out.is_empty() { continue }
+        g.s.text.push_bytes(out)
+        if gone != 0 && !std.bytes.trim_ascii(out).is_empty() { gone = r.ink_gone(Ink { look: looks[looks.len() - 1], ..ink }) }
+    }
+    if std.bytes.trim_ascii(g.s.text.view_of()[from..]).is_empty() { g.s.text.truncate(from) }
+    if links == 1 && g.s.text.len() > from {
+        let (row, col) = (g.row.to_u32(), g.col.to_u32())
+        g.s.link(docread.xlsx.Area { row0: row, col0: col, row1: row, col1: col }, url)
+    }
+    (gone, paras > 0)
+}
+
+/// The text of a comment, whose start tag was just read, after the name of its author.
+priv fn Reader.remark(mut r: Reader, d: [u8], mut at: u64) -> std.bytes.Bytes {
+    let out: Vec<u8> = []
+    let depth: u64 = 1
+    let paras: u64 = 0
+    let space = true
+    while depth > 0 {
+        let t = docread.markup.next(d, mut at)
+        match t.kind {
+            .End => depth -= 1,
+            .Text | .Cdata => if paras > 0 { squeeze(d, t, mut space, mut out) },
+            .Start | .Empty => {
+                let tag = r.tags.lookup(t.name) ?? Tag.Other
+                if tag is .Creator && t.kind is .Start {
+                    let name = text_of(d, mut at)
+                    if name.trim() != "" { out.push_str("${name.trim()}: ") }
+                    continue
+                }
+                if tag is .Date || tag is .Skipped || tag is .Ruby {
+                    if t.kind is .Start { docread.markup.skip(d, mut at) }
+                    continue
+                }
+                if tag is .Para {
+                    if paras > 0 { out.push('\n') }
+                    paras += 1
+                    space = true
+                } else if tag is .Spaces || tag is .Tab { out.push(' ') } else if tag is .LineBreak { out.push('\n') }
+                if t.kind is .Start { depth += 1 }
+            }
+            _ => break,
+        }
+    }
+    if paras == 0 { return std.bytes.Bytes.new() }
+    std.bytes.Bytes.from_vec(move out)
+}

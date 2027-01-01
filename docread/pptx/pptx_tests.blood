@@ -2,28 +2,34 @@ namespace docread.pptx
 
 priv const MAIN: str = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
 
+priv const LINKS: str = "<Relationship Id=\"u\" Type=\"x/hyperlink\" Target=\"https://a.example/?a=(1)\" TargetMode=\"External\"/><Relationship Id=\"v\" Type=\"x/hyperlink\" Target=\"file:///etc/passwd\" TargetMode=\"External\"/><Relationship Id=\"c\" Type=\"x/comments\" Target=\"../c.xml\"/>"
+
 /// A presentation of 720 by 540 points. Each slide is its attributes, the content of its shape tree and its notes.
-priv fn deck(slides: [(str, str, str)]) -> Vec<u8> {
+priv fn deck(slides: [(str, str, str)]) -> Vec<u8> { zip.Archive.to_bytes(parts(slides)) }
+
+/// The same, for more parts: `ppt/c.xml` has the comments of the first slide, and `ppt/a.xml` their authors.
+priv fn parts(slides: [(str, str, str)]) -> zip.Archive {
     let z = zip.Archive.new()
     let list = ""
     let rels = ""
     for i in 0..slides.len {
         // Later slides have smaller part names.
         let n = 9 - i
+        let more = if i == 0 { LINKS } else { "" }
         list.push("<p:sldId id=\"${256 + i}\" r:id=\"r$i\"/>")
         rels.push("<Relationship Id=\"r$i\" Type=\"x/slide\" Target=\"slides/slide$n.xml\"/>")
         add(mut z, "ppt/slides/slide$n.xml", "<p:sld $MAIN ${slides[i].0}><p:cSld><p:spTree>${slides[i].1}</p:spTree></p:cSld></p:sld>")
-        add(mut z, "ppt/slides/_rels/slide$n.xml.rels", "<Relationships><Relationship Id=\"l\" Type=\"x/slideLayout\" Target=\"../l.xml\"/><Relationship Id=\"n\" Type=\"x/notesSlide\" Target=\"../n$n.xml\"/></Relationships>")
+        add(mut z, "ppt/slides/_rels/slide$n.xml.rels", "<Relationships><Relationship Id=\"l\" Type=\"x/slideLayout\" Target=\"../l.xml\"/><Relationship Id=\"n\" Type=\"x/notesSlide\" Target=\"../n$n.xml\"/>$more</Relationships>")
         add(mut z, "ppt/n$n.xml", "<p:notes $MAIN><p:cSld><p:spTree>${box("type=\"body\"", "", "<a:p><a:r><a:t>${slides[i].2}</a:t></a:r></a:p>")}</p:spTree></p:cSld></p:notes>")
     }
     add(mut z, "ppt/presentation.xml", "<p:presentation $MAIN><p:sldIdLst>$list</p:sldIdLst><p:sldSz cx=\"9144000\" cy=\"6858000\"/></p:presentation>")
-    add(mut z, "ppt/_rels/presentation.xml.rels", "<Relationships>$rels</Relationships>")
+    add(mut z, "ppt/_rels/presentation.xml.rels", "<Relationships>$rels<Relationship Id=\"a\" Type=\"x/commentAuthors\" Target=\"a.xml\"/></Relationships>")
     add(mut z, "ppt/l.xml", "<p:sldLayout $MAIN><p:cSld><p:spTree>${box("type=\"body\" idx=\"1\"", at(36, 120, 648, 356), "")}</p:spTree></p:cSld></p:sldLayout>")
     add(mut z, "ppt/_rels/l.xml.rels", "<Relationships><Relationship Id=\"m\" Type=\"x/slideMaster\" Target=\"m.xml\"/></Relationships>")
     add(mut z, "ppt/_rels/m.xml.rels", "<Relationships><Relationship Id=\"t\" Type=\"x/theme\" Target=\"t.xml\"/></Relationships>")
     add(mut z, "ppt/m.xml", "<p:sldMaster $MAIN><p:cSld><p:bg><p:bgRef idx=\"1001\"><a:schemeClr val=\"bg1\"/></p:bgRef></p:bg><p:spTree/></p:cSld><p:clrMap bg1=\"lt1\" tx1=\"dk1\"/><p:txStyles><p:bodyStyle><a:lvl1pPr><a:buChar char=\"-\"/></a:lvl1pPr><a:lvl2pPr><a:buChar char=\"-\"/></a:lvl2pPr></p:bodyStyle></p:txStyles></p:sldMaster>")
     add(mut z, "ppt/t.xml", "<a:theme $MAIN><a:themeElements><a:clrScheme><a:dk1><a:sysClr val=\"windowText\" lastClr=\"000000\"/></a:dk1><a:lt1><a:srgbClr val=\"FFFFFF\"/></a:lt1></a:clrScheme></a:themeElements></a:theme>")
-    zip.Archive.to_bytes(z)
+    z
 }
 
 priv fn add(mut z: zip.Archive, name: str, text: str) { z.put(name, text, .Deflated) catch { _ => {} } }
@@ -91,4 +97,55 @@ test "the order of the file, after a heading that was drawn last" {
     let high = box("", at(0, 100, 90, 20), line("", ">", "high"))
     let head = box("", at(0, 10, 90, 20), line("", ">", "head"))
     assert open("$low$high$head")?.text == "head\n\nlow\n\nhigh\n"
+}
+
+test "runs of one style are one, and a link is a link" {
+    let d = open(box("", at(0, 0, 90, 90), "<a:p><a:r><a:rPr b=\"1\" i=\"1\"/><a:t>21</a:t></a:r><a:r><a:rPr b=\"1\" i=\"1\" strike=\"noStrike\"/><a:t>st</a:t></a:r><a:r><a:t> </a:t></a:r><a:r><a:rPr i=\"1\"/><a:t>c</a:t></a:r><a:r><a:rPr strike=\"sngStrike\"/><a:t> off</a:t></a:r></a:p>"))?
+    assert d.text == "***21st*** *c* ~~off~~\n"
+    let links = open(box("", at(0, 0, 90, 90), "<a:p><a:r><a:rPr><a:hlinkClick r:id=\"u\"/></a:rPr><a:t>here</a:t></a:r><a:r><a:rPr><a:hlinkClick r:id=\"v\"/></a:rPr><a:t> there</a:t></a:r></a:p>"))?
+    assert links.text == "[here](https://a.example/?a=%281%29) there\n"
+}
+
+test "footers are set apart once, and pictures and comments are read" {
+    let footer = box("type=\"ftr\"", "", line("", ">", "Draft 3"))
+    let picture = "<p:pic><p:nvPicPr><p:cNvPr id=\"3\" name=\"y\" descr=\"Two boats\"/><p:nvPr/></p:nvPicPr><p:spPr>${at(0, 0, 9, 9)}</p:spPr></p:pic>"
+    let file = parts([("", "$footer$picture", ""), ("", footer, "")])
+    add(mut file, "ppt/a.xml", "<p:cmAuthorLst $MAIN><p:cmAuthor id=\"4\" name=\"Ann\"/></p:cmAuthorLst>")
+    add(mut file, "ppt/c.xml", "<p:cmLst $MAIN><p:cm authorId=\"4\"><p:text>Why?</p:text></p:cm></p:cmLst>")
+    let d = read(zip.Archive.to_bytes(file), docread.opc.Limits {})?.document
+    assert d.text == "Picture: Two boats\n\nAnn: Why?\n"
+    assert d.running.len() == 1 && d.running[0].text == "Draft 3"
+}
+
+/// The texts that are hidden in `shapes`, each after its reason.
+priv fn secrets(shapes: str) -> str fails { docread.opc.Error } {
+    let out = ""
+    for h in open(shapes)?.hidden { out.push("${h.why.name()} ${h.text};") }
+    out
+}
+
+test "text under something solid is covered, unless that is turned, moves, or leaves a part of it in view" {
+    let text = box("", at(100, 100, 200, 50), line("", ">", "x"))
+    let fill = "<a:solidFill><a:srgbClr val=\"000000\"/></a:solidFill>"
+    let bar = box("", "${at(90, 90, 300, 100)}<a:prstGeom prst=\"rect\"/>$fill", "")
+    assert secrets("$text$bar")? == "covered x;" && secrets("$bar$text")? == ""
+    for other in [
+        box("", "${at(90, 90, 100, 100)}$fill", ""), bar.replace("<a:xfrm>", "<a:xfrm rot=\"60000\">"), bar.replace("\"rect\"", "\"ellipse\""),
+        bar.replace("<a:srgbClr val=\"000000\"/>", "<a:srgbClr val=\"000000\"><a:alpha val=\"50000\"/></a:srgbClr>"), bar.replace(fill, "<a:noFill/>"),
+        bar.replace("name=\"x\"", "name=\"x\" hidden=\"1\""), "$bar</p:spTree></p:cSld><p:timing><p:spTgt spid=\"2\"/></p:timing><p:cSld><p:spTree>",
+    ] { assert secrets("$text$other")? == "" }
+}
+
+test "text is compared with the last thing drawn under it, and with the fill of its cell" {
+    let white = "><a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill>"
+    let text = box("", at(100, 100, 200, 50), line("", white, "x"))
+    let dark = "<a:solidFill><a:srgbClr val=\"000000\"/></a:solidFill>"
+    let under = at(90, 90, 300, 100)
+    assert secrets("${box("", under, "")}$text")? == "faint x;" && secrets("${box("", "$under$dark", "")}$text")? == ""
+    assert secrets("${box("", "$under$dark", "")}${box("", "$under${dark.replace("000000", "FFFFFF")}", "")}$text")? == "faint x;"
+    let cells = ""
+    for look in ["", dark, dark.replace("000000", "FFFFFF")] { cells.push("<a:tc><a:txBody>${line("", white, "y")}</a:txBody><a:tcPr>$look</a:tcPr></a:tc>") }
+    let table = "<p:graphicFrame><p:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"900000\" cy=\"90000\"/></p:xfrm><a:graphic><a:graphicData><a:tbl><a:tblPr/><a:tr h=\"9\">$cells</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+    assert secrets(table)? == "faint y;faint y;"
+    assert secrets(table.replace("<a:tblPr/>", "<a:tblPr><a:tableStyleId>{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}</a:tableStyleId></a:tblPr>"))? == "faint y;"
 }

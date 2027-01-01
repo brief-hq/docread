@@ -1,0 +1,8 @@
+Package {
+    name: "docread_md"
+    src: "."
+    entry: "docread_md.root"
+    caps: []
+    ffi: Ffi { symbols: ["docread_md"] }
+    deps: [Dep { name: "docread", caps: [] }]
+}

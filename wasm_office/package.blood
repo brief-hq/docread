@@ -1,0 +1,9 @@
+/// The WebAssembly build of `docread` for Word, PowerPoint and Excel files and tables in plain text. Not part of the library.
+Package {
+    name: "docread_wasm_office"
+    src: "."
+    entry: "docread_wasm_office.root"
+    caps: []
+    ffi: Ffi { symbols: ["docread_read", "docread_text", "docread_attachment"] }
+    deps: [Dep { name: "docread", caps: [] }]
+}

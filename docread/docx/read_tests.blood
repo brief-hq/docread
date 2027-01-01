@@ -4,13 +4,21 @@ priv const RELS: str = "http://schemas.openxmlformats.org/officeDocument/2006/re
 
 /// A document with this body, and styles, numbering and footnotes parts with these contents.
 priv fn document(body: str, styles: str, numbering: str, notes: str) -> docread.model.Document fails { Error } {
-    let rels = "<Relationships><Relationship Id=\"r1\" Type=\"$RELS/hyperlink\" Target=\"https://blood-lang.org/a?b=1&amp;c=2\" TargetMode=\"External\"/><Relationship Id=\"r2\" Type=\"$RELS/styles\" Target=\"styles.xml\"/><Relationship Id=\"r3\" Type=\"$RELS/numbering\" Target=\"numbering.xml\"/><Relationship Id=\"r4\" Type=\"$RELS/footnotes\" Target=\"notes.xml\"/><Relationship Id=\"r5\" Type=\"$RELS/hyperlink\" Target=\"javascript:x\" TargetMode=\"External\"/></Relationships>"
-    let file = packed([
-        ("word/document.xml", "<w:document $W><w:body>$body</w:body></w:document>"), ("word/_rels/document.xml.rels", rels),
-        ("word/styles.xml", "<w:styles $W>$styles</w:styles>"), ("word/numbering.xml", "<w:numbering $W>$numbering</w:numbering>"),
-        ("word/notes.xml", "<w:footnotes $W>$notes</w:footnotes>"),
-    ])
-    read(file, Limits {})?.document
+    let more = "<Relationship Id=\"r1\" Type=\"$RELS/hyperlink\" Target=\"https://blood-lang.org/a?b=1&amp;c=2\" TargetMode=\"External\"/><Relationship Id=\"r5\" Type=\"$RELS/hyperlink\" Target=\"javascript:x\" TargetMode=\"External\"/>"
+    whole(body, more, [("styles", "<w:styles $W>$styles</w:styles>"), ("numbering", "<w:numbering $W>$numbering</w:numbering>"), ("footnotes", "<w:footnotes $W>$notes</w:footnotes>")])?.document
+}
+
+/// A document with other parts: what each is, which is also its name and the id of its relationship, and its content.
+priv fn whole(body: str, rels: str, parts: [(str, str)]) -> Reading fails { Error } {
+    let all: Vec<(str, str)> = []
+    let list = rels.clone()
+    for x in parts {
+        list.push("<Relationship Id=\"${x.0}\" Type=\"$RELS/${x.0}\" Target=\"${x.0}.xml\"/>")
+        all.push(("word/${x.0}.xml", x.1.clone()))
+    }
+    all.push(("word/document.xml", "<w:document $W><w:body>$body</w:body></w:document>"))
+    all.push(("word/_rels/document.xml.rels", "<Relationships>$list</Relationships>"))
+    read(packed(all), Limits {})?
 }
 
 /// A paragraph with these paragraph properties.
@@ -18,7 +26,7 @@ priv fn q(props: str, t: str) -> str { "<w:p><w:pPr>$props</w:pPr><w:r><w:t>$t</
 
 priv fn item(num: u64, level: u64, t: str) -> str { q("<w:numPr><w:ilvl w:val=\"$level\"/><w:numId w:val=\"$num\"/></w:numPr>", t) }
 
-priv fn run(props: str, t: str) -> str { "<w:r><w:rPr>$props</w:rPr><w:t>$t</w:t></w:r>" }
+priv fn run(props: str, t: str) -> str { "<w:r><w:rPr>$props</w:rPr><w:t xml:space=\"preserve\">$t</w:t></w:r>" }
 
 priv fn cell(props: str, t: str) -> str {
     let inside = p(t)
@@ -94,11 +102,12 @@ test "notes are blocks that say where they are cited" {
 }
 
 /// The text, then each hidden text as `/why:text`.
-priv fn hidden(body: str, styles: str) -> str fails { Error } {
-    let d = document(body, styles, "", "")?
+priv fn hidden(body: str, styles: str) -> str fails { Error } { told(document(body, styles, "", "")?) }
+
+priv fn told(d: docread.model.Document) -> str {
     let out = d.text.trim().clone()
     for h in d.hidden {
-        let why = match h.why { .Faint => "faint", .Tiny => "tiny", .Marked => "marked", .Shapeless => "shapeless", _ => "?" }
+        let why = match h.why { .Faint => "faint", .Tiny => "tiny", .Marked => "marked", .Deleted => "deleted", .Shapeless => "shapeless", .OffPage => "off", _ => "?" }
         out = "$out/$why:${h.text}"
     }
     out
@@ -121,6 +130,63 @@ test "white text is hidden on white only" {
     assert hidden("<w:tbl><w:tblPr><w:tblStyle w:val=\"S\"/></w:tblPr><w:tr><w:tc><w:p>${run(white, "a")}</w:p></w:tc></w:tr></w:tbl>", styled)? == "a"
 }
 
+test "a black marker over black text hides it, and a yellow one does not" {
+    assert hidden("<w:p>${run("<w:highlight w:val=\"black\"/>", "x")}${run("<w:highlight w:val=\"yellow\"/>", "a")}${run("<w:highlight w:val=\"black\"/><w:color w:val=\"FFFFFF\"/>", "b")}</w:p>", "")? == "ab/faint:x"
+    // On a dark fill Word writes automatic text in white. An outline can be seen on its own.
+    assert hidden("<w:p>${run("<w:shd w:val=\"clear\" w:fill=\"000000\"/>", "a")}${run("<w:color w:val=\"FFFFFF\"/><w:outline/>", "b")}</w:p>", "")? == "ab"
+}
+
+test "what the defaults, a table style and the theme say about text counts" {
+    let defaults = "<w:docDefaults><w:rPrDefault><w:rPr><w:vanish/></w:rPr></w:rPrDefault></w:docDefaults>"
+    assert hidden("<w:p>${run("", "x")}${run("<w:vanish w:val=\"0\"/>", "a")}</w:p>", defaults)? == "a/marked:x"
+    let table = "<w:style w:type=\"table\" w:styleId=\"S\"><w:name w:val=\"s\"/><w:rPr><w:color w:val=\"FFFFFF\"/></w:rPr></w:style>"
+    assert hidden("<w:tbl><w:tblPr><w:tblStyle w:val=\"S\"/></w:tblPr><w:tr><w:tc><w:p>${run("", "x")}${run("<w:color w:val=\"0000FF\"/>", "a")}</w:p></w:tc></w:tr></w:tbl>", table)? == "a/faint:x"
+    let theme = "<a:theme $A><a:themeElements><a:clrScheme><a:dk1><a:sysClr val=\"windowText\" lastClr=\"000000\"/></a:dk1><a:lt1><a:srgbClr val=\"FFFFFF\"/></a:lt1></a:clrScheme></a:themeElements></a:theme>"
+    let body = "<w:p>${run("<w:color w:val=\"000000\" w:themeColor=\"background1\"/>", "x")}${run("<w:color w:val=\"FFFFFF\" w:themeColor=\"background1\" w:themeShade=\"80\"/>", "a")}${run("<w:color w:val=\"FFFFFF\"/><w:shd w:val=\"clear\" w:fill=\"FFFFFF\" w:themeFill=\"text1\"/>", "b")}</w:p>"
+    assert hidden("<w:p>${run("<w:color w:val=\"FFFFFF\"/><w:shd w:val=\"clear\" w:fill=\"auto\" w:themeFill=\"text1\"/>", "b")}</w:p>", "")? == "b"
+    assert told(whole(body, "", [("theme", theme)])?.document) == "ab/faint:x"
+}
+
+test "the colour of the page counts if the document shows it" {
+    let page = "</w:body><w:background w:color=\"000000\"/><w:body><w:p>${run("<w:color w:val=\"FFFFFF\"/>", "white")}${run("<w:color w:val=\"000000\"/>", "black")}</w:p>"
+    assert told(whole(page, "", [("settings", "<w:settings $W><w:displayBackgroundShape/></w:settings>")])?.document) == "white/faint:black"
+    assert told(whole(page, "", [])?.document) == "black/faint:white"
+}
+
+test "rows and lines with no height, and cells that go on from the one above, show nothing" {
+    let low = "<w:tr><w:trPr><w:trHeight w:val=\"1\" w:hRule=\"exact\"/></w:trPr>${cell("", "x")}${cell("", "y")}</w:tr>"
+    assert hidden("<w:tbl>$low<w:tr><w:trPr><w:trHeight w:val=\"1\"/></w:trPr>${cell("<w:vMerge w:val=\"restart\"/>", "a")}${cell("<w:vMerge/>", "b")}</w:tr></w:tbl>", "")? == "| | |\n| --- | --- |\n| a | |/tiny:x/tiny:y/marked:b"
+    assert hidden("<w:tbl><w:tr>${cell("<w:vMerge/>", "a")}${cell("", "b")}</w:tr></w:tbl>", "")? == "| a | b |\n| --- | --- |"
+    assert hidden("${q("<w:spacing w:line=\"1\" w:lineRule=\"exact\"/>", "x")}${q("<w:spacing w:line=\"240\" w:lineRule=\"auto\"/>", "a")}", "")? == "a/tiny:x"
+}
+
+/// A text box this far from the left edge of the page, as wide as it is high.
+priv fn box(left: i64, size: u64, props: str, shape: str, inside: str) -> str {
+    "<w:p><w:r><w:drawing><wp:anchor $A><wp:positionH relativeFrom=\"page\"><wp:posOffset>$left</wp:posOffset></wp:positionH><wp:extent cx=\"$size\" cy=\"$size\"/><wp:docPr $props/><a:x><a:spPr>$shape</a:spPr><w:txbxContent>$inside</w:txbxContent></a:x></wp:anchor></w:drawing></w:r></w:p>"
+}
+
+test "a text box that is hidden, has no size, is off the page or has the colour of its text" {
+    assert hidden("${box(100, 900_000, "hidden=\"1\"", "", p("x"))}${box(100, 900_000, "", "", p("a"))}", "")? == "a/marked:x"
+    assert hidden("${box(100, 1, "", "", p("x"))}${box(100, 1, "", "<a:spAutoFit/>", p("a"))}", "")? == "a/tiny:x"
+    assert hidden("${box(-900_001, 900_000, "", "", p("x"))}${box(-899_999, 900_000, "", "", p("a"))}${box(9_000_000, 900_000, "", "", p("y"))}", "")? == "a/off:x/off:y"
+    let white = "<w:p>${run("<w:color w:val=\"FFFFFF\"/>", "white")}</w:p>"
+    let fill = "<a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill>"
+    assert hidden("${box(100, 900_000, "", fill, white)}${box(100, 900_000, "", "<a:noFill/>", white)}", "")? == "white/faint:white"
+    let old = "<w:p><w:r><w:pict><v:shape xmlns:v=\"v\" style=\"width:90pt;visibility:hidden\"><w:txbxContent>${p("x")}</w:txbxContent></v:shape></w:pict></w:r></w:p>"
+    assert hidden("$old${p("a")}", "")? == "a/marked:x"
+}
+
+test "the small text over a word follows it in brackets" {
+    let ruby = "<w:p><w:r><w:ruby><w:rt><w:r><w:t>to</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>\u{6771}</w:t></w:r></w:rubyBase></w:ruby></w:r><w:r><w:t>!</w:t></w:r></w:p>"
+    assert hidden(ruby, "")? == "\u{6771}(to)!"
+}
+
+test "hidden text in a page header is listed once" {
+    let inside = "<w:p>${run("<w:vanish/>", "no")}${run("<w:vanish/>", "ne")}${run("", "top")}</w:p>"
+    let d = whole(p("a"), "", [("header", "<w:hdr $W>$inside</w:hdr>"), ("footer", "<w:ftr $W>$inside</w:ftr>")])?.document
+    assert told(d) == "a/marked:none" && d.running.len() == 1 && d.running[0].text == "top"
+}
+
 test "Unicode tags are read out, and a flag or a joiner stays" {
     // "hi" in tags, then the flag of Wales, then one zero-width joiner.
     assert hidden(p("a\u{E0068}\u{E0069}b\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}c\u{200D}d"), "")? == "ab\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}c\u{200D}d/shapeless:hi"
@@ -137,4 +203,89 @@ test "a style that never ends, or broken links, leave the text readable" {
     assert document(p("a"), open, "", "")?.text == "a\n"
     let file = packed([("word/document.xml", "<w:document $W><w:body>${p("a")}</w:body></w:document>"), ("word/_rels/document.xml.rels", "<Relationships><Relationship></x>")])
     assert read(file, Limits {})?.document.text == "a\n"
+}
+
+priv const A: str = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:r=\"$RELS\" xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\""
+
+test "runs of one style are one, and marks stay off the spaces" {
+    let body = "<w:p>${run("<w:b/>", "a")}${run("<w:b/><w:i/>", "b")}${run("<w:b w:val=\"0\"/>", "c")}${run("<w:strike/>", " d ")}${run("<w:dstrike/>", "e")}</w:p>"
+    assert document(body, "", "", "")?.text == "**a*b***c ~~d e~~\n"
+    let style = "<w:style w:type=\"paragraph\" w:styleId=\"H\"><w:name w:val=\"heading 1\"/><w:rPr><w:b/></w:rPr></w:style>"
+    assert document(q("<w:pStyle w:val=\"H\"/>", "x"), style, "", "")?.text == "# x\n"
+}
+
+test "a comment is a note with its author, and text in headers is set apart once" {
+    let mark = "<w:r><w:commentReference w:id=\"7\"/></w:r>"
+    let parts = [
+        ("comments", "<w:comments $W><w:comment w:id=\"7\" w:author=\"Ann\">${p("Why?")}</w:comment><w:comment w:id=\"8\" w:author=\"Bo\">${p("Nowhere")}</w:comment></w:comments>"),
+        ("header", "<w:hdr $W>${p("Secret plans")}</w:hdr>"),
+    ]
+    let same = "<w:sectPr><w:headerReference xmlns:r=\"$RELS\" w:type=\"default\" r:id=\"header\"/></w:sectPr>"
+    let d = whole("<w:p><w:r><w:t>So</w:t></w:r>$mark</w:p><w:p><w:pPr>$same</w:pPr></w:p>$same", "", parts)?.document
+    assert d.text == "So[^c1]\n\n[^c1]: Ann: Why?\n"
+    assert d.hidden.len() == 1 && d.hidden[0].text == "Bo: Nowhere"
+    assert d.running.len() == 1 && d.running[0].text == "Secret plans"
+}
+
+priv fn sign(s: str) -> str { "<m:r><m:t>$s</m:t></m:r>" }
+
+test "a footnote that nothing cites is hidden text" {
+    let d = document(p("a"), "", "", "<w:footnote w:id=\"-1\" w:type=\"separator\">${p("line")}</w:footnote><w:footnote w:id=\"3\">${p("Pay Bo")}</w:footnote>")?
+    assert d.text == "a\n" && d.hidden.len() == 1 && d.hidden[0].text == "Pay Bo"
+}
+
+test "equations are one line that says the same, and no link" {
+    let power = "<m:sSup><m:e>${sign("x")}</m:e><m:sup>${sign("2")}</m:sup></m:sSup>"
+    let part = "<m:f><m:num>${sign("a+b")}</m:num><m:den>${sign("c")}</m:den></m:f>"
+    let root = "<m:rad><m:deg>${sign("3")}</m:deg><m:e>${sign("y-1")}</m:e></m:rad>"
+    assert document("<w:p $A><m:oMath>$power${sign("=")}$part${sign("+")}$root</m:oMath></w:p>", "", "", "")?.text == "x^2=(a+b)/c+\u{221A}[3]\\(y-1)\n"
+}
+
+test "a form shows its choices" {
+    let old = "<w:r><w:fldChar w:fldCharType=\"begin\"><w:ffData><w:checkBox><w:default w:val=\"0\"/><w:checked/></w:checkBox></w:ffData></w:fldChar></w:r><w:r><w:instrText>FORMCHECKBOX</w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+    let list = "<w:r><w:fldChar w:fldCharType=\"begin\"><w:ffData><w:ddList><w:result w:val=\"1\"/><w:listEntry w:val=\"No\"/><w:listEntry w:val=\"Yes\"/></w:ddList></w:ffData></w:fldChar></w:r><w:r><w:instrText>FORMDROPDOWN</w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+    assert document("<w:p>$old<w:r><w:t xml:space=\"preserve\"> a </w:t></w:r>$list</w:p>", "", "", "")?.text == "\u{2612} a Yes\n"
+}
+
+test "a chart is a table after its paragraph, a picture is what it is said to show" {
+    let drawn = "<w:r><w:drawing><wp:inline $A><wp:docPr id=\"1\" name=\"x\" descr=\"A cat\"/></wp:inline></w:drawing></w:r><w:r><w:drawing><wp:inline $A><a:graphic><a:graphicData><c:chart r:id=\"chart\"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
+    let values = "<c:cat><c:strRef><c:strCache><c:pt idx=\"0\"><c:v>May</c:v></c:pt><c:pt idx=\"1\"><c:v>June</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:numCache><c:pt idx=\"1\"><c:v>5</c:v></c:pt></c:numCache></c:numRef></c:val>"
+    let chart = "<c:chartSpace $A><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>Sales</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:barChart><c:ser><c:tx><c:strRef><c:strCache><c:pt idx=\"0\"><c:v>North</c:v></c:pt></c:strCache></c:strRef></c:tx>$values</c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"
+    let r = whole("<w:p><w:r><w:t>See</w:t></w:r>$drawn</w:p>${p("End")}", "", [("chart", chart)])?
+    assert r.document.text == "See\n\nPicture: A cat\n\nSales\n\n| | North |\n| --- | --- |\n| May | |\n| June | 5 |\n\nEnd\n"
+}
+
+test "what is inside the file but not read gives a warning" {
+    let object = "<w:p><w:r><w:object><o:OLEObject xmlns:o=\"urn:schemas-microsoft-com:office:office\" Type=\"Embed\" ProgID=\"Excel.Sheet.8\" r:id=\"o\" xmlns:r=\"$RELS\"/></w:object></w:r></w:p>"
+    for x in [object, "<w:altChunk xmlns:r=\"$RELS\" r:id=\"o\"/>"] {
+        assert whole("${p("a")}$x", "", [])?.warnings.contains(Warning.EmbeddedDocument)
+    }
+}
+
+test "one long text, or one chart drawn often, stops at the limit" {
+    let long = packed([("word/document.xml", "<w:document $W><w:body>${p("\u{E9}".repeat(100))}</w:body></w:document>")])
+    let r = read(long, Limits { text_bytes: 9 })?
+    assert r.document.text.len() < 16 && r.warnings == [Warning.Truncated]
+    let drawn = "<w:r><w:drawing><wp:inline $A><a:graphic><a:graphicData><c:chart r:id=\"chart\"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>".repeat(40)
+    let chart = "<c:chartSpace $A><c:chart><c:plotArea><c:ser><c:val><c:pt idx=\"9999\"><c:v>5</c:v></c:pt></c:val></c:ser></c:plotArea></c:chart></c:chartSpace>"
+    let many = whole("<w:p>$drawn</w:p>", "", [("chart", chart)])?
+    assert many.document.blocks.len() == 25 && many.warnings == [Warning.Truncated]
+}
+
+test "an address is too long for a link, and many links to a long one stop at a limit" {
+    let long = "https://a.example/"
+    for _ in 0..1_900 { long.push("a") }
+    let links = ""
+    for _ in 0..10_000 { links.push(link("h", "x")) }
+    let many = whole("<w:p>$links</w:p>", "<Relationship Id=\"h\" Type=\"$RELS/hyperlink\" Target=\"$long\" TargetMode=\"External\"/>", [])?.document
+    assert many.text.len() > 8_000_000 && many.text.len() < docread.opc.MAX_LINKED + 100_000
+    for _ in 0..100 { long.push("a") }
+    assert whole("<w:p>${link("h", "x")}</w:p>", "<Relationship Id=\"h\" Type=\"$RELS/hyperlink\" Target=\"$long\" TargetMode=\"External\"/>", [])?.document.text == "x\n"
+}
+
+test "a part that ends inside its page size, and sizes beyond all numbers, are read" {
+    let shape = "<w:p><w:r><w:drawing><wp:anchor $A><wp:positionH><wp:posOffset>1</wp:posOffset></wp:positionH><wp:extent cx=\"9223372036854775807\" cy=\"-9223372036854775808\"/></wp:anchor></w:drawing><w:t>a</w:t></w:r></w:p>"
+    for end in ["<w:sectPr><w:pgSz w:w=\"9223372036854775807\"/></w:sectPr></w:body></w:document>", "<w:sectPr><w:pgSz w:w=\"1", "<w:pgSz "] {
+        assert read(packed([("word/document.xml", "<w:document $W><w:body>$shape$end")]), Limits {})?.document.text == "a\n"
+    }
 }

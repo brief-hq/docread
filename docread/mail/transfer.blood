@@ -1,0 +1,51 @@
+/// The encodings that carry other bytes over mail.
+namespace docread.mail
+
+/// The value of a base64 letter, or 64 if it is not one.
+pub fn sextet(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c - 'A' } else if c >= 'a' && c <= 'z' { c - 'a' + 26 } else if c >= '0' && c <= '9' { c - '0' + 52 } else if c == '+' || c == '-' { 62 } else if c == '/' || c == '_' { 63 } else { 64 }
+}
+
+/// Decodes base64. Other characters are skipped, and after `=` a new group starts.
+fn push_base64(d: [u8], mut out: Vec<u8>) {
+    out.reserve(d.len / 4 * 3 + 3)
+    let bits: u32 = 0
+    let count: u32 = 0
+    for c in d {
+        let v = sextet(c)
+        if v > 63 {
+            if c == '=' { count = 0 }
+            continue
+        }
+        bits = (bits & 0xFF_FFFF) << 6 | v.to_u32()
+        count += 6
+        if count >= 8 {
+            count -= 8
+            out.push((bits >> count & 255).to_u8())
+        }
+    }
+}
+
+priv fn hex(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if (c | 32) >= 'a' && (c | 32) <= 'f' { (c | 32) - 'a' + 10 } else { 16 }
+}
+
+/// Decodes bytes written as `mark` and two digits. What is not in that form stays as it is.
+fn push_hex(d: [u8], mark: u8, mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < d.len {
+        let j = std.bytes.find_byte(d, i, d.len, mark)
+        out.push_bytes(d[i..j])
+        if j == d.len { return }
+        i = j + 1
+        if i + 1 < d.len && hex(d[i]) < 16 && hex(d[i + 1]) < 16 {
+            out.push(hex(d[i]) << 4 | hex(d[i + 1]))
+            i += 2
+            continue
+        }
+        // At the end of a line it says that the line goes on.
+        let end = i
+        while end < d.len && (d[end] == ' ' || d[end] == '\t' || d[end] == '\r') { end += 1 }
+        if mark == '=' && (end == d.len || d[end] == '\n') { i = std.num.min(end + 1, d.len) } else { out.push(mark) }
+    }
+}

@@ -1,0 +1,201 @@
+/// The text of a shape, and how its paragraphs and letters look.
+namespace docread.ppt
+
+/// How letters look, as far as it is said.
+@derive(Copy)
+struct Look {
+    bold: Option<bool> = .None
+    italic: Option<bool> = .None
+    /// In points.
+    size: Option<u32> = .None
+    /// Three bytes of colour and one that says how to read them.
+    ink: Option<u32> = .None
+    font: Option<u32> = .None
+    /// The font for symbols inside other text.
+    signs: Option<u32> = .None
+    /// Which entry of the newer list styles goes with the paragraph.
+    nine: u32 = 0
+}
+
+fn Look.over(a: Look, b: Look) -> Look {
+    Look { bold: either(a.bold, b.bold), italic: either(a.italic, b.italic), size: either(a.size, b.size), ink: either(a.ink, b.ink), font: either(a.font, b.font), signs: either(a.signs, b.signs), nine: a.nine }
+}
+
+fn either<T: std.Copy>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .None { b } else { a } }
+
+/// Paragraphs up to `to` have this level, and a bullet if it is said.
+@derive(Copy)
+struct ParaRun { to: u64, level: u64, bullet: Option<bool> }
+
+@derive(Copy)
+struct CharRun { to: u64, look: Look }
+
+/// Something at a place in the text: a link, or a number or date that PowerPoint puts there.
+@derive(Copy)
+struct Spot { from: u64, to: u64, kind: u32, id: u32 }
+
+/// Text kinds. The others follow one of these.
+const TITLE: u32 = 0
+const BODY: u32 = 1
+const NOTE: u32 = 2
+const OTHER: u32 = 4
+
+struct Body {
+    kind: u32
+    units: Vec<u16>
+    paras: Vec<ParaRun>
+    chars: Vec<CharRun>
+    /// Links with the number of their address.
+    links: Vec<Spot>
+    /// Signs that stand for a number, a date or a footer.
+    fields: Vec<Spot>
+}
+
+/// What the text of a master looks like at one level.
+@derive(Copy)
+struct Level { bullet: Option<bool> = .None, look: Look = Look {} }
+
+/// The properties of a paragraph at `at`, which moves past them. Only the bullet is kept.
+priv fn read_para(d: [u8], mut at: u64) -> Option<bool> {
+    let mask = docread.ole.u32_at(d, at)
+    at += 4
+    let bullet: Option<bool> = .None
+    if mask & 15 != 0 {
+        if mask & 1 != 0 { bullet = .Some(docread.ole.u16_at(d, at) & 1 != 0) }
+        at += 2
+    }
+    // The size of each value that can follow, by its bit, in the order they have in the file.
+    for x in [(0x80u32, 2u64), (0x10, 2), (0x40, 2), (0x20, 4), (0x800, 2), (0x1000, 2), (0x2000, 2), (0x4000, 2), (0x100, 2), (0x400, 2), (0x8000, 2)] {
+        if mask & x.0 != 0 { at += x.1 }
+    }
+    if mask & 0x10_0000 != 0 { at += 2 + docread.ole.u16_at(d, at).to_u64() * 4 }
+    for bits in [0x1_0000u32, 0xE_0000, 0x20_0000] { if mask & bits != 0 { at += 2 } }
+    bullet
+}
+
+/// The properties of letters at `at`, which moves past them.
+priv fn read_look(d: [u8], mut at: u64) -> Look {
+    let mask = docread.ole.u32_at(d, at)
+    at += 4
+    let l = Look {}
+    if mask & 0xFFFF != 0 {
+        let v = docread.ole.u16_at(d, at)
+        at += 2
+        if mask & 1 != 0 { l.bold = .Some(v & 1 != 0) }
+        if mask & 2 != 0 { l.italic = .Some(v & 2 != 0) }
+        l.nine = v >> 10 & 15
+    }
+    if mask & 0x1_0000 != 0 {
+        l.font = .Some(docread.ole.u16_at(d, at))
+        at += 2
+    }
+    for bit in [0x20_0000u32, 0x40_0000] { if mask & bit != 0 { at += 2 } }
+    if mask & 0x80_0000 != 0 {
+        l.signs = .Some(docread.ole.u16_at(d, at))
+        at += 2
+    }
+    if mask & 0x2_0000 != 0 {
+        l.size = .Some(docread.ole.u16_at(d, at))
+        at += 2
+    }
+    if mask & 0x4_0000 != 0 {
+        l.ink = .Some(docread.ole.u32_at(d, at))
+        at += 4
+    }
+    if mask & 0x8_0000 != 0 { at += 2 }
+    l
+}
+
+/// The looks of the five levels that a master gives to one kind of text.
+fn read_levels(d: [u8], r: Rec) -> Vec<Level> {
+    let out: Vec<Level> = []
+    let at = r.from + 2
+    for _ in 0..std.num.min(docread.ole.u16_at(d, r.from), 5) {
+        if r.of >= 5 { at += 2 }
+        if at >= r.to { break }
+        let bullet = read_para(d, mut at)
+        let look = read_look(d, mut at)
+        let own = Level { bullet, look }
+        // A level takes after the one above it. The later kinds take after one of the first five instead.
+        if r.of < 5 && out.len() > 0 {
+            let up = out[out.len() - 1]
+            own = Level { bullet: either(bullet, up.bullet), look: look.over(up.look) }
+        }
+        out.push(own)
+    }
+    out
+}
+
+/// Reads the text that the records from `from` up to `to` describe. The header that says what kind it is may be before them.
+fn read_body(d: [u8], from: u64, to: u64) -> Body {
+    let b = Body { kind: OTHER, units: [], paras: [], chars: [], links: [], fields: [] }
+    let at = from
+    let link: u32 = 0
+    while next_rec(d, mut at, to) is .Some(r) {
+        let value = docread.ole.u32_at(d, r.from)
+        match r.kind {
+            TEXT_HEADER => { b.kind = value }
+            TEXT_WIDE => if b.units.is_empty() { for i in 0..(r.to - r.from) / 2 { b.units.push(docread.ole.u16_at(d, r.from + i * 2).to_u16()) } },
+            TEXT_NARROW => if b.units.is_empty() { for i in r.from..r.to { b.units.push(d[i].to_u16()) } },
+            TEXT_STYLE => if b.chars.is_empty() { read_runs(d, r, mut b) },
+            ACTION => { link = if r.of == 0 && first(d, r, ACTION_ATOM) is .Some(a) { docread.ole.u32_at(d, a.from + 4) } else { 0 } }
+            ACTION_RANGE => {
+                if link != 0 { b.links.push(Spot { from: value.to_u64(), to: docread.ole.u32_at(d, r.from + 4).to_u64(), kind: r.kind, id: link }) }
+                link = 0
+            }
+            SLIDE_NUMBER | DATE_1 | DATE_2 | DATE_3 | HEADER_MARK | FOOTER_MARK => b.fields.push(Spot { from: value.to_u64(), to: value.to_u64() + 1, kind: r.kind, id: 0 }),
+            _ => {}
+        }
+    }
+    std.sort.sort_by_key(mut b.links) { x => x.from }
+    std.sort.sort_by_key(mut b.fields) { x => x.from }
+    b
+}
+
+/// Runs of paragraphs, then runs of letters. Together each kind covers the text and one more.
+priv fn read_runs(d: [u8], r: Rec, mut b: Body) {
+    let at = r.from
+    let size = b.units.len() + 1
+    let n: u64 = 0
+    while n < size && at + 10 <= r.to {
+        n += std.num.max(docread.ole.u32_at(d, at), 1).to_u64()
+        let level = std.num.min(docread.ole.u16_at(d, at + 4), 4).to_u64()
+        at += 6
+        b.paras.push(ParaRun { to: n, level, bullet: read_para(d, mut at) })
+    }
+    n = 0
+    while n < size && at + 8 <= r.to {
+        n += std.num.max(docread.ole.u32_at(d, at), 1).to_u64()
+        at += 4
+        b.chars.push(CharRun { to: n, look: read_look(d, mut at) })
+    }
+}
+
+/// For each entry of the newer list styles, the number its list starts at, or 0 if it has none.
+fn read_numbers(d: [u8], r: Rec) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = r.from
+    while at + 4 <= r.to {
+        let mask = docread.ole.u32_at(d, at)
+        at += 4
+        let on = false
+        let start: u32 = 1
+        if mask & 0x80_0000 != 0 { at += 2 }
+        if mask & 0x200_0000 != 0 {
+            on = docread.ole.u16_at(d, at) != 0
+            at += 2
+        }
+        if mask & 0x100_0000 != 0 {
+            start = std.num.clamp(docread.ole.u16_at(d, at + 2), 1, 32_767)
+            at += 4
+        }
+        out.push(if on { start } else { 0 })
+        // Letters have one value here, and the spelling check has a few.
+        at += if docread.ole.u32_at(d, at) & 0x10_0000 != 0 { 8 } else { 4 }
+        mask = docread.ole.u32_at(d, at)
+        at += 4
+        for x in [(1u32, 2u64), (2, 2), (4, 2), (0x20, 4), (0x40, 2)] { if mask & x.0 != 0 { at += x.1 } }
+        if mask & 0x200 != 0 { at += 4 + docread.ole.u32_at(d, at).to_u64() * 4 }
+    }
+    out
+}

@@ -1,0 +1,187 @@
+/// What lies on top of a page: form fields, stamps, typed-in text and readers' comments.
+namespace docread.pdf
+
+/// A reader's comment, which viewers show beside the page.
+pub struct Comment {
+    pub text: str
+    /// What it is about, as left, bottom, right and top.
+    pub area: [f64; 4]
+}
+
+/// Set in `Span.mark` for text of an annotation, above its object number.
+pub const ANNOTATION: u32 = 0x8000_0000
+
+/// What looking at an annotation costs, in operators.
+priv const ANNOTATION_OPS: u64 = 50
+
+/// The longest address of a link, in bytes.
+priv const MAX_ADDRESS: u64 = 2_000
+
+/// The most links read on a page.
+priv const MAX_LINKS: u64 = 2_000
+
+/// Draws the annotations of a page whose own content is done, and collects the comments.
+fn draw_annotations(mut doc: Doc, mut fonts: FontSet, page: Page, state: State, mut out: PageText) {
+    let .Arr(list) = doc.resolve(page.annots) else { return }
+    for it in list {
+        if doc.work == 0 { return }
+        spend(mut doc.work, ANNOTATION_OPS)
+        let d = doc.resolve(it).to_dict()
+        let kind = match doc.get(d, "Subtype") { .Name(n) => n.clone(), _ => "" }
+        if kind == "Popup" { continue }
+        if kind == "Link" && out.rich && out.links.len() < MAX_LINKS { add_link(mut doc, d, state.ctm, mut out) }
+        let flags = doc.get(d, "F").uint() ?? 0
+        let mark = Mark { id: if it is .Ref { num, .. } { ANNOTATION | num.to_u32() } else { UNMARKED }, off: (flags & (2 | 32)) != 0 || doc.turned_off(d.at("OC")) }
+        let area = read_rect(mut doc, d, "Rect") ?? [0.0, 0.0, 0.0, 0.0]
+        let said = if kind == "Link" || kind == "Widget" { "" } else { doc.string(d, "Contents") }
+        // A page for plain text has no list for what is hidden.
+        if !mark.off || out.rich {
+            let before = out.bytes.len()
+            draw_appearance(mut doc, mut fonts, d, area, state, mark, mut out)
+            if out.bytes.len() == before {
+                let text = if kind == "Widget" { field_value(mut doc, d) } else if kind == "FreeText" { said.clone() } else { "" }
+                type_text(text, area, state, mark, mut out)
+            }
+        }
+        if kind == "FreeText" || said.trim().is_empty() || mark.off { continue }
+        let who = doc.string(d, "T")
+        out.noted += said.len() + who.len()
+        if out.noted > MAX_PAGE_TEXT { return }
+        out.comments.push(Comment { text: if who.is_empty() { said } else { "$who: $said" }, area: moved(state.ctm, area) })
+    }
+}
+
+/// Notes where a link to a web address is. Links that start a program or open a file are not read.
+priv fn add_link(mut doc: Doc, d: Dict, ctm: Mat, mut out: PageText) {
+    let act = doc.get(d, "A").to_dict()
+    if !(doc.get(act, "S") is .Name(s) && s == "URI") { return }
+    let to = doc.string(act, "URI")
+    let .Some(area) = read_rect(mut doc, d, "Rect") else { return }
+    if to.len() <= MAX_ADDRESS && !to.is_empty() { out.links.push((moved(ctm, area), to)) }
+}
+
+priv fn Doc.string(mut doc: Doc, d: Dict, key: str) -> str {
+    let .Str(bytes) = doc.get(d, key) else { return "" }
+    spend(mut doc.work, bytes.len())
+    text_string(bytes)
+}
+
+priv fn read_rect(mut doc: Doc, d: Dict, key: str) -> Option<[f64; 4]> {
+    let .Arr(items) = doc.get(d, key) else { return .None }
+    if items.len() != 4 { return .None }
+    let b: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 { b[i] = doc.resolve(items[i]).num() ?? 0.0 }
+    .Some([std.f64.min(b[0], b[2]), std.f64.min(b[1], b[3]), std.f64.max(b[0], b[2]), std.f64.max(b[1], b[3])])
+}
+
+/// Whether the file holds attachments, or a form made for one vendor's viewer that its pages do not show.
+fn Doc.has_more(mut doc: Doc) -> bool {
+    let root = doc.resolve(doc.trailer.at("Root")).to_dict()
+    let files = doc.get(doc.get(root, "Names").to_dict(), "EmbeddedFiles").to_dict()
+    files.keys.len() > 0 || doc.get(root, "NeedsRendering") is .Bool(true) && doc.get(root, "AcroForm").to_dict().has("XFA")
+}
+
+/// Draws an annotation's normal appearance, fitted into its rectangle.
+priv fn draw_appearance(mut doc: Doc, mut fonts: FontSet, d: Dict, area: [f64; 4], state: State, mark: Mark, mut out: PageText) {
+    let normal = doc.get(doc.get(d, "AP").to_dict(), "N")
+    if normal is .Dict(states) {
+        let .Name(on) = doc.get(d, "AS") else { return }
+        normal = doc.get(states, on)
+    }
+    let .Stream { dict, at, id } = normal else { return }
+    let st = state
+    if read_rect(mut doc, dict, "BBox") is .Some(own) {
+        let box = moved(form_matrix(mut doc, dict), own)
+        let wide = box[2] - box[0]
+        let high = box[3] - box[1]
+        let a = if wide > 0.0 { (area[2] - area[0]) / wide } else { 1.0 }
+        let b = if high > 0.0 { (area[3] - area[1]) / high } else { 1.0 }
+        st.ctm = Mat { a, b: 0.0, c: 0.0, d: b, e: area[0] - box[0] * a, f: area[1] - box[1] * b }.then(state.ctm)
+    }
+    draw_form(mut doc, mut fonts, dict, at, id, Dict.new(), st, mark, 0, mut out)
+}
+
+/// `key` of a form field, which may come from the fields it is part of.
+priv fn inherited(mut doc: Doc, d: Dict, key: str) -> Obj {
+    let field = d.clone()
+    for _ in 0..16 {
+        if field.has(key) { return doc.get(field, key) }
+        if !field.has("Parent") { break }
+        field = doc.get(field, "Parent").to_dict()
+    }
+    .Null
+}
+
+/// What was filled in, for a field that leaves drawing it to the viewer.
+priv fn field_value(mut doc: Doc, d: Dict) -> str {
+    let .Name(kind) = inherited(mut doc, d, "FT") else { return "" }
+    let password = (inherited(mut doc, d, "Ff").uint() ?? 0) & 8192 != 0
+    if !(kind == "Tx" && !password || kind == "Ch") { return "" }
+    let values: Vec<str> = []
+    match inherited(mut doc, d, "V") {
+        .Str(s) => {
+            spend(mut doc.work, s.len())
+            values.push(text_string(s))
+        }
+        .Arr(list) => for it in list {
+            if doc.resolve(it) is .Str(s) {
+                spend(mut doc.work, s.len())
+                if doc.work == 0 { return "" }
+                values.push(text_string(s))
+            }
+        },
+        _ => {}
+    }
+    if kind == "Ch" && inherited(mut doc, d, "Opt") is .Arr(options) {
+        spend(mut doc.work, options.len())
+        for o in options {
+            // A choice can be a pair: what is stored, and what is shown for it.
+            let .Arr(pair) = doc.resolve(o) else { continue }
+            if pair.len() != 2 { continue }
+            let .Str(stored) = doc.resolve(pair[0]) else { continue }
+            let .Str(shown) = doc.resolve(pair[1]) else { continue }
+            spend(mut doc.work, stored.len() + shown.len() + values.len())
+            if doc.work == 0 { return "" }
+            let from = text_string(stored)
+            for i in 0..values.len() { if values[i] == from { values[i] = text_string(shown) } }
+        }
+    }
+    let out: Vec<u8> = []
+    for v in values {
+        if out.len() > 0 { out.push('\n') }
+        out.push_str(v)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Sets `text` in `area`, as a viewer would.
+priv fn type_text(text: str, area: [f64; 4], st: State, mark: Mark, mut out: PageText) {
+    let lines: Vec<str> = []
+    for l in text.split("\n") { if !l.trim().is_empty() && lines.len() < 10_000 { lines.push(l.trim().clone()) } }
+    if lines.is_empty() || out.bytes.len() + text.len() > MAX_PAGE_TEXT { return }
+    let pitch = (area[3] - area[1]) / lines.len().to_f64()
+    let size = std.f64.clamp(pitch * 0.8, 2.0, 11.0)
+    for i in 0..lines.len() {
+        let from = out.bytes.len()
+        out.bytes.push_str(lines[i])
+        let letters: f64 = 0.0
+        for _ in lines[i].chars() { letters += 1.0 }
+        let base = if lines.len() == 1 { (area[1] + area[3]) / 2.0 - size * 0.35 } else { area[3] - size - i.to_f64() * std.f64.min(pitch, size * 1.2) }
+        let (x, y) = point(st.ctm, area[0] + 2.0, base)
+        let turn: u8 = if st.ctm.a > 0.5 { 0 } else if st.ctm.a < -0.5 { 2 } else if st.ctm.b > 0.0 { 1 } else { 3 }
+        let (u0, v) = along(turn, x, y)
+        if !u0.is_finite() || !v.is_finite() {
+            out.bytes.truncate(from)
+            return
+        }
+        // Text that a field has no room for is as good as tiny.
+        let flat = area[2] - area[0] < 1.0 || area[3] - area[1] < 1.0
+        let off = off_page(out.crop, (x, y), point(st.ctm, area[2], base))
+        if off && !out.rich {
+            out.bytes.truncate(from)
+            return
+        }
+        let unseen: Option<docread.model.Why> = if mark.off { .Some(.Marked) } else if off { .Some(.OffPage) } else if flat { .Some(.Tiny) } else { .None }
+        out.spans.push(Span { from, to: out.bytes.len(), u0, u1: u0 + letters * size * 0.5, v, size, turn, bold: false, mono: false, slant: false, mark: mark.id, ink: 0, small: false, unseen })
+    }
+}

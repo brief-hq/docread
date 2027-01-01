@@ -1,0 +1,33 @@
+/// Lets a fuzzer reach the Markdown writer. Input: kind, style (0 none, 1 link, 2 bold, 3 struck), from, to, then the same three for a second style, then the text; 0x1E splits it into blocks.
+namespace docread_md
+
+@export("docread_md")
+pub fn docread_md(data: [u8], mut out: [u8]) -> i32 {
+    if data.len() < 7 { return -1 }
+    let b = docread.model.Builder.new()
+    let styles: Vec<docread.model.Styled> = []
+    for at in [1u64, 4] {
+        let (from, to) = (data[at + 1].to_u64(), data[at + 2].to_u64())
+        match data[at] {
+            1 => styles.push(docread.model.Styled { from, to, style: .Link { to: "https://ours.test/" } }),
+            2 => styles.push(docread.model.Styled { from, to, style: .Bold }),
+            3 => styles.push(docread.model.Styled { from, to, style: .Struck }),
+            4 => styles.push(docread.model.Styled { from, to, style: .Italic }),
+            _ => {}
+        }
+    }
+    for piece in std.text.from_utf8_lossy(data[7..]).split("\u{1E}") {
+        let text = piece.clone()
+        match data[0] {
+            3 => b.table(docread.model.Place {}, [[docread.model.Cell { text, place: docread.model.Place {}, styles: styles.clone() }, docread.model.Cell { text: "z", place: docread.model.Place {} }]]),
+            k => b.styled(match k { 1 => .Heading { level: 2 }, 2 => .Item { level: 0, number: 0 }, 4 => .Note, 5 => .Code, 6 => .Item { level: 1, number: 12 }, _ => .Paragraph }, docread.model.Place {}, text, [], styles.clone()),
+        }
+        styles.clear()
+    }
+    let s = b.finish().text
+    if s.len() > out.len() { return -2 }
+    for i in 0..s.len() { out[i] = s.byte(i) }
+    s.len().to_i32()
+}
+
+pub fn root() -> u8 { 0 }

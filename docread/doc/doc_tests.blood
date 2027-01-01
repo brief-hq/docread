@@ -1,0 +1,289 @@
+namespace docread.doc
+
+const TEXT_AT: u64 = 0x600
+
+/// What goes into a file. Where nothing is said, text and paragraphs are plain.
+struct Sample {
+    /// In code page 1252, with all parts one after another. At most 512 bytes.
+    text: Vec<u8>
+    /// How long the parts are. The first is the rest.
+    parts: [u32; 8] = [0; 8]
+    /// How many characters have which changes.
+    runs: Vec<(u64, Vec<u8>)> = []
+    /// The style and the changes of each paragraph.
+    paras: Vec<(u8, Vec<u8>)> = []
+    /// What the header names, by its number there.
+    tables: Vec<(u64, Vec<u8>)> = []
+}
+
+/// A Word 97 file.
+fn Sample.file(s: Sample) -> Vec<u8> {
+    let (main, table) = s.streams()
+    docread.ole.compound([("WordDocument", main), ("0Table", table)])
+}
+
+fn Sample.streams(s: Sample) -> (Vec<u8>, Vec<u8>) {
+    let d: Vec<u8> = Vec.filled(0xC00, 0)
+    d.put_u16_le(0, 0xA5EC)
+    d.put_u16_le(2, 193)
+    d.put_u16_le(0x98, 93)
+    let rest = s.text.len().to_u32()
+    for i in 1u64..8 {
+        d.put_u32_le(0x4C + i * 4, s.parts[i])
+        rest -= s.parts[i]
+    }
+    d.put_u32_le(0x4C, rest)
+    for i in 0..s.text.len() { d[TEXT_AT + i] = s.text[i] }
+    let n = s.text.len().to_u32()
+    // One piece, of one byte for each character.
+    let clx: Vec<u8> = [2]
+    for x in [16u32, 0, n] { clx.push_u32_le(x) }
+    clx.push_u16_le(0)
+    clx.push_u32_le(TEXT_AT.to_u32() * 2 | 0x4000_0000)
+    clx.push_u16_le(0)
+    let tables = s.tables.clone()
+    tables.push((33, clx))
+    for x in [(12u64, 4u32), (13, 5)] {
+        let t: Vec<u8> = []
+        for y in [TEXT_AT.to_u32(), TEXT_AT.to_u32() + n, x.1] { t.push_u32_le(y) }
+        tables.push((x.0, t))
+    }
+    let runs = s.runs.clone()
+    runs.push((n.to_u64(), []))
+    page(mut d, 0x800, runs, n.to_u64(), 1)
+    let paras: Vec<(u64, Vec<u8>)> = []
+    let from: u64 = 0
+    for i in 0..s.text.len() {
+        if s.text[i] != '\r' && s.text[i] != 7 { continue }
+        let own: (u8, Vec<u8>) = (0, [])
+        if paras.len() < s.paras.len() { own = s.paras[paras.len()].clone() }
+        let v: Vec<u8> = [own.0, 0]
+        v.push_bytes(own.1)
+        paras.push((i + 1 - from, v))
+        from = i + 1
+    }
+    page(mut d, 0xA00, paras, n.to_u64(), 13)
+    let table: Vec<u8> = [0, 0]
+    for t in tables {
+        d.put_u32_le(0x9A + t.0 * 8, table.len().to_u32())
+        d.put_u32_le(0x9E + t.0 * 8, t.1.len().to_u32())
+        table.push_bytes(t.1)
+    }
+    (d, table)
+}
+
+/// A page of changes at `at`. Each item covers some characters and has `size` bytes in the list, of which the first says where its changes are.
+fn page(mut d: Vec<u8>, at: u64, items: Vec<(u64, Vec<u8>)>, all: u64, size: u64) {
+    let count: u64 = 0
+    let to: u64 = 0
+    for x in items { if to < all {
+        count += 1
+        to += x.0
+    } }
+    let (cp, end) = (0u64, 510u64)
+    for k in 0..count {
+        d.put_u32_le(at + k * 4, (TEXT_AT + cp).to_u32())
+        cp = std.num.min(cp + items[k].0, all)
+        let own = items.view_of()[k].1
+        if own.len() == 0 { continue }
+        end = (end - own.len() - 2) / 2 * 2
+        d[at + (count + 1) * 4 + k * size] = (end / 2).to_u8()
+        // Paragraphs count in words, in a second byte when the first is 0.
+        let o = at + end
+        if size == 1 { d[o] = own.len().to_u8() } else if own.len() % 2 == 1 { d[o] = (own.len() / 2 + 1).to_u8() } else {
+            d[o + 1] = (own.len() / 2).to_u8()
+            o += 1
+        }
+        for i in 0..own.len() { d[o + 1 + i] = own[i] }
+    }
+    d.put_u32_le(at + count * 4, (TEXT_AT + all).to_u32())
+    d[at + 511] = count.to_u8()
+}
+
+/// A style sheet: for each style Word's number for it, the style it is based on, and the changes to its text.
+fn styles(all: [(u32, u32, Vec<u8>)]) -> (u64, Vec<u8>) {
+    let v: Vec<u8> = []
+    for x in [4u16, all.len.to_u16(), 10] { v.push_u16_le(x) }
+    for s in all {
+        let t: Vec<u8> = []
+        for x in [s.0, 1 | s.1 << 4, 2, 0, 0, 1, 0x78, 0, 2, 0, s.2.len().to_u32()] { t.push_u16_le(x.to_u16()) }
+        t.push_bytes(s.2)
+        v.push_u16_le(t.len().to_u16())
+        v.push_bytes(t)
+    }
+    (1, v)
+}
+
+fn longs(v: [u32], more: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v { out.push_u32_le(x) }
+    for _ in 0..more { out.push(0) }
+    out
+}
+
+fn open(data: [u8]) -> docread.model.Document fails { Error } { read(data, docread.opc.Limits {}, .None)?.document }
+
+const BASE: u32 = 0xFFF
+
+/// Changes: bold, hidden, deleted and white.
+fn bold() -> Vec<u8> { b"\x35\x08\x01".to_vec() }
+
+fn headings() -> Sample {
+    Sample {
+        text: b"Plan\rA bold word, secret white gone end.\r".to_vec(),
+        runs: [(7, []), (4, bold()), (7, []), (6, b"\x3C\x08\x01".to_vec()), (1, []), (5, b"\x70\x68\xFF\xFF\xFF\0".to_vec()), (1, []), (4, b"\0\x08\x01".to_vec())],
+        paras: [(1, [])],
+        tables: [styles([(0, BASE, []), (1, 0, bold())])],
+    }
+}
+
+test "headings, bold text, and text that is hidden, white or deleted" {
+    let d = open(headings().file())?
+    assert d.text == "# Plan\n\nA **bold** word,    end.\n"
+    assert d.hidden.len() == 3
+    assert d.hidden[0].text == "secret" && d.hidden[0].why is .Marked
+    assert d.hidden[1].text == "white" && d.hidden[1].why is .Faint
+    assert d.hidden[2].text == "gone" && d.hidden[2].why is .Deleted
+}
+
+test "text that keeps to its hidden style, and text that is the opposite" {
+    let same = b"\x3C\x08\x80".to_vec()
+    let other = b"\x3C\x08\x81".to_vec()
+    let d = open((Sample { text: b"secret shown\rplain\r".to_vec(), runs: [(7, same.clone()), (6, other), (5, same)], paras: [(1, [])], tables: [styles([(0, BASE, []), (50, 0, b"\x3C\x08\x01".to_vec())])] }).file())?
+    assert d.text == "shown\n\nplain\n" && d.hidden.len() == 1 && d.hidden[0].text == "secret"
+}
+
+test "styles that are based on each other" {
+    let s = headings()
+    s.tables = [styles([(0, BASE, []), (1, 2, []), (2, 1, bold())])]
+    assert open(s.file())?.text.starts_with("# Plan\n")
+}
+
+test "lists count, and a tracked change has left its list" {
+    let item = b"\x0A\x26\0\x0B\x46\x01\0".to_vec()
+    let was = item.clone()
+    was.push_bytes(b"\x64\x26\x01")
+    let lists: Vec<u8> = [1, 0, 9, 0, 0, 0, 0, 0, 0, 0]
+    for _ in 0..9 { lists.push_bytes(b"\xFF\x0F") }
+    lists.push_bytes(b"\x01\0")
+    // A level that starts at 3, in decimal, with a label of the number and a full stop.
+    lists.push_bytes(b"\x03\0\0\0")
+    for _ in 0..24 { lists.push(0) }
+    lists.push_bytes(b"\x02\0\0\0.\0")
+    let d = open((Sample { text: b"one\rtwo\rthree\r".to_vec(), paras: [(0, item.clone()), (0, item), (0, was)], tables: [styles([(0, BASE, [])]), (73, lists), (74, longs([1, 9], 16))] }).file())?
+    assert d.text == "3. one\n4. two\n\nthree\n"
+}
+
+test "a table, with the place of each cell" {
+    let cell = b"\x16\x24\x01".to_vec()
+    let row = b"\x16\x24\x01\x17\x24\x01\x08\xD6\x30\0\x02\0\0\x64\0\xC8\0".to_vec()
+    for _ in 0..40 { row.push(0) }
+    let d = open((Sample { text: b"a\x07b|c\x07\x07d\x07e\x07\x07after\r".to_vec(), paras: [(0, cell.clone()), (0, cell.clone()), (0, row.clone()), (0, cell.clone()), (0, cell.clone()), (0, row.clone())] }).file())?
+    assert d.text == "| a | b\\|c |\n| --- | --- |\n| d | e |\n\nafter\n"
+    let last = d.spots[3]
+    assert d.text[last.from..last.to] == "e" && last.place.row == 2 && last.place.col == 2
+    // The second cell of the last row goes on from the one above.
+    let (first, next) = (row.clone(), row)
+    first[37] = 0x60
+    next[37] = 0x20
+    let merged = open((Sample { text: b"a\x07b\x07\x07d\x07e\x07\x07after\r".to_vec(), paras: [(0, cell.clone()), (0, cell.clone()), (0, first), (0, cell.clone()), (0, cell), (0, next)] }).file())?
+    assert merged.text == "| a | b |\n| --- | --- |\n| d | |\n\nafter\n"
+    assert merged.hidden.len() == 1 && merged.hidden[0].text == "e"
+}
+
+fn fields() -> Sample {
+    Sample { text: b"\x13HYPERLINK \"https://a.example/\" \x14safe\x15 \x13HYPERLINK \"javascript:run()\" \x14bad\x15 \x13INCLUDETEXT \"\\\\\\\\host\\\\file\" \x14kept\x15 \x13DDEAUTO cmd \"/c calc\" \x15.\r".to_vec() }
+}
+
+test "only the results of fields are shown, and only safe addresses are links" {
+    let d = open(fields().file())?
+    assert d.text == "[safe](https://a.example/) bad kept .\n"
+}
+
+fn notes() -> Sample {
+    let body = b"Word\x02 and\x05 end.\r"
+    let text = body.to_vec()
+    text.push_bytes(b"\x02 See below.\rTop line\r\x05Check this.\r")
+    let n = body.len.to_u32()
+    // The header is the second story of the first section, after the six for notes.
+    let stories: Vec<u32> = Vec.filled(8, 0)
+    for _ in 0..5 { stories.push(9) }
+    Sample {
+        text, parts: [0, 13, 9, 0, 13, 0, 0, 0],
+        tables: [(2, longs([4, n], 2)), (3, longs([0, 12, 13], 0)), (4, longs([9, n], 30)), (5, longs([0, 12, 13], 0)), (11, longs(stories, 0))],
+    }
+}
+
+test "footnotes and comments where they are cited, and the page header apart" {
+    let d = open(notes().file())?
+    assert d.text == "Word[^1] and[^c1] end.\n\n[^1]: See below.\n\n[^c1]: Check this.\n"
+    assert d.running.len() == 1 && d.running[0].text == "Top line"
+}
+
+/// A Word 6 file in Russian. It names no page of changes, and only says that page 4 is the first of one.
+fn russian() -> Vec<u8> {
+    let d: Vec<u8> = Vec.filled(0xC00, 0)
+    for x in [(0u64, 0xA5DCu16), (2, 101), (6, 0x419), (0x18, 0x600), (0x34, 7), (0x18A, 4), (0x18E, 1)] { d.put_u16_le(x.0, x.1) }
+    let text = b"\xCF\xF0\xE8\xE2\xE5\xF2\r"
+    for i in 0..text.len { d[TEXT_AT + i] = text[i] }
+    page(mut d, 0x800, [(7, b"\x55\x01".to_vec())], 7, 1)
+    docread.ole.compound([("WordDocument", d)])
+}
+
+test "Word 6, with text in the code page of its language" { assert open(russian())?.text == "**Привет**\n" }
+
+test "a saved file with two pieces, the second one first in the file" {
+    let (main, table) = (Sample { text: b"world.\rHello ".to_vec() }).streams()
+    // The list of pieces is replaced by one with two.
+    main.put_u32_le(0x9A + 33 * 8, table.len().to_u32())
+    main.put_u32_le(0x9E + 33 * 8, 33)
+    table.push(2)
+    for x in [28u32, 0, 6, 13] { table.push_u32_le(x) }
+    for at in [TEXT_AT.to_u32() + 7, TEXT_AT.to_u32()] {
+        table.push_u16_le(0)
+        table.push_u32_le(at * 2 | 0x4000_0000)
+        table.push_u16_le(0)
+    }
+    assert open(docread.ole.compound([("WordDocument", main), ("0Table", table)]))?.text == "Hello world.\n"
+}
+
+test "files that can't be read say why" {
+    let (main, table) = headings().streams()
+    main.put_u16_le(10, 0x100)
+    assert (try open(docread.ole.compound([("WordDocument", main.clone()), ("0Table", table)]))) is .Err(.Encrypted)
+    assert (try open(docread.ole.compound([("Workbook", main)]))) is .Err(.NotDoc)
+    assert (try open(b"\xDB\xA5-\0")) is .Err(.TooOld)
+    assert (try open(docread.ole.compound([("WordDocument", headings().streams().0)]))) is .Err(.Damaged)
+}
+
+test "text that many pieces share is read only so often" {
+    let (main, table) = (Sample { text: b"0123456789abcde\r".to_vec() }).streams()
+    let n: u32 = 20_000
+    main.put_u32_le(0x4C, n * 16)
+    main.put_u32_le(0x9A + 33 * 8, table.len().to_u32())
+    main.put_u32_le(0x9E + 33 * 8, n * 12 + 9)
+    table.push(2)
+    table.push_u32_le(n * 12 + 4)
+    for i in 0..n + 1 { table.push_u32_le(i * 16) }
+    for _ in 0..n { table.push_bytes(b"\0\0\0\x0C\0\x40\0\0") }
+    let size = main.len()
+    let r = read(docread.ole.compound([("WordDocument", main), ("0Table", table)]), docread.opc.Limits {}, .None)?
+    assert r.document.text.len() < size * 2
+    assert r.warnings.len() == 1 && r.warnings[0] is .DamagedPart
+}
+
+test "damaged files end in a result or an error" {
+    let seed: u64 = 1
+    for data in [headings().file(), fields().file(), notes().file(), russian()] {
+        for _ in 0..150 {
+            let d = data.clone()
+            for _ in 0..4 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                // Most of a small file is empty, so half of the changes go to the header of the document.
+                let at = seed >> 33
+                d[if at % 2 == 0 { at % d.len() } else { 512 + at % 1024 }] = (seed >> 24 & 0xFF).to_u8()
+            }
+            if (try open(d)) is .Ok(x) { assert x.text.len() < 100_000 }
+        }
+    }
+}

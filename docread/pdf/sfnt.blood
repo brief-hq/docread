@@ -105,7 +105,7 @@ priv fn byte_map(pairs: Vec<(u32, u32)>) -> Vec<u32> {
 
 /// The first code point wins, except that one a reader would type beats a compatibility form.
 priv fn set_glyph(mut out: Vec<u32>, g: u32, c: u32) {
-    if c < 32 || c >= 0xE000 && c < 0xF900 { return }
+    if c < 32 || c >= 0xE000 && c < 0xF900 || c > 0x10FFFF { return }
     let i = g.to_u64()
     let old: u32 = if i < out.len() { out[i] } else { 0 }
     if old == 0 || old == 0xA0 || old == 0xAD { put_at(mut out, i, c, 0) }

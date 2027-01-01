@@ -1,0 +1,193 @@
+namespace docread.mail
+
+priv fn mail(s: str) -> Mail fails { Error } { read(std.bytes.of_str(s), Limits {})? }
+
+/// The text of a mail with these fields and nothing else.
+priv fn head(fields: str) -> str fails { Error } { mail("$fields\n\n")?.document.text }
+
+priv fn hidden(m: Mail) -> str {
+    let out: Vec<str> = []
+    for h in m.document.hidden { out.push(h.text.clone()) }
+    std.text.join(out, "|")
+}
+
+test "fields over several lines, with encoded words in several encodings" {
+    let text = head("Subject: =?utf-8?Q?caf=C3?=\r\n =?utf-8?Q?=A9_?= =?koi8-r?B?8NLJ18XU?= a\r\n  b\r\nFrom: =?iso-8859-1?q?J=F6rg?= <j@x.de>\r\nDate: Mon, 1 Jan 2024 10:00:00 +0100\r\nX: y")?
+    assert text == "# café Привет a  b\n\n**From:** Jörg \\<j@x.de>\n**Date:** Mon, 1 Jan 2024 10:00:00 +0100\n"
+}
+
+test "people in every form that RFC 5322 has" {
+    let cases = [
+        ("a@b.c", "a@b.c"), ("<a@b.c>", "a@b.c"), ("Jo <a@b.c>, K L <d@e.f>", "Jo \\<a@b.c>, K L \\<d@e.f>"), ("a@b.c (Jo (X))", "Jo (X) \\<a@b.c>"),
+        ("\"Doe, \\\"J\\\"\" <a@b.c>", "\"Doe, 'J'\" \\<a@b.c>"), ("Team: a@b.c, d@e.f;", "a@b.c, d@e.f"), ("undisclosed-recipients:;", "undisclosed-recipients"),
+        ("a@b.c <a@b.c>", "a@b.c"), ("<@r.s,@t.u:a(x)@b.c>", "a@b.c"),
+    ]
+    for (from, text) in cases { assert head("From: $from")? == "**From:** $text\n" }
+}
+
+test "nothing makes an address look like another one" {
+    let cases = [
+        // A name that is an address.
+        ("\"ceo@bank.com\" <x@evil.test>", "\"ceo@bank.com\" \\<x@evil.test>"), ("=?utf-8?Q?ceo=40bank.com_=3Cceo=40bank.com=3E?= <x@evil.test>", "\"ceo@bank.com \\<ceo@bank.com>\" \\<x@evil.test>"),
+        // An encoded word is no address, alone or in angle brackets.
+        ("=?utf-8?Q?ceo=40bank.com?=", "\"ceo@bank.com\""), ("Jo <=?utf-8?Q?ceo=40bank.com?=>", "Jo <=?utf-8?Q?ceo=40bank.com?=>"),
+        // Two addresses, and text after the address.
+        ("<ceo@bank.com> <x@evil.test>", "ceo@bank.com, x@evil.test"), ("ceo@bank.com x@evil.test", "\"ceo@bank.com x@evil.test\""),
+        // Characters nobody sees.
+        ("a@bank\u{200B}.com", "a@bank\u{FFFD}.com"), ("\u{202E}moc <x@evil.test>", "moc \\<x@evil.test>"),
+        // Another field.
+        ("=?utf-8?Q?A=0D=0ABcc:_y=40z.test?= <x@evil.test>", "\"A  Bcc: y@z.test\" \\<x@evil.test>"),
+    ]
+    for (from, text) in cases { assert head("From: $from")? == "**From:** $text\n" }
+    assert head("From: a@b.c\nFrom: d@e.f")? == "**From:** a@b.c, d@e.f\n"
+}
+
+priv fn part(fields: str, text: str) -> str { "--=b\n$fields\n\n$text\n" }
+
+test "parts inside parts, with text in the order it has" {
+    let inner = "${part("Content-Type: text/plain", "one")}${part("Content-Type: text/html\nContent-Transfer-Encoding: base64", "PGI+dHd\nvPC9iPg==")}--=b--\nafter"
+    let m = mail("MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"b b\"\n\nbefore\n--b b\nContent-Type: multipart/mixed; boundary=\"=b\"\n\n$inner\n--b b \nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: quoted-printable\n\nth=C3=\n=A9 =3D=\n\n--b bb\n--b b--\nend")?
+    assert m.document.text == "one\n\n**two**\n\nthé =\n--b bb\n" && m.attachments.is_empty()
+}
+
+test "a mail without the lines its boundary promises keeps its text" {
+    assert mail("MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=x\n\nabc")?.document.text == "abc\n"
+}
+
+/// A mail with its text twice.
+priv fn both(plain: str, html: str) -> Mail fails { Error } { mail("Subject: s\nContent-Type: multipart/alternative; boundary=\"=b\"\n\n${part("Content-Type: text/plain", plain)}${part("Content-Type: text/html", html)}--=b--")? }
+
+test "of two versions the plain one counts if it says what people see" {
+    let same = both("Hello *you* <http://x.test/1>,\npay 1.50\u{a0}“now”", "<title>s</title><p>Hello <a href='http://x.test/1'>you</a>, pay <b>1.50</b> \"now\"<p hidden>psst")?
+    assert same.document.text == "# s\n\nHello \\*you\\* \\<http://x.test/1>,\npay 1.50\u{a0}“now”\n" && hidden(same) == "psst"
+    let html = "<p>Hello, do <b>not</b> pay 10.00 to <a href='http://x.test/1'>us</a></p>"
+    // A new word, one that is missing, another number, another address, another order.
+    for other in ["Hello, do not pay 10.00 to us\n\npsst", "Hello, do pay 10.00 to us", "Hello, do not pay 1000 to us", "Hello, do not pay 10.00 to us http://y.test", "Hello, pay us, do not 10.00 to"] {
+        let m = both(other, html)?
+        assert m.document.text == "# s\n\nHello, do **not** pay 10.00 to [us](http://x.test/1)\n" && other.ends_with(hidden(m)) && hidden(m) != "" && !m.left_out
+    }
+}
+
+test "a form of a mail that is not used is noted, and an invitation is read" {
+    let forms = "Subject: s\nContent-Type: multipart/alternative; boundary=\"=b\"\n\n${part("Content-Type: text/plain", "a")}"
+    assert mail("$forms${part("Content-Type: text/x-amp-html", "b")}${part("Content-Type: text/html", "a")}--=b--")?.left_out
+    assert mail("$forms${part("Content-Type: text/html", "b")}${part("Content-Type: text/html", "a")}--=b--")?.left_out
+    let m = mail("$forms${part("Content-Type: text/calendar", "BEGIN:VCALENDAR\nSUMMARY:no\nBEGIN:VEVENT\nDTSTART;TZID=Europe/Paris:20240411T110000\nSUMMARY:Lunch\\, lo\n ng\nEND:VEVENT")}--=b--")?
+    assert !m.left_out && m.document.text.starts_with("# s\n\n**Event:** Lunch, long\n**Start:** 2024-04-11 11:00 Europe/Paris\n**Attachment:**")
+}
+
+priv fn flowed(more: str, text: str) -> str fails { Error } { mail("Subject: s\nContent-Type: text/plain; format=flowed$more\n\n$text")?.document.text }
+
+test "long lines that were broken are put together" {
+    assert flowed("", "a \nb\n c\n> d \n> e\n-- \nf")? == "# s\n\na b\nc\n\\> d e\n\\-- \nf\n"
+    assert flowed("; delsp=yes", "a \nb")? == "# s\n\nab\n"
+}
+
+priv const FILES: str = "Subject: s\nContent-Type: multipart/mixed; boundary=\"=b\"\n\n--=b\n\nhi\n--=b\nContent-Type: application/pdf; name=x\nContent-Transfer-Encoding: base64\nContent-Disposition: attachment; filename*0*=utf-8''..%2F%2e; filename*1=\"\\\\b\u{202E}c\"; filename*2*=%0A%C3%A9.pdf\n\nAAEC/w==\n--=b\nContent-Type: message/rfc822\n\nSubject: inner\n\ndeep\n--=b--"
+
+test "attached files are listed by a harmless name, and read only when asked for" {
+    let m = mail(FILES)?
+    assert m.document.text == "# s\n\n**Attachment:** bc é.pdf (application/pdf, 4 bytes)\n**Attachment:** no name (message/rfc822, 20 bytes)\n\nhi\n"
+    assert attachment(std.bytes.of_str(FILES), 0, Limits {}) == .Some(b"\x00\x01\x02\xFF".to_vec())
+    let inner = attachment(std.bytes.of_str(FILES), 1, Limits {}) ?? []
+    assert read(inner, Limits {})?.document.text == "# inner\n\ndeep\n"
+    assert attachment(std.bytes.of_str(FILES), 2, Limits {}) is .None
+}
+
+test "parts inside parts and beside each other are bounded" {
+    let deep = "Subject: s\n"
+    for i in 0u64..2_000 { deep = "${deep}Content-Type: multipart/mixed; boundary=b$i\n\n--b$i\n" }
+    assert mail("${deep}\nend")?.truncated
+    let wide = mail("Subject: s\nContent-Type: multipart/mixed; boundary=b\n\n${"--b\nContent-Type: a/b\n\n".repeat(30_000)}")?
+    assert wide.truncated && wide.attachments.len() == 9_999
+}
+
+test "a mailbox has a part for each mail" {
+    let m = mail("From a@b Mon Jan  1 10:00:00 2024\nSubject: one\n\nx\nFrom here on\n\nFrom c@d Mon Jan  1 10:00:00 2024\nSubject: two\n\ny\n")?
+    assert m.document.text == "# one\n\nx\nFrom here on\n\n# two\n\ny\n" && m.document.parts.len() == 2 && m.document.blocks[2].place.part == 2
+}
+
+test "all mails and pages of a mailbox share one limit for text and one for work" {
+    let one = "From a@b Mon Jan  1 10:00:00 2024\nSubject: s\nContent-Type: text/html\n\n<html><style>${"b *{top:1px}".repeat(5)}</style><b>${"<i>x</i>".repeat(20)}</b>\n\n"
+    let limits = Limits {}
+    limits.html.work = 10_000
+    assert !read(std.bytes.of_str(one), limits)?.truncated && read(std.bytes.of_str(one.repeat(20)), limits)?.truncated
+    let small = Limits { text_bytes: 1_000 }
+    let m = read(std.bytes.of_str(one.repeat(90)), small)?
+    assert m.truncated && m.document.text.len() < 1_300 && m.document.text.contains("x")
+}
+
+test "a boundary counts only at the start of a line" {
+    let m = mail("Subject: s\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\nx --b\n--bc\n---b\n--b\n\ny\n--b--\nz")?
+    assert m.document.text == "# s\n\nx --b\n--bc\n---b\n\ny\n"
+}
+
+/// The rest of a mail with a file, whose name is also its text.
+priv fn with(name: str) -> str { "Content-Type: multipart/mixed; boundary=\"=b\"\n\n${part("Content-Type: text/html", "hi")}${part("Content-Type: image/png; name=$name", name)}--=b--\n\n" }
+
+test "files are listed and given in the same order, also around a saved web page" {
+    let line = "From a@b Mon Jan  1 10:00:00 2024\nSubject: s\n"
+    let box = "$line${with("one")}${line}From: <Saved by Blink>\n${with("of the page")}$line${with("three")}"
+    let m = mail(box)?
+    assert m.attachments.len() == 2
+    for i in 0..3 { assert attachment(std.bytes.of_str(box), i, Limits {}) == (if i < 2 { .Some(std.bytes.of_str(m.attachments[i].name)) } else { .None }) }
+}
+
+test "a saved web page is a page, with its style sheets" {
+    let m = mail("From: <Saved by Blink>\nSubject: t\nMIME-Version: 1.0\nContent-Type: multipart/related; boundary=\"=b\"\n\n${part("Content-Type: text/html", "<p class=n>no</p><p>yes")}${part("Content-Type: text/css", ".n{display:none}")}--=b--")?
+    assert m.page && m.document.text == "yes\n" && hidden(m) == "no" && m.attachments.is_empty() && m.document.parts[0].name == "t"
+}
+
+test "web servers' answers and other text are no mail" {
+    for s in ["Date: x\nContent-Type: text/html\n\na", "Note: this\nSubject: b", "abc", "", "\n\nSubject x"] { assert is_mail(std.bytes.of_str(s)) == s.starts_with("Note") }
+}
+
+priv fn utf16(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in s.chars() {
+        let u: u32 = c
+        out.push_u16_le(u.to_u16())
+    }
+    out
+}
+
+/// Properties of a fixed size, after `skip` bytes.
+priv fn fixed(skip: u64, list: [(u32, u64)]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(skip, 0)
+    for (tag, value) in list {
+        out.push_u32_le(tag)
+        out.push_u32_le(6)
+        out.push_u64_le(value)
+    }
+    out
+}
+
+test "an Outlook message with people, a file and a message inside" {
+    let file = docread.ole.compound([
+        ("__properties_version1.0", fixed(32, [(0x0039_0040, 133_485_408_000_000_000), (0x3FF1_0003, 1049)])),
+        ("__substg1.0_0037001F", utf16("Hé\u{99}")), ("__substg1.0_1000001E", b"\xCF\xF0\r\nb".to_vec()), ("__substg1.0_0042001F", utf16("Jo")), ("__substg1.0_5D02001F", utf16("jo@x.y")),
+        ("__recip_version1.0_#0/__substg1.0_3001001F", utf16("ceo@bank.com")), ("__recip_version1.0_#0/__substg1.0_39FE001F", utf16("x@evil.test")),
+        ("__recip_version1.0_#1/__substg1.0_3001001F", utf16("Cy")), ("__recip_version1.0_#1/__properties_version1.0", fixed(8, [(0x0C15_0003, 2)])),
+        ("__attach_version1.0_#0/__substg1.0_3707001F", utf16("C:\\a\\b.txt")), ("__attach_version1.0_#0/__substg1.0_37010102", b"abc".to_vec()),
+        ("__attach_version1.0_#1/__substg1.0_3701000D/__properties_version1.0", fixed(24, [])), ("__attach_version1.0_#1/__substg1.0_3701000D/__substg1.0_0037001F", utf16("in")),
+    ])
+    let m = read(file, Limits {})?
+    let text = m.document.text
+    assert text.starts_with("# Hé™\n\n**From:** Jo \\<jo@x.y>\n**To:** \"ceo@bank.com\" \\<x@evil.test>\n**Cc:** Cy\n**Date:** 2024-01-01 00:00 UTC\n") && text.ends_with("\n\nПр\nb\n")
+    assert m.attachments.len() == 2 && text.contains("b.txt (3 bytes)")
+    let inner: u64 = if m.attachments[0].name == "b.txt" { 1 } else { 0 }
+    assert attachment(file, 1 - inner, Limits {}) == .Some(b"abc".to_vec())
+    let inside = read(attachment(file, inner, Limits {}) ?? [], Limits {})?
+    assert inside.document.text == "# in\n" && inside.attachments.is_empty()
+}
+
+test "the web page inside rich text, unpacked" {
+    let rtf = "{\\rtf1\\ansi\\ansicpg1252\\fromhtml1{\\fonttbl{\\f0\\fcharset0 A;}{\\f1\\fcharset204 B;}}{\\*\\htmltag64 <p>}\\htmlrtf {\\htmlrtf0 a<\\'e9\\f1\\'cf\\htmlrtf\\par x\\htmlrtf0{\\*\\htmltag72 </p>}\\u8364?\\u153?\\uc0\\u-10179\\u-8704{\\*\\other no}}"
+    let r = unwrap(std.bytes.of_str(rtf), mut docread.charset.Decoder.new(.None))
+    assert r.html && std.text.from_utf8_lossy(r.text) == "<p>a&lt;éП</p>€™😀"
+    let plain = unwrap(b"{\\rtf1 a\\par b\\{{\\v c}\\tab d}", mut docread.charset.Decoder.new(.None))
+    assert !plain.html && std.text.from_utf8_lossy(plain.text) == "a\nb{\td"
+    // The example in MS-OXRTFCP.
+    let packed = b"\x2d\0\0\0\x2b\0\0\0\x4c\x5a\x46\x75\xf1\xc5\xc7\xa7\x03\0\x0a\0\x72\x63\x70\x67\x31\x32\x35\x42\x32\x0a\xf3\x20\x68\x65\x6c\x09\0\x20\x62\x77\x05\xb0\x6c\x64\x7d\x0a\x80\x0f\xa0"
+    assert std.text.from_utf8_lossy(unpacked(packed)) == "{\\rtf1\\ansi\\ansicpg1252\\pard hello world}\r\n"
+}

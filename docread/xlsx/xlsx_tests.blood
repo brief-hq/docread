@@ -3,7 +3,16 @@ namespace docread.xlsx
 priv const MAIN: str = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
 
 /// A workbook with these sheets, each a name, the attributes of its tab and the content of its part.
-priv fn book(sheets: [(str, str, str)], styles: str, strings: str) -> Vec<u8> {
+priv fn book(sheets: [(str, str, str)], styles: str, strings: str) -> Vec<u8> { zip.Archive.to_bytes(parts(sheets, styles, strings)) }
+
+/// The same with more parts, each a name and its content.
+priv fn book_with(more: [(str, str)], sheets: [(str, str, str)], styles: str, strings: str) -> Vec<u8> {
+    let z = parts(sheets, styles, strings)
+    for p in more { z.put(p.0, p.1, .Deflated) catch { _ => {} } }
+    zip.Archive.to_bytes(z)
+}
+
+priv fn parts(sheets: [(str, str, str)], styles: str, strings: str) -> zip.Archive {
     let z = zip.Archive.new()
     let put = [("xl/styles.xml", "<styleSheet $MAIN>$styles</styleSheet>"), ("xl/sharedStrings.xml", "<sst $MAIN>$strings</sst>")]
     for p in put { z.put(p.0, p.1, .Deflated) catch { _ => {} } }
@@ -16,7 +25,7 @@ priv fn book(sheets: [(str, str, str)], styles: str, strings: str) -> Vec<u8> {
     }
     z.put("xl/workbook.xml", "<workbook $MAIN><sheets>$list</sheets></workbook>", .Deflated) catch { _ => {} }
     z.put("xl/_rels/workbook.xml.rels", "<Relationships>$rels</Relationships>", .Deflated) catch { _ => {} }
-    zip.Archive.to_bytes(z)
+    z
 }
 
 priv fn open(sheet: str) -> docread.model.Document fails { docread.opc.Error } {
@@ -75,4 +84,124 @@ test "damage in one sheet leaves the others" {
     let r = read(book([("A", "", "<sheetData><row><c><v>1</v></c></wrong>"), ("B", "", "<sheetData><row><c><v>2</v></c></row></sheetData>")], "", ""), docread.opc.Limits {})?
     assert r.document.text == "# A\n\n1\n\n# B\n\n2\n"
     assert r.warnings.len() == 1 && r.warnings[0] is .DamagedPart
+}
+
+test "comments, links and page headers" {
+    let rels = "<Relationships><Relationship Id=\"l\" Type=\"x/hyperlink\" Target=\"https://a.example/?q=1&amp;r=2\" TargetMode=\"External\"/><Relationship Id=\"j\" Type=\"x/hyperlink\" Target=\"javascript:alert(1)\" TargetMode=\"External\"/><Relationship Id=\"c\" Type=\"x/comments\" Target=\"c.xml\"/></Relationships>"
+    let comments = "<comments $MAIN><commentList><comment ref=\"A2\"><text><r><t>Who </t></r><r><t>says?</t></r></text></comment></commentList></comments>"
+    let sheet = "<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><v>2</v></c></row></sheetData><hyperlinks><hyperlink ref=\"A1\" r:id=\"l\"/><hyperlink ref=\"B1\" r:id=\"j\"/></hyperlinks><headerFooter><oddHeader>&amp;CTop &amp;P</oddHeader></headerFooter>"
+    let d = read(book_with([("xl/_rels/s0.xml.rels", rels), ("xl/c.xml", comments)], [("S", "", sheet)], "", ""), docread.opc.Limits {})?.document
+    assert d.text.starts_with("# S\n\n| [1](https://a.example/?q=1&r=2) | 2 |\n| --- | --- |\n\n") && d.text.contains("A2: Who says?")
+    assert d.running.len() == 1 && d.running[0].text.trim() == "Top"
+}
+
+test "a colour that is no number counts as none" {
+    let styles = "<fonts><font><color rgb=\"aé12345\"/></font></fonts><fills><fill/></fills><cellXfs><xf/></cellXfs>"
+    let d = read(book([("S", "", "<sheetData><row><c s=\"0\"><v>1</v></c></row></sheetData>")], styles, ""), docread.opc.Limits {})?.document
+    assert d.text == "# S\n\n1\n"
+}
+
+test "drawings that are hidden, alone or with their group, are hidden text" {
+    let one = "<sp><nvSpPr><cNvPr/></nvSpPr><txBody><p><r><t>seen</t></r></p></txBody></sp>"
+    let two = "<sp><nvSpPr><cNvPr descr=\"Press me\"/></nvSpPr><txBody><p><r><t>Press me</t></r></p></txBody></sp>"
+    let three = "<sp><nvSpPr><cNvPr hidden=\"1\" descr=\"about\"/></nvSpPr><txBody><p><r><t>alone</t></r></p></txBody></sp>"
+    let four = "<grpSp><nvGrpSpPr><cNvPr hidden=\"true\"/></nvGrpSpPr><sp><nvSpPr><cNvPr/></nvSpPr><txBody><p><r><t>grouped</t></r></p></txBody></sp></grpSp>"
+    let five = "<AlternateContent><Choice><sp><nvSpPr><cNvPr descr=\"A map\"/></nvSpPr></sp></Choice><Fallback><sp><txBody><p><r><t>too old</t></r></p></txBody></sp></Fallback></AlternateContent>"
+    let drawing = "<wsDr><twoCellAnchor><from><col>1</col><row>2</row></from>$one$two$three$four$five<AlternateContent/></twoCellAnchor></wsDr>"
+    let rels = "<Relationships><Relationship Id=\"d\" Type=\"x/drawing\" Target=\"d.xml\"/></Relationships>"
+    let d = read(book_with([("xl/_rels/s0.xml.rels", rels), ("xl/d.xml", drawing)], [("S", "", "")], "", ""), docread.opc.Limits {})?.document
+    assert d.text == "# S\n\nseen\n\nPress me\n\nPicture: A map\n"
+    assert [h.text.clone() for h in d.hidden] == ["alone", "grouped", "about"]
+    assert d.blocks[1].place.row == 3 && d.blocks[1].place.col == 2
+}
+
+test "broken relationships give what they can, and a warning" {
+    let z = parts([("S", "", "<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData>")], "", "")
+    z.put("_rels/.rels", "<Relationships><Relationship Id=\"w\" Type=\"x/officeDocument\" Target=\"xl/workbook.xml\"/><Relat", .Deflated)?
+    let r = read(zip.Archive.to_bytes(z), docread.opc.Limits {})?
+    assert r.document.text == "# S\n\n1\n" && r.warnings == [docread.opc.Warning.DamagedPart]
+}
+
+test "a chart and a described picture follow the cells of their sheet" {
+    let z = parts([("S", "", "<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData>")], "", "")
+    let a = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\""
+    z.put("xl/_rels/s0.xml.rels", "<Relationships><Relationship Id=\"d\" Type=\"x/drawing\" Target=\"d.xml\"/></Relationships>", .Deflated)?
+    z.put("xl/_rels/d.xml.rels", "<Relationships><Relationship Id=\"c\" Type=\"x/chart\" Target=\"c.xml\"/></Relationships>", .Deflated)?
+    z.put("xl/d.xml", "<xdr:wsDr $a xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><xdr:twoCellAnchor><xdr:from><xdr:col>2</xdr:col><xdr:row>4</xdr:row></xdr:from><xdr:graphicFrame><a:graphic><a:graphicData><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"c\"/></a:graphicData></a:graphic></xdr:graphicFrame></xdr:twoCellAnchor><xdr:twoCellAnchor><xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"1\" name=\"n\" descr=\"Two boats\"/></xdr:nvPicPr></xdr:pic></xdr:twoCellAnchor></xdr:wsDr>", .Deflated)?
+    z.put("xl/c.xml", "<c:chartSpace $a xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>Sales</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:ser><c:val><c:pt idx=\"0\"><c:v>5</c:v></c:pt></c:val></c:ser></c:plotArea></c:chart></c:chartSpace>", .Deflated)?
+    let d = read(zip.Archive.to_bytes(z), docread.opc.Limits {})?.document
+    assert d.text == "# S\n\n1\n\nSales\n\n| | |\n| --- | --- |\n| | 5 |\n\nPicture: Two boats\n"
+    assert d.spots[d.spots.len() - 2].place.row == 5
+}
+
+test "a table or a conditional format hides nothing outside its own cells" {
+    let cells = ""
+    for r in 1..=8 { cells.push("<row r=\"$r\"><c r=\"A$r\" s=\"4\"><v>$r</v></c><c r=\"B$r\" s=\"4\"><v>1$r</v></c></row>") }
+    let rules = "<conditionalFormatting sqref=\"A2:A3 B7\"/><extLst><conditionalFormatting><sqref>B2</sqref></conditionalFormatting></extLst>"
+    let rels = "<Relationships><Relationship Id=\"t\" Type=\"x/table\" Target=\"t.xml\"/></Relationships>"
+    let styles = "<fonts><font/><font><color rgb=\"FFFFFFFF\"/></font></fonts><fills><fill><patternFill patternType=\"none\"/></fill></fills><cellXfs><xf/><xf/><xf/><xf/><xf fontId=\"1\"/></cellXfs>"
+    let d = read(book_with([("xl/_rels/s0.xml.rels", rels), ("xl/t.xml", "<table ref=\"A5:B5\"/>")], [("S", "", "<sheetData>$cells</sheetData>$rules")], styles, ""), docread.opc.Limits {})?.document
+    assert d.text == "# S\n\n| 2 | 12 |\n| --- | --- |\n| 3 | |\n\n| 5 | 15 |\n| --- | --- |\n\n17\n"
+    assert [h.text.clone() for h in d.hidden] == ["1\t11", "13", "4\t14", "6\t16", "7", "8\t18"]
+}
+
+test "areas may overlap in any way" {
+    let areas: Vec<Area> = []
+    let cells: Vec<Cell> = []
+    let n: u32 = 7
+    for _ in 0..60 {
+        n = n * 75 % 65_537
+        areas.push(Area { row0: n % 19, col0: n % 23 + 1, row1: n % 19 + n % 5, col1: n % 23 + 1 + n % 3 })
+    }
+    for row in 0u32..30 { for col in 1u32..30 { cells.push(Cell { row, col, from: 0, to: 0, gone: 0 }) } }
+    let found = inside(cells, areas)
+    for i in 0..cells.len() {
+        let c = cells[i]
+        let any = false
+        for a in areas { if c.row >= a.row0 && c.row <= a.row1 && c.col >= a.col0 && c.col <= a.col1 { any = true } }
+        assert found[i] == any
+    }
+}
+
+test "a colour of the theme counts before one that is written next to it" {
+    let styles = "<fonts><font><color theme=\"1\" rgb=\"FFFFFF\"/></font><font><color theme=\"0\" rgb=\"FF000000\"/></font></fonts><fills><fill><patternFill patternType=\"none\"/></fill></fills><cellXfs><xf/><xf fontId=\"1\"/></cellXfs>"
+    let d = read(book([("S", "", "<sheetData><row><c s=\"0\"><v>1</v></c><c s=\"1\"><v>2</v></c></row></sheetData>")], styles, ""), docread.opc.Limits {})?.document
+    assert d.text == "# S\n\n1\n" && d.hidden[0].text == "2"
+}
+
+test "what a sheet makes of a few bytes counts as text, because many tabs may show it" {
+    let s = Sheet.new()
+    let all = Area { row0: 1, col0: 1, row1: 1_000, col1: 1_000 }
+    s.link(all, "https://a.example/")
+    assert s.size() == 500_000
+    let long = "https://a.example/"
+    for _ in 0..2_000 { long.push("a") }
+    s.link(all, long)
+    assert s.links.len() == 1_000_000
+    for _ in 0..100 { s.hide_columns(1, LAST_COLUMN) }
+    let b = docread.model.Builder.new()
+    assert write_sheet(mut b, mut s, "S", 1, false) == 500_000 + 1_600 + s.linked
+}
+
+test "a table with more than a million empty cells is written as lines" {
+    let s = Sheet.new()
+    s.text.push('x')
+    for r in 1..1_100u32 { for c in 0..33u32 { s.cells.push(Cell { row: r, col: 1 + c * 30 + r % 30, from: 0, to: 1, gone: 0 }) } }
+    let b = docread.model.Builder.new()
+    write_sheet(mut b, mut s, "S", 1, false)
+    assert b.blocks.len() == 2 && b.blocks[1].kind is .Paragraph
+}
+
+test "small fonts, low rows and white in a number format hide text, and another colour in one shows it" {
+    let fonts = "<fonts><font><sz val=\"11\"/></font><font><sz val=\"2\"/></font><font><sz val=\"11\"/><color rgb=\"FFFFFFFF\"/></font></fonts><fills><fill><patternFill patternType=\"none\"/></fill><fill/><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF000000\"/></patternFill></fill></fills>"
+    let codes = "<numFmts><numFmt numFmtId=\"170\" formatCode=\"[White]0;[Red]0\"/></numFmts>"
+    let xfs = ""
+    for x in [(0u8, 0u8, 0u8), (1, 0, 0), (0, 0, 170), (0, 2, 170), (2, 0, 170)] { xfs.push("<xf fontId=\"${x.0}\" fillId=\"${x.1}\" numFmtId=\"${x.2}\"/>") }
+    let cells = ""
+    for x in [(0u8, "1"), (1, "2"), (2, "3"), (3, "4"), (4, "-5"), (2, "-6")] { cells.push("<c s=\"${x.0}\"><v>${x.1}</v></c>") }
+    let sheet = "<sheetData><row>$cells</row><row ht=\"0.5\"><c><v>7</v></c></row><row ht=\"15\"><c><v>8</v></c></row></sheetData>"
+    let d = read(book([("S", "", sheet.clone()), ("T", "state=\"Hidden\"", "<sheetData><row><c><v>9</v></c></row></sheetData>")], "$codes$fonts<cellXfs>$xfs</cellXfs>", ""), docread.opc.Limits {})?.document
+    let out = ""
+    for h in d.hidden { out.push("${h.text} ${h.why.name()};") }
+    assert out == "2 tiny;3 faint;7 marked;9 marked;"
 }

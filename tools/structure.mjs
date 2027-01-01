@@ -1,6 +1,6 @@
 // structure.mjs [show CHECK]: scores `read` with the tests of olmOCR-bench, which it expects in /corpus/olmocr.
 import fs from'fs';import{load}from'../js/index.mjs';const show=process.argv[3];const reader=await load(new URL('../js/docread-cjk.wasm',import.meta.url));
-const seen=new Map();const get=k=>{if(!seen.has(k)){let d=null;try{const r=reader.read(fs.readFileSync(k));d={text:r.markdown,running:r.running}}catch{}seen.set(k,d)}return seen.get(k)};
+const seen=new Map();const get=k=>{if(!seen.has(k)){let d=null;try{const r=reader.read(fs.readFileSync(k));d={text:r.markdown.replace(/\[((?:[^\]\\\n]|\\.)*)\]\((?:https?|mailto|tel):[^)\s]*\)/gi,'$1'),running:r.running}}catch{}seen.set(k,d)}return seen.get(k)};
 const n1=s=>(s||'').normalize('NFKC').replace(/[\u2018\u2019\u00b4`]/g,"'").replace(/[\u201c\u201d]/g,'"').replace(/[\s\-\u2010-\u2015\u2212\u00ad\ufffe\u200b-\u200f\u2028-\u202e\ufeff\u0000-\u001f\\*_]/g,'').toLowerCase();
 const lev=(a,b,max)=>{if(Math.abs(a.length-b.length)>max)return max+1;let p=Array.from({length:b.length+1},(_,i)=>i);for(let i=1;i<=a.length;i++){const q=[i];let m=i;for(let j=1;j<=b.length;j++){q[j]=Math.min(p[j]+1,q[j-1]+1,p[j-1]+(a[i-1]===b[j-1]?0:1));m=Math.min(m,q[j])}if(m>max)return max+1;p=q}return p[b.length]};
 const eq=(a,b,d)=>a===b||d>0&&lev(a,b,d)<=d;

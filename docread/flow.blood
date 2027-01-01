@@ -1,0 +1,542 @@
+/// Collects paragraphs, tables and notes in the order a word processor stores them, and writes them as blocks.
+namespace docread.flow
+
+@derive(Copy, Eq)
+pub struct Look {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub struck: bool = false
+    /// From `Flow.link`, or 0.
+    pub link: u32 = 0
+}
+
+@derive(Copy)
+struct Run { from: u64, look: Look }
+
+/// A style of bytes `from..to` of `Stream.out`.
+@derive(Copy)
+struct Mark { from: u64, to: u64, kind: Emphasis }
+
+@derive(Copy, Eq)
+enum Emphasis { Bold, Italic, Struck, Link { n: u32 } }
+
+const KINDS: [Emphasis; 3] = [.Bold, .Italic, .Struck]
+
+/// What a stretch of `Stream.out` is. Tables hold rows, rows cells, and cells anything.
+@derive(Copy)
+enum Piece {
+    /// `label` bytes at the start were made up by the program, not written in the file. Its styles are `Stream.marks`
+    /// from `marks.0` to `marks.1`.
+    Para { kind: docread.model.BlockKind, label: u64, from: u64, to: u64, marks: (u64, u64) }
+    Hidden { why: docread.model.Why, from: u64, to: u64 }
+    /// A table that only arranges the page is written as what is in it.
+    Table { layout: bool }
+    TableEnd
+    Row
+    Cell { span: u32 }
+    CellEnd
+}
+
+@derive(Copy)
+struct Open {
+    at: u64
+    rows: u64
+    cells: u64
+    paras: u64
+    nested: bool
+    in_cell: bool
+}
+
+/// Where the text collected between `begin` and `end` goes.
+@derive(Copy, Eq)
+pub enum Purpose {
+    Body
+    Footnote
+    Endnote
+    Comment
+    /// A page header or footer.
+    Running
+    /// A text box. It follows the paragraph it is anchored in.
+    Box
+    /// Nowhere.
+    Skip
+}
+
+struct Stream {
+    purpose: Purpose
+    /// The current paragraph.
+    text: Vec<u8>
+    runs: Vec<Run>
+    out: Vec<u8>
+    marks: Vec<Mark>
+    pieces: Vec<Piece>
+    open: Vec<Open>
+    /// Text boxes that wait for the paragraph to end.
+    boxed: Vec<Stream>
+    /// Sizes of `text` and `pieces` after the last hidden text, which the next may go on with.
+    secret: (u64, u64)
+    number: u64
+}
+
+struct Note { purpose: Purpose, number: u64, text: Stream }
+
+pub struct Flow {
+    pub b: docread.model.Builder
+    /// The page, slide or sheet.
+    pub part: u64
+    /// The text reached the limit, and the rest is left out.
+    pub full: bool
+    now: Stream
+    outer: Vec<Stream>
+    notes: Vec<Note>
+    /// Footnotes, endnotes and comments so far.
+    counts: [u64; 3]
+    links: Vec<str>
+    /// Bytes of addresses so far, counted again in each paragraph.
+    linked: u64
+    room: u64
+    /// How many more pieces there may be. Each takes far more memory than its few bytes in the file.
+    left: u64
+}
+
+const MAX_PIECES: u64 = 1_000_000
+const MAX_NOTES: u64 = 100_000
+const MAX_RUNNING: u64 = 1_000
+
+/// Tables with more cells than this, counting those left empty by merges, are cut.
+const MAX_CELLS: u64 = 1_000_000
+const MAX_COLUMNS: u32 = 1_024
+/// Text boxes and notes may hold each other only this deep.
+const MAX_OUTER: u64 = 16
+
+priv fn Stream.new(purpose: Purpose) -> Stream {
+    Stream { purpose, text: [], runs: [], out: [], marks: [], pieces: [], open: [], boxed: [], secret: (0, 0), number: 0 }
+}
+
+/// `room` is the most bytes of text to keep.
+pub fn Flow.new(room: u64) -> Flow {
+    Flow { b: docread.model.Builder.new(), part: 0, full: false, now: Stream.new(.Body), outer: [], notes: [], counts: [0; 3], links: [], linked: 0, room, left: MAX_PIECES }
+}
+
+/// The number for `Look.link`, or 0 if the address is too long or there are too many.
+pub fn Flow.link(mut f: Flow, url: str) -> u32 {
+    if url.len() > docread.opc.MAX_ADDRESS || f.linked > docread.opc.MAX_LINKED { return 0 }
+    let n = f.links.len()
+    if n == 0 || f.links[n - 1] != url {
+        f.links.push(url.clone())
+        f.linked += url.len()
+    }
+    f.links.len().to_u32()
+}
+
+priv fn Flow.piece(mut f: Flow, p: Piece) {
+    if f.left == 0 {
+        f.full = true
+        return
+    }
+    f.left -= 1
+    f.now.pieces.push(p)
+}
+
+/// The address in the instruction of a field, as in `HYPERLINK "address"`, or "".
+pub fn link_of(code: str) -> str {
+    let own = code.trim()
+    if !own.starts_with("HYPERLINK") { return "" }
+    let parts = own.split("\"")
+    // `\l` names a place in this document.
+    if parts.len() < 2 || parts[0].trim() != "HYPERLINK" { return "" }
+    parts[1].trim().clone()
+}
+
+/// Adds text to the current paragraph.
+pub fn Flow.text(mut f: Flow, text: [u8], look: Look) {
+    if text.len == 0 || f.full { return }
+    f.now.add(text, if f.linked > docread.opc.MAX_LINKED { Look { link: 0, ..look } } else { look })
+    if f.now.text.len() > f.room { f.full = true }
+}
+
+priv fn Stream.add(mut s: Stream, text: [u8], look: Look) {
+    let n = s.runs.len()
+    if n == 0 || s.runs[n - 1].look != look { s.runs.push(Run { from: s.text.len(), look }) }
+    s.text.push_bytes(text)
+}
+
+/// Keeps text that nobody can see apart.
+pub fn Flow.hide(mut f: Flow, why: docread.model.Why, text: [u8]) {
+    if f.full || f.now.purpose is .Skip { return }
+    let n = f.now.pieces.len()
+    if f.now.secret == (f.now.text.len(), n) && n > 0 {
+        if f.now.pieces[n - 1] is .Hidden { why: w, from, to } {
+            if w == why {
+                f.now.out.push_bytes(text)
+                f.now.pieces[n - 1] = .Hidden { why, from, to: f.now.out.len() }
+                return
+            }
+        }
+    }
+    if std.bytes.trim_ascii(text).is_empty() { return }
+    let from = f.now.out.len()
+    f.now.out.push_bytes(text)
+    f.piece(.Hidden { why, from, to: f.now.out.len() })
+    f.now.secret = (f.now.text.len(), f.now.pieces.len())
+}
+
+/// Nothing but blanks in the current paragraph so far.
+pub fn Flow.is_blank(f: Flow) -> bool { std.bytes.trim_ascii(f.now.text).is_empty() }
+
+pub fn Flow.in_table(f: Flow) -> bool { f.now.open.len() > 0 }
+
+/// Ends the current paragraph. `label` is the number or mark in front of it, if Markdown has none for it.
+pub fn Flow.para(mut f: Flow, kind: docread.model.BlockKind, label: str) {
+    let from = f.now.out.len()
+    if !f.is_blank() && !f.full {
+        let given: u64 = 0
+        if label != "" {
+            f.now.out.push_str(label)
+            f.now.out.push(' ')
+            given = label.len() + 1
+        }
+        let first = f.now.marks.len()
+        f.now.write(kind)
+        for i in first..f.now.marks.len() { if f.now.marks[i].kind is .Link { n } { f.linked += f.links[n.to_u64() - 1].len() } }
+        f.piece(.Para { kind, label: given, from, to: f.now.out.len(), marks: (first, f.now.marks.len()) })
+        let n = f.now.open.len()
+        if n > 0 { f.now.open[n - 1].paras += 1 }
+    }
+    f.now.text.clear()
+    f.now.runs.clear()
+    f.now.secret = (0, 0)
+    for x in f.now.boxed { f.now.append(x) }
+    f.now.boxed.clear()
+    if f.now.out.len() > f.room { f.full = true }
+}
+
+priv fn Stream.append(mut s: Stream, x: Stream) {
+    let by = s.out.len()
+    let on = s.marks.len()
+    for m in x.marks { s.marks.push(Mark { from: m.from + by, to: m.to + by, kind: m.kind }) }
+    s.out.push_bytes(x.out)
+    for p in x.pieces {
+        s.pieces.push(match p {
+            .Para { kind, label, from, to, marks } => .Para { kind, label, from: from + by, to: to + by, marks: (marks.0 + on, marks.1 + on) },
+            .Hidden { why, from, to } => .Hidden { why, from: from + by, to: to + by },
+            other => other,
+        })
+    }
+}
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' }
+
+/// Moves the paragraph to `out` without blanks at the start of its lines and at its end, and notes its styles.
+priv fn Stream.write(mut s: Stream, kind: docread.model.BlockKind) {
+    if kind is .Code {
+        s.out.push_bytes(s.text)
+        return
+    }
+    let start = s.out.len()
+    // Where each of `KINDS` and the link began, and the address of the link.
+    let open: [Option<u64>; 3] = [.None; 3]
+    let link: Option<(u64, u32)> = .None
+    let first = s.marks.len()
+    for i in 0..s.runs.len() {
+        let text = s.text.view_of()[s.runs[i].from..(if i + 1 < s.runs.len() { s.runs[i + 1].from } else { s.text.len() })]
+        let look = s.runs[i].look
+        let at = s.out.len()
+        if link is .Some(l) { if l.1 != look.link {
+            s.marks.push(Mark { from: l.0, to: at, kind: .Link { n: l.1 } })
+            link = .None
+        } }
+        if link is .None && look.link > 0 { link = .Some((at, look.link)) }
+        // Blanks look like what is before them, so that they do not break up a bold phrase. Headings are all bold.
+        if !std.bytes.trim_ascii(text).is_empty() {
+            let marked = !(kind is .Heading(_))
+            let on = [look.bold && marked, look.italic && marked, look.struck]
+            for k in 0..KINDS.len() {
+                if open[k] is .Some(from) { if !on[k] {
+                    s.marks.push(Mark { from, to: at, kind: KINDS[k] })
+                    open[k] = .None
+                } } else if on[k] { open[k] = .Some(at) }
+            }
+        }
+        for c in text {
+            if !(blank(c) && (s.out.len() == start || s.out[s.out.len() - 1] == '\n')) { s.out.push(c) }
+        }
+    }
+    while s.out.len() > start && blank(s.out[s.out.len() - 1]) { s.out.truncate(s.out.len() - 1) }
+    let to = s.out.len()
+    if link is .Some(l) { s.marks.push(Mark { from: l.0, to, kind: .Link { n: l.1 } }) }
+    for k in 0..KINDS.len() { if open[k] is .Some(from) { s.marks.push(Mark { from, to, kind: KINDS[k] }) } }
+    if s.marks.len() > first + 1 {
+        let own = s.marks.slice(first, s.marks.len())
+        // The widest of those that start together comes first.
+        std.sort.sort_by_key(mut own) { m => m.to.wrapping_neg() }
+        std.sort.sort_by_key(mut own) { m => m.from }
+        s.marks.truncate(first)
+        for m in own { s.marks.push(m) }
+    }
+}
+
+/// Appends a paragraph to `text` and its styles to `styles`.
+priv fn Stream.copy_para(s: Stream, links: Vec<str>, from: u64, to: u64, marks: (u64, u64), mut text: Vec<u8>, mut styles: Vec<docread.model.Styled>) {
+    for i in marks.0..marks.1 {
+        let m = s.marks[i]
+        if m.from >= to { continue }
+        styles.push(docread.model.Styled {
+            from: m.from - from + text.len(), to: std.num.min(m.to, to) - from + text.len(),
+            style: match m.kind { .Bold => .Bold, .Italic => .Italic, .Struck => .Struck, .Link { n } => docread.model.Style.Link { to: links[n.to_u64() - 1].clone() } },
+        })
+    }
+    text.push_bytes(s.out.view_of()[from..to])
+}
+
+/// Opens a table, which ends the paragraph before it.
+pub fn Flow.open_table(mut f: Flow) {
+    f.para(.Paragraph, "")
+    f.now.open.push(Open { at: f.now.pieces.len(), rows: 0, cells: 0, paras: 0, nested: false, in_cell: false })
+    f.piece(.Table { layout: false })
+}
+
+/// Opens a row of the innermost table.
+pub fn Flow.row(mut f: Flow) {
+    f.end_cell()
+    let n = f.now.open.len()
+    if n == 0 { return }
+    f.now.open[n - 1].rows += 1
+    f.piece(.Row)
+}
+
+/// Opens a cell that is `span` columns wide, and returns its number.
+pub fn Flow.cell(mut f: Flow, span: u32) -> u64 {
+    f.end_cell()
+    let n = f.now.open.len()
+    let at = f.now.pieces.len()
+    if n == 0 || f.now.open[n - 1].rows == 0 { return at }
+    f.now.open[n - 1].cells += 1
+    f.now.open[n - 1].in_cell = true
+    f.piece(.Cell { span: std.num.clamp(span, 1, MAX_COLUMNS) })
+    at
+}
+
+/// Changes the width of a cell, which some formats only tell at the end of the table. `at` is what `cell` returned.
+pub fn Flow.set_span(mut f: Flow, at: u64, span: u32) {
+    if at < f.now.pieces.len() && f.now.pieces[at] is .Cell { span: _ } { f.now.pieces[at] = .Cell { span: std.num.clamp(span, 1, MAX_COLUMNS) } }
+}
+
+pub fn Flow.end_cell(mut f: Flow) {
+    f.para(.Paragraph, "")
+    let n = f.now.open.len()
+    if n == 0 || !f.now.open[n - 1].in_cell { return }
+    f.now.open[n - 1].in_cell = false
+    f.piece(.CellEnd)
+}
+
+pub fn Flow.end_table(mut f: Flow) {
+    f.end_cell()
+    let n = f.now.open.len()
+    if n == 0 { return }
+    let t = f.now.open[n - 1]
+    f.now.open.truncate(n - 1)
+    f.piece(.TableEnd)
+    let layout = t.cells <= 1 || t.nested || t.rows == 1 && t.paras > t.cells * 3
+    if t.at < f.now.pieces.len() { f.now.pieces[t.at] = .Table { layout } }
+    if n > 1 && (t.cells > 1 || t.nested) { f.now.open[n - 2].nested = true }
+}
+
+/// Starts text that is anchored in the current paragraph but is not part of it. `end` goes back to the paragraph.
+/// For notes, a mark with the number of the note stays in the text.
+pub fn Flow.begin(mut f: Flow, purpose: Purpose, look: Look) {
+    let p = if f.outer.len() >= MAX_OUTER || f.now.purpose is .Skip || f.full { Purpose.Skip } else { purpose }
+    if f.notes.len() + f.now.boxed.len() >= MAX_NOTES {
+        f.full = true
+        p = .Skip
+    }
+    let s = Stream.new(p)
+    let kind: u64 = match p { .Footnote => 0, .Endnote => 1, .Comment => 2, _ => 3 }
+    if kind < 3 {
+        f.counts[kind] += 1
+        s.number = f.counts[kind]
+        f.text(std.bytes.of_str("[^${LETTERS[kind]}${s.number}]"), look)
+    }
+    f.outer.push(std.mem.replace(mut f.now, s))
+}
+
+const LETTERS: [str; 3] = ["", "e", "c"]
+
+pub fn Flow.end(mut f: Flow) {
+    if f.outer.is_empty() { return }
+    while f.in_table() { f.end_table() }
+    f.para(.Paragraph, "")
+    let up = f.outer.pop() catch { _ => return }
+    let s = std.mem.replace(mut f.now, up)
+    match s.purpose {
+        .Skip | .Body => {}
+        .Box => f.now.boxed.push(s),
+        .Running => {
+            let bytes: Vec<u8> = []
+            let styles: Vec<docread.model.Styled> = []
+            flat(s, f.links, mut f.b, docread.model.Place { part: f.part }, mut bytes, mut styles)
+            let text = std.text.from_utf8_lossy(bytes)
+            // Each section of a document repeats them.
+            let known = text == "" || f.b.running.len() >= MAX_RUNNING
+            for x in f.b.running { if x.text == text && x.place.part == f.part { known = true } }
+            if !known { f.b.running.push(docread.model.Cell { text, place: docread.model.Place { part: f.part } }) }
+        }
+        _ => f.notes.push(Note { purpose: s.purpose, number: s.number, text: s }),
+    }
+}
+
+/// Appends the text of a stream as lines, for where there can be no blocks.
+priv fn flat(s: Stream, links: Vec<str>, mut b: docread.model.Builder, place: docread.model.Place, mut out: Vec<u8>, mut styles: Vec<docread.model.Styled>) {
+    let start = out.len()
+    let joint: u8 = '\n'
+    for p in s.pieces {
+        match p {
+            .Para { kind, label, from, to, marks } => {
+                if out.len() > start { out.push(joint) }
+                joint = '\n'
+                s.copy_para(links, from, to, marks, mut out, mut styles)
+            }
+            .Hidden { why, from, to } => hide(mut b, why, s.out.view_of()[from..to], place),
+            .Cell { span } => if joint != '\n' { joint = '\t' },
+            .CellEnd => joint = '\t',
+            .Row | .TableEnd => joint = '\n',
+            _ => {}
+        }
+    }
+}
+
+priv fn hide(mut b: docread.model.Builder, why: docread.model.Why, text: [u8], place: docread.model.Place) {
+    let own = std.text.from_utf8_lossy(std.bytes.trim_ascii(text))
+    if own != "" { b.hidden.push(docread.model.Hidden { why, text: own, place }) }
+}
+
+/// A table being written.
+struct Grid {
+    open: bool
+    rows: Vec<Vec<docread.model.Cell>>
+    widest: u64
+    text: Vec<u8>
+    styles: Vec<docread.model.Styled>
+    span: u32
+    /// Some cell has text.
+    used: bool
+}
+
+priv fn Grid.new(open: bool) -> Grid { Grid { open, rows: [], widest: 0, text: [], styles: [], span: 1, used: false } }
+
+/// Writes everything collected so far apart from the notes. Call it at the end of each part.
+pub fn Flow.flush(mut f: Flow) {
+    while f.outer.len() > 0 { f.end() }
+    while f.in_table() { f.end_table() }
+    f.para(.Paragraph, "")
+    let s = std.mem.replace(mut f.now, Stream.new(.Body))
+    let page = docread.model.Place { part: f.part }
+    let place = page
+    let g = Grid.new(false)
+    // Tables inside the one being written.
+    let inner: u64 = 0
+    let layouts: u64 = 0
+    let code: Vec<u8> = []
+    let count: u64 = 0
+    for p in s.pieces {
+        if code.len() > 0 {
+            if !(p is .Para { kind: .Code, .. }) { write_code(mut f.b, mut code, page) }
+        }
+        match p {
+            .Para { kind, label, from, to, marks } => {
+                if g.open {
+                    if g.text.len() > 0 { g.text.push('\n') }
+                    if kind is .Item { level, number } { if number > 0 { g.text.push_str("$number. ") } }
+                    s.copy_para(f.links, from, to, marks, mut g.text, mut g.styles)
+                } else if kind is .Code {
+                    code.push_bytes(s.out.view_of()[from..to])
+                    code.push('\n')
+                } else {
+                    let spots: Vec<docread.model.Spot> = []
+                    if label > 0 { spots.push(docread.model.Spot { from: label, to: to - from, place }) }
+                    let text: Vec<u8> = []
+                    let styles: Vec<docread.model.Styled> = []
+                    s.copy_para(f.links, from, to, marks, mut text, mut styles)
+                    f.b.styled(kind, place, std.text.from_utf8_lossy(text), spots, styles)
+                }
+            }
+            .Hidden { why, from, to } => hide(mut f.b, why, s.out.view_of()[from..to], place),
+            .Table { layout } => if g.open { inner += 1 } else if layout { layouts += 1 } else { g = Grid.new(true) },
+            .TableEnd => if inner > 0 { inner -= 1 } else if g.open {
+                if g.used {
+                    // A few wide rows would widen all the others.
+                    let fits = MAX_CELLS / std.num.max(g.widest, 1)
+                    if g.rows.len() > fits {
+                        g.rows.truncate(fits)
+                        f.full = true
+                    }
+                    f.b.table(page, g.rows)
+                }
+                g = Grid.new(false)
+                place = page
+            } else { layouts -= std.num.min(layouts, 1) },
+            _ => if inner == 0 && g.open {
+                let r = g.rows.len()
+                match p {
+                    .Row => g.rows.push([]),
+                    .Cell { span } => {
+                        g.text.clear()
+                        g.span = span
+                        place = docread.model.Place { part: f.part, row: r.to_u32(), col: (g.rows[r - 1].len() + 1).to_u32() }
+                    }
+                    _ => {
+                        if count < MAX_CELLS {
+                            g.used = g.used || g.text.len() > 0
+                            g.rows[r - 1].push(docread.model.Cell { text: std.text.from_utf8_lossy(g.text), place, styles: std.mem.replace(mut g.styles, []) })
+                            for _ in 1..g.span { g.rows[r - 1].push(docread.model.Cell { text: "", place: page }) }
+                            g.widest = std.num.max(g.widest, g.rows[r - 1].len())
+                        } else { f.full = true }
+                        count += g.span.to_u64()
+                        place = page
+                    }
+                }
+            },
+        }
+        if f.b.size() > f.room {
+            f.full = true
+            break
+        }
+    }
+    write_code(mut f.b, mut code, page)
+}
+
+priv fn write_code(mut b: docread.model.Builder, mut code: Vec<u8>, place: docread.model.Place) {
+    while code.len() > 0 && code[code.len() - 1] <= ' ' { code.truncate(code.len() - 1) }
+    b.block(.Code, place, std.text.from_utf8_lossy(code), [])
+    code.clear()
+}
+
+/// Writes the notes collected so far: footnotes, then endnotes, then comments.
+pub fn Flow.flush_notes(mut f: Flow) {
+    let place = docread.model.Place { part: f.part }
+    for k in 0u64..3 {
+        for n in f.notes {
+            let kind: u64 = match n.purpose { .Footnote => 0, .Endnote => 1, _ => 2 }
+            if kind != k || f.b.size() > f.room { continue }
+            let text = std.bytes.of_str("[^${LETTERS[k]}${n.number}]: ")
+            let label = text.len()
+            let styles: Vec<docread.model.Styled> = []
+            flat(n.text, f.links, mut f.b, place, mut text, mut styles)
+            if text.len() > label { f.b.styled(.Note, place, std.text.from_utf8_lossy(text), [docread.model.Spot { from: label, to: text.len(), place }], styles) }
+        }
+    }
+    f.notes.clear()
+}
+
+pub fn Flow.finish(move f: Flow) -> docread.model.Document {
+    f.flush()
+    f.flush_notes()
+    f.b.finish()
+}
+
+/// The text of the last paragraph, if that is in this part.
+pub fn Flow.last(f: Flow) -> str {
+    let n = f.now.pieces.len()
+    if n > 0 { if f.now.pieces[n - 1] is .Para { kind, label, from, to, marks } { return std.text.from_utf8_lossy(f.now.out.view_of()[from + label..to]) } }
+    ""
+}

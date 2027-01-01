@@ -9,6 +9,7 @@ struct Writer {
     b: docread.model.Builder
     /// The current paragraph, cell or note.
     text: Vec<u8>
+    styles: Vec<docread.model.Styled>
     /// How much of `text` is a label that Word writes, not the file.
     label: u64
     /// Where the current paragraph starts in `text`.
@@ -16,6 +17,10 @@ struct Writer {
     para: Para
     /// Where the open link's text starts, and its address.
     link: Option<(u64, u64)>
+    /// Where bold, italic and struck text started.
+    open: [Option<u64>; 3]
+    /// Drawings that wait for the end of the paragraph.
+    drawn: Vec<u64>
     /// Lines of code wait for the next paragraph, which may go on with it.
     code: Vec<u8>
     place: docread.model.Place
@@ -36,29 +41,48 @@ priv fn Writer.push(mut w: Writer, c: u8) {
     w.text.push(c)
 }
 
-/// Writes the address of the open link after its text.
+/// Starts on the next paragraph, cell or note.
+priv fn Writer.clear(mut w: Writer) {
+    w.text.clear()
+    w.styles.clear()
+}
+
+/// Says how the text from here on looks, in the bits of `Story.emphasis`.
+priv fn Writer.emphasis(mut w: Writer, bits: u64) {
+    let n = w.text.len()
+    for k in 0..3 {
+        let on = bits >> k & 1 == 1
+        if w.open[k] is .Some(from) {
+            if on { continue }
+            w.styles.push(docread.model.Styled { from, to: n, style: match k { 0 => .Bold, 1 => .Italic, _ => .Struck } })
+            w.open[k] = .None
+        } else if on { w.open[k] = .Some(n) }
+    }
+}
+
+/// The styles of the current text in the order the model wants, the widest first. A heading is bold anyway.
+priv fn Writer.take_styles(mut w: Writer, heading: bool) -> Vec<docread.model.Styled> {
+    let out = std.mem.take(mut w.styles)
+    if heading { out.retain() { s => s.style is .Link { .. } } }
+    std.sort.sort_by_key(mut out) { s => s.from * 4 + (match s.style { .Link { .. } => 0, .Bold => 1, .Italic => 2, .Struck => 3 }) }
+    out
+}
+
+/// Gives the text of the open link its address.
 priv fn Writer.end_link(mut w: Writer, links: Vec<str>) {
     let .Some(l) = w.link else { return }
     w.link = .None
-    let from = l.0
-    while from < w.text.len() && w.text[from] <= ' ' { from += 1 }
-    let to = w.text.len()
-    while to > from && w.text[to - 1] <= ' ' { to -= 1 }
-    if from == to || l.1 >= links.len() || w.para.code { return }
-    let shown = w.text.view_of()[from..to].to_vec()
-    let url = links[l.1]
-    for c in shown { if c == '[' || c == ']' || c == '\n' { return } }
-    // An address that is its own text needs no mark.
-    if std.text.from_utf8_lossy(shown) == url || url == "mailto:${std.text.from_utf8_lossy(shown)}" { return }
-    let tail = w.text.view_of()[to..].to_vec()
-    w.text.truncate(from)
-    w.text.push('[')
-    w.text.push_bytes(shown)
-    w.text.push_str("](")
-    // A bracket would end the address early.
-    for c in std.bytes.of_str(url) { if c == '(' { w.text.push_str("%28") } else if c == ')' { w.text.push_str("%29") } else { w.text.push(c) } }
-    w.text.push(')')
-    w.text.push_bytes(tail)
+    if l.1 < links.len() { w.styles.push(docread.model.Styled { from: l.0, to: w.text.len(), style: .Link { to: links[l.1].clone() } }) }
+}
+
+/// Moves the styles from `at` on when text was put in front of them.
+priv fn Writer.shift(mut w: Writer, at: u64, by: u64) {
+    for i in 0..w.styles.len() {
+        if w.styles[i].from >= at {
+            w.styles[i].from += by
+            w.styles[i].to += by
+        }
+    }
 }
 
 /// Ends a paragraph outside a table.
@@ -67,7 +91,7 @@ priv fn Writer.end_para(mut w: Writer, mut numbers: Numbering, styles: Styles) {
     if p.code && p.num is .None {
         w.code.push_bytes(w.text)
         w.code.push('\n')
-        w.text.clear()
+        w.clear()
         return
     }
     w.end_code()
@@ -88,9 +112,40 @@ priv fn Writer.end_para(mut w: Writer, mut numbers: Numbering, styles: Styles) {
     if label != "" {
         text = "$label $text"
         spots.push(docread.model.Spot { from: label.len() + 1, to: text.len(), place: w.place })
+        w.shift(0, label.len() + 1)
     }
-    w.b.block(kind, w.place, text, spots)
-    w.text.clear()
+    w.b.styled(kind, w.place, text, spots, w.take_styles(kind is .Heading { .. }))
+    w.clear()
+}
+
+/// Writes what was drawn in the paragraph that just ended.
+priv fn Writer.end_drawings(mut w: Writer, all: Vec<Drawing>) {
+    if w.drawn.is_empty() { return }
+    w.end_code()
+    for n in std.mem.take(mut w.drawn) {
+        match all[n] {
+            .Picture { text } => docread.drawing.write_picture(mut w.b, false, w.place, text),
+            .Chart { chart } => chart.write(mut w.b, false, w.place),
+            .Diagram { items } => docread.drawing.write_diagram(mut w.b, false, w.place, items),
+            .Later { .. } => {}
+        }
+    }
+}
+
+/// Writes something drawn as part of a cell or note.
+priv fn Writer.draw_inline(mut w: Writer, d: Drawing) {
+    let parts: Vec<str> = []
+    match d {
+        .Picture { text } => parts.push("${docread.drawing.PICTURE}$text"),
+        .Chart { chart } => {
+            if chart.title != "" { parts.push(chart.title.clone()) }
+            for row in chart.rows { parts.push(std.text.join(row, ", ")) }
+        }
+        .Diagram { items } => for i in items { parts.push(i.1.clone()) },
+        .Later { .. } => {}
+    }
+    if w.text.len() > 0 && w.text[w.text.len() - 1] > ' ' { w.text.push(' ') }
+    w.text.push_str(std.text.join(parts, "; "))
 }
 
 /// Ends a paragraph in a cell or a note. Its number is part of the text there, as Markdown has no lists in cells.
@@ -102,7 +157,9 @@ priv fn Writer.end_line(mut w: Writer, mut numbers: Numbering, styles: Styles) {
             w.text.truncate(w.start)
             w.text.push_str(label)
             if tail.len() > 0 { w.text.push(' ') }
+            let by = w.text.len() - w.start
             w.text.push_bytes(tail)
+            w.shift(w.start, by)
         }
     }
     w.para = Para {}
@@ -117,18 +174,17 @@ priv fn Writer.end_code(mut w: Writer) {
     w.code.clear()
 }
 
+fn reason(why: u8) -> docread.model.Why {
+    match why { FAINT => .Faint, TINY => .Tiny, OFF_PAGE => .OffPage, DELETED => .Deleted, _ => .Marked }
+}
+
 priv fn Writer.hide(mut w: Writer, secret: Secret) {
-    let why: docread.model.Why = match secret.why {
-        FAINT => .Faint,
-        TINY => .Tiny,
-        SHAPELESS => .Shapeless,
-        _ => .Marked,
-    }
+    let why = reason(secret.why)
     let text = (secret.text.to_str() ?? "").trim().clone()
     if text == "" { return }
     // Word splits text into many runs, which are one piece to a reader.
     if w.secret is .Some(at) {
-        if at.0 == secret.why && at.1 == w.text.len() && why != .Shapeless {
+        if at.0 == secret.why && at.1 == w.text.len() {
             w.unseen.push(' ')
             w.unseen.push_str(text)
             return
@@ -165,7 +221,7 @@ priv fn Grid.new() -> Grid { Grid { open: false, rows: [], full: false, widest: 
 /// Turns the marked text of `s` into a document.
 fn blocks(mut s: Story, move numbers: Numbering, limits: Limits) -> docread.model.Document {
     let d = s.out.view_of()
-    let w = Writer { b: docread.model.Builder.new(), text: [], label: 0, start: 0, para: Para {}, link: .None, code: [], place: docread.model.Place {}, secret: .None, unseen: [], unseen_why: .Marked, unseen_place: docread.model.Place {} }
+    let w = Writer { b: docread.model.Builder.new(), text: [], styles: [], label: 0, start: 0, para: Para {}, link: .None, open: [.None, .None, .None], drawn: [], code: [], place: docread.model.Place {}, secret: .None, unseen: [], unseen_why: .Marked, unseen_place: docread.model.Place {} }
     // The one table that is being collected. Tables around it are only layout, and tables in it are only text.
     let g = Grid.new()
     let inner: u64 = 0
@@ -176,8 +232,12 @@ fn blocks(mut s: Story, move numbers: Numbering, limits: Limits) -> docread.mode
         let c = d[i]
         let size = mark_len(c)
         if size == 0 {
-            w.push(c)
-            i += 1
+            let from = i
+            if c > ' ' { while i < d.len && d[i] >= ' ' { i += 1 } }
+            if i > from { w.text.push_bytes(d[from..i]) } else {
+                w.push(c)
+                i += 1
+            }
             continue
         }
         let n = mark_number(d, i)
@@ -185,25 +245,32 @@ fn blocks(mut s: Story, move numbers: Numbering, limits: Limits) -> docread.mode
         if c == LINK { w.link = .Some((w.text.len(), n)) }
         if c == LINK_END { w.end_link(s.m.links) }
         if c == SECRET && n < s.m.secrets.len() { w.hide(s.m.secrets[n]) }
+        if c == EMPH { w.emphasis(n) }
+        if c == DRAWING && n < s.m.drawings.len() { if note || g.open { w.draw_inline(s.m.drawings[n]) } else { w.drawn.push(n) } }
+        if c == CITE_COMMENT { w.text.push_str("[^c$n]") }
         if c == CITE_FOOT && n < s.m.foot.len() && s.m.foot[n] > 0 { w.text.push_str("[^${s.m.foot[n]}]") }
         if c == CITE_END && n < s.m.end.len() && s.m.end[n] > 0 { w.text.push_str("[^e${s.m.end[n]}]") }
         if c == PARA && n < s.m.paras.len() {
             let p = s.m.paras[n]
             let own = s.m.styles.para(p.style)
-            w.para = Para { style: p.style, outline: if p.outline == UNSET { own.outline } else { p.outline }, num: p.num, level: p.level, code: own.code && !g.open && !note }
+            // A cell that only goes on from the one above has no number either.
+            let gone = if g.cell is .Some(info) { info.merged } else { false }
+            w.para = Para { style: p.style, outline: if p.outline == UNSET { own.outline } else { p.outline }, num: if gone { .Some(0) } else { p.num }, level: p.level, code: own.code && !g.open && !note }
             w.start = w.text.len()
         }
-        if c == FOOT || c == END {
+        if c == FOOT || c == END || c == COMMENT {
             w.end_note(note)
             g = Grid.new()
             note = true
             w.label = 0
-            w.text.push_str(if c == FOOT { "[^$n]: " } else { "[^e$n]: " })
+            w.text.push_str(if c == FOOT { "[^$n]: " } else if c == END { "[^e$n]: " } else { "[^c$n]: " })
             w.label = w.text.len()
         }
         if c == PARA_END {
             w.end_link(s.m.links)
+            w.emphasis(0)
             if note || g.open { w.end_line(mut numbers, s.m.styles) } else { w.end_para(mut numbers, s.m.styles) }
+            w.end_drawings(s.m.drawings)
             w.secret = .None
         }
         if note { continue }
@@ -220,7 +287,7 @@ fn blocks(mut s: Story, move numbers: Numbering, limits: Limits) -> docread.mode
         }
         if c == TABLE_END {
             if inner > 0 { inner -= 1 } else if g.open {
-                if g.count > MAX_CELLS { w.text.clear() }
+                if g.count > MAX_CELLS { w.clear() }
                 if g.full { cut = w.end_table(move g) || cut }
                 g = Grid.new()
                 w.place = docread.model.Place {}
@@ -236,22 +303,28 @@ fn blocks(mut s: Story, move numbers: Numbering, limits: Limits) -> docread.mode
             if c == CELL && g.rows.len() > 0 {
                 let r = g.rows.len()
                 g.cell = .Some(s.m.cells[n])
-                w.text.clear()
+                w.clear()
                 w.place = docread.model.Place { row: std.num.min(r, 0xFFFF_FFFF).to_u32(), col: std.num.min(g.rows[r - 1].len() + 1, 0xFFFF_FFFF).to_u32() }
             }
             if c == CELL_END && g.cell is .Some(info) {
                 let r = g.rows.len() - 1
-                let text = std.text.from_utf8_lossy(w.text).trim().clone()
-                if text != "" { g.full = true }
-                g.rows[r].push(docread.model.Cell { text, place: w.place })
+                let text = std.text.from_utf8_lossy(w.text)
+                if info.merged && r > 0 && text.trim() != "" {
+                    w.end_hidden()
+                    w.b.hidden.push(docread.model.Hidden { why: .Marked, text: text.trim().clone(), place: w.place })
+                    w.styles.clear()
+                    text = ""
+                }
+                if text.trim() != "" { g.full = true }
+                g.rows[r].push(docread.model.Cell { text, place: w.place, styles: w.take_styles(false) })
                 for _ in 1..info.span { if g.rows[r].len() < 63 { g.rows[r].push(docread.model.Cell { text: "", place: docread.model.Place {} }) } }
                 g.widest = std.num.max(g.widest, g.rows[r].len())
                 g.count += info.span.to_u64()
                 g.cell = .None
-                w.text.clear()
+                w.clear()
             }
         }
-        if w.b.size() > limits.text_bytes {
+        if docread.opc.is_full(w.b, limits.text_bytes) {
             cut = true
             break
         }
@@ -269,13 +342,13 @@ priv fn Writer.end_note(mut w: Writer, note: bool) {
     if note {
         if w.text.len() > w.label {
             let text = std.text.from_utf8_lossy(w.text)
-            w.b.block(.Note, w.place, text, [docread.model.Spot { from: w.label, to: text.len(), place: w.place }])
+            w.b.styled(.Note, w.place, text, [docread.model.Spot { from: w.label, to: text.len(), place: w.place }], w.take_styles(false))
         }
     } else {
         w.end_code()
-        w.b.block(.Paragraph, w.place, std.text.from_utf8_lossy(w.text), [])
+        w.b.styled(.Paragraph, w.place, std.text.from_utf8_lossy(w.text), [], w.take_styles(false))
     }
-    w.text.clear()
+    w.clear()
     w.label = 0
     w.para = Para {}
 }

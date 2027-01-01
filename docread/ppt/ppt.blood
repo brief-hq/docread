@@ -1,0 +1,817 @@
+/// PowerPoint presentations from before 2007 (`.ppt`, `.pps`): PowerPoint 97 to 2003, and the text of PowerPoint 95.
+namespace docread.ppt
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not an OLE file, or one that holds no presentation.
+    NotPpt
+    /// Needs a password.
+    Encrypted
+    /// Written by PowerPoint 4 or older.
+    TooOld
+    /// The slides can't be found, or the file is over a limit.
+    Damaged
+}
+
+/// Coordinates are in eighths of a point.
+const UNIT: f64 = 8.0
+/// Text below this many points can't be read on a slide of any size.
+const TINY: u32 = 3
+/// Groups inside one another.
+const MAX_DEPTH: u64 = 32
+/// Most bytes that may be read for text and its looks, because many shapes can name the same text.
+priv const MAX_WORK: u64 = 400_000_000
+
+struct Master {
+    id: u32
+    colours: Vec<u32>
+    /// By kind of text.
+    styles: Vec<Vec<Level>>
+    /// What it draws on each slide.
+    drawn: Vec<docread.pptx.Area>
+    paper: Option<u32>
+}
+
+struct Deck {
+    data: Vec<u8>
+    parts: Parts
+    masters: Vec<Master>
+    /// For text outside of the title and the body.
+    other: Vec<Level>
+    fonts: Vec<u8>
+    links: Map<u32, str>
+    /// Numbers of the lists in the texts of a slide: its id, the kind of text and the numbers.
+    numbers: Vec<(u32, u32, Vec<u32>)>
+    /// The footers of all slides that have none of their own.
+    headers: Option<Rec>
+    width: f64
+    height: f64
+    /// What is left of `MAX_WORK`.
+    left: u64
+    /// Where the slides and notes are that were read.
+    seen: Map<u64, bool>
+    comments: u64
+}
+
+/// A slide, notes page or master in the list of them, and the texts that stand there for its shapes.
+struct Entry { part: u32, id: u32, texts: Vec<(u64, u64)> }
+
+struct Shape {
+    area: docread.pptx.Area
+    /// The colour right behind its text, when that is certain.
+    paper: Option<u32>
+    marked: bool
+    /// Where its text is.
+    text: Option<(u64, u64)>
+    /// Text that is drawn as a picture.
+    art: str
+    /// What kind of placeholder it is, or 0.
+    holder: u8
+    numbers: Vec<u32>
+    cells: Vec<Shape>
+}
+
+/// The coordinates of a group: a point is at `x * dx + x0`.
+@derive(Copy)
+struct Scale { dx: f64, dy: f64, x0: f64, y0: f64 }
+
+struct Page {
+    entry: Entry
+    part: u64
+    marked: bool
+    /// Index in `Deck.masters`.
+    master: Option<u64>
+    colours: Vec<u32>
+    paper: Option<u32>
+    /// The background is the master's.
+    papered: bool
+    drawn: Vec<docread.pptx.Area>
+}
+
+/// Reads every slide in the order of the presentation. Each is a part named after its title.
+///
+/// The rules are those for `.pptx`: the title comes first, then a shape that is above all the others, then the order of the file. Speaker notes follow
+/// their slide. Hidden slides and text nobody can see go to `hidden`, and footers to `running`. What only the master has is left out, as are charts,
+/// pictures and embedded files. Comments are notes of their own. `cjk` is for the Chinese, Japanese and Korean text of PowerPoint 95.
+pub fn read(data: [u8], limits: docread.opc.Limits, cjk: Option<docread.cjk.Pages>) -> docread.opc.Reading fails { Error } {
+    let f = docread.ole.File.open(data, docread.ole.Limits {}) catch {
+        docread.ole.Error.NotOle => fail Error.NotPpt
+        _ => fail Error.Damaged
+    }
+    // A file that PowerPoint 95 can open too has the newer version in a storage of its own.
+    let at = f.find("PP97_DUALSTORAGE/PowerPoint Document")
+    if at is .None { at = f.find("PowerPoint Document") }
+    let .Some(i) = at else { fail .NotPpt }
+    let body = f.read(data, i) catch { _ => fail Error.Damaged }
+    if is_old(body) {
+        let about = (f.stream(data, "\u{5}SummaryInformation") catch { _ => fail Error.Damaged }) ?? []
+        return read_old(body, docread.codepage.Page.new(page_of(about), cjk), limits)
+    }
+    let user = (f.stream(data, if f.entries[i].parent == 0 { "Current User" } else { "PP97_DUALSTORAGE/Current User" }) catch { _ => fail Error.Damaged }) ?? []
+    if docread.ole.u32_at(user, 12) == 0xF3D1_C4DF { fail .Encrypted }
+    let left = MAX_WORK
+    let parts = load_parts(body, docread.ole.u32_at(user, 16).to_u64(), mut left)
+    for id in parts.at.keys() { if parts.part(body, id, [ENCRYPTION]) is .Some(_) { fail .Encrypted } }
+    let .Some(id) = parts.document else { fail if docread.ole.u16_at(body, 2) == DOCUMENT { Error.Damaged } else { Error.TooOld } }
+    let .Some(main) = parts.part(body, id.to_u32(), [DOCUMENT]) else { fail .Damaged }
+    let d = Deck { data: body, parts, masters: [], other: [], fonts: [], links: Map.new(), numbers: [], headers: .None, width: 720.0, height: 540.0, left, seen: Map.new(), comments: 0 }
+    let lists = d.load_document(main)
+    let warnings: Vec<docread.opc.Warning> = []
+    for id in d.parts.at.keys() { if d.parts.part(d.data, id, [OBJECT]) is .Some(_) { docread.opc.warn(mut warnings, .LeftOut) } }
+    let b = docread.model.Builder.new()
+    for e in lists[1] { d.load_master(e) }
+    for e in lists[0] {
+        b.parts.push(docread.model.Part { name: "", width: d.width, height: d.height })
+        let r: Option<Rec> = if d.once(e.part) { d.parts.part(d.data, e.part, [SLIDE]) } else { .None }
+        let .Some(slide) = r else {
+            docread.opc.warn(mut warnings, .DamagedPart)
+            continue
+        }
+        d.write_slide(slide, e.clone(), lists[2], mut b)
+        if b.size() > limits.text_bytes || d.left == 0 {
+            docread.opc.warn(mut warnings, .Truncated)
+            break
+        }
+    }
+    docread.opc.Reading { document: b.finish(), warnings }
+}
+
+/// Reads what belongs to the whole presentation. Gives the lists of slides, masters and notes.
+priv fn Deck.load_document(mut d: Deck, main: Rec) -> Vec<Vec<Entry>> {
+    let lists: Vec<Vec<Entry>> = [[], [], []]
+    let at = main.from
+    while next_rec(d.data, mut at, main.to) is .Some(r) {
+        if r.kind == DOCUMENT_ATOM {
+            let w = docread.ole.u32_at(d.data, r.from)
+            let h = docread.ole.u32_at(d.data, r.from + 4)
+            if w > 0 && w < 100_000 && h > 0 && h < 100_000 {
+                d.width = w.to_f64() / UNIT
+                d.height = h.to_f64() / UNIT
+            }
+        }
+        if r.kind == ENVIRONMENT {
+            let k = r.from
+            while next_rec(d.data, mut k, r.to) is .Some(x) {
+                if x.kind == MASTER_STYLE && x.of == OTHER { d.other = read_levels(d.data, x) }
+                if x.kind != FONTS { continue }
+                let j = x.from
+                while next_rec(d.data, mut j, x.to) is .Some(f) {
+                    if f.kind != FONT { continue }
+                    let name: Vec<u8> = []
+                    docread.ole.push_utf16(d.data.view_of()[f.from..std.num.min(f.to, f.from + 64)], mut name)
+                    let end = std.bytes.find_byte(name, 0, name.len(), 0)
+                    while d.fonts.len() < std.num.min(f.of, 4095).to_u64() { d.fonts.push(0) }
+                    d.fonts.push(docread.symbols.symbol_font(std.text.from_utf8_lossy(name.view_of()[..end])))
+                }
+            }
+        }
+        if r.kind == LINKS {
+            let k = r.from
+            while next_rec(d.data, mut k, r.to) is .Some(x) {
+                if x.kind != LINK { continue }
+                let id: u32 = 0
+                let j = x.from
+                while next_rec(d.data, mut j, x.to) is .Some(y) {
+                    if y.kind == LINK_ATOM { id = docread.ole.u32_at(d.data, y.from) }
+                    if y.kind == STRING && y.of == 1 && y.to - y.from < 8_000 { d.links.insert(id, string(d.data, y)) }
+                }
+            }
+        }
+        if r.kind == HEADERS && r.of == 3 { d.headers = .Some(r) }
+        if r.kind == INFO { if added(d.data, r, "___PPT9") is .Some(t) { d.load_numbers(t) } }
+        if r.kind == SLIDE_LIST && r.of < 3 { lists[r.of.to_u64()] = entries(d.data, r) }
+    }
+    lists
+}
+
+priv fn Deck.load_numbers(mut d: Deck, t: Rec) {
+    let at = t.from
+    while next_rec(d.data, mut at, t.to) is .Some(r) {
+        if r.kind != OUTLINE_STYLES_9 { continue }
+        let .Some(h) = first(d.data, r, OUTLINE_STYLE_9) else { continue }
+        let .Some(x) = first(d.data, r, TEXT_STYLE_9) else { continue }
+        d.numbers.push((docread.ole.u32_at(d.data, h.from), docread.ole.u32_at(d.data, h.from + 4), read_numbers(d.data, x)))
+    }
+}
+
+priv fn string(d: [u8], r: Rec) -> str {
+    let out: Vec<u8> = []
+    docread.ole.push_utf16(d[r.from..r.to], mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn entries(d: [u8], list: Rec) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let at = list.from
+    let before = at
+    while next_rec(d, mut at, list.to) is .Some(r) {
+        if r.kind == SLIDE_ENTRY { out.push(Entry { part: docread.ole.u32_at(d, r.from), id: docread.ole.u32_at(d, r.from + 12), texts: [] }) } else if out.len() > 0 {
+            // Each text starts with its header and goes up to the next one.
+            let e = out.len() - 1
+            let n = out[e].texts.len()
+            if r.kind == TEXT_HEADER { out[e].texts.push((before, at)) } else if n > 0 { out[e].texts[n - 1].1 = at }
+        }
+        before = at
+    }
+    out
+}
+
+priv fn Deck.load_master(mut d: Deck, e: Entry) {
+    let .Some(r) = d.parts.part(d.data, e.part, [MASTER, SLIDE]) else { return }
+    if r.to - r.from > d.left { return }
+    d.left -= r.to - r.from
+    let m = Master { id: e.id, colours: [], styles: Vec.filled(9, []), drawn: [], paper: .None }
+    // A title master takes after another master.
+    if r.kind == SLIDE && first(d.data, r, SLIDE_ATOM) is .Some(a) {
+        if d.master(docread.ole.u32_at(d.data, a.from + 12)) is .Some(i) {
+            m.styles = d.masters[i].styles.clone()
+            m.colours = d.masters[i].colours.clone()
+        }
+    }
+    let at = r.from
+    while next_rec(d.data, mut at, r.to) is .Some(x) {
+        if x.kind == MASTER_STYLE && x.of < 9 { m.styles[x.of.to_u64()] = read_levels(d.data, x) }
+        if x.kind == COLOURS && x.of == 1 { m.colours = scheme(d.data, x) }
+    }
+    let p = Page { entry: Entry { part: 0, id: 0, texts: [] }, part: 0, marked: false, master: .None, colours: m.colours.clone(), paper: .None, papered: false, drawn: [] }
+    for s in d.shapes(r, mut p) { if s.holder == 0 { m.drawn.push(s.area) } }
+    m.paper = p.paper
+    d.masters.push(m)
+}
+
+priv fn scheme(d: [u8], r: Rec) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..8 { out.push(docread.ole.u32_at(d, r.from + i * 4) & 0xFF_FFFF) }
+    out
+}
+
+priv fn Deck.master(d: Deck, id: u32) -> Option<u64> {
+    for i in 0..d.masters.len() { if d.masters[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether a slide or its notes were not read before. The same one twice, or two in one place of the file, can only be damage.
+priv fn Deck.once(mut d: Deck, part: u32) -> bool {
+    let at = d.parts.at.lookup(part) ?? 0
+    let new = !d.seen.contains(at)
+    d.seen.insert(at, true)
+    new
+}
+
+/// Takes work off what is left.
+priv fn Deck.pay(mut d: Deck, n: u64) { d.left -= std.num.min(n, d.left) }
+
+priv fn Deck.write_slide(mut d: Deck, slide: Rec, move e: Entry, notes: Vec<Entry>, mut b: docread.model.Builder) {
+    let p = Page { entry: e, part: b.parts.len(), marked: false, master: .None, colours: [], paper: .None, papered: false, drawn: [] }
+    let notes_id: u32 = 0
+    let flags: u32 = 0
+    let headers = d.headers
+    let at = slide.from
+    while next_rec(d.data, mut at, slide.to) is .Some(r) {
+        if r.kind == SLIDE_ATOM {
+            p.master = d.master(docread.ole.u32_at(d.data, r.from + 12))
+            notes_id = docread.ole.u32_at(d.data, r.from + 16)
+            flags = docread.ole.u16_at(d.data, r.from + 20)
+        }
+        if r.kind == SHOW_INFO { p.marked = docread.ole.u16_at(d.data, r.from + 10) & 4 != 0 }
+        if r.kind == COLOURS && r.of == 1 { p.colours = scheme(d.data, r) }
+        if r.kind == HEADERS { headers = .Some(r) }
+    }
+    d.pay(notes.len() + d.masters.len() + b.running.len())
+    if headers is .Some(r) { add_running(d.data, r, mut b) }
+    if p.master is .Some(i) {
+        // The slide can keep to the colours, the background and the pictures of its master.
+        if flags & 2 != 0 || p.colours.is_empty() { p.colours = d.masters[i].colours.clone() }
+        if flags & 4 != 0 {
+            p.paper = d.masters[i].paper
+            p.papered = true
+        }
+        if flags & 1 != 0 {
+            p.drawn = d.masters[i].drawn.clone()
+            d.pay(p.drawn.len() * 32)
+        }
+    }
+    let all = d.shapes(slide, mut p)
+    for titles in [true, false] { for s in all { if is_title(s) == titles { d.write_shape(p, s, mut b) } } }
+    d.write_notes(p, notes_id, notes, mut b)
+    d.write_comments(p, slide, mut b)
+}
+
+priv fn Deck.write_notes(mut d: Deck, p: Page, id: u32, notes: Vec<Entry>, mut b: docread.model.Builder) {
+    if id == 0 { return }
+    for n in notes {
+        if n.id != id || !d.once(n.part) { continue }
+        let .Some(r) = d.parts.part(d.data, n.part, [NOTES]) else { return }
+        let q = Page { entry: n.clone(), part: p.part, marked: p.marked, master: .None, colours: [], paper: .None, papered: false, drawn: [] }
+        for s in d.shapes(r, mut q) { d.write_note(q, s, mut b) }
+        return
+    }
+}
+
+/// The comments on a slide, each with its author.
+priv fn Deck.write_comments(mut d: Deck, p: Page, slide: Rec, mut b: docread.model.Builder) {
+    let .Some(t) = added(d.data, slide, "___PPT10") else { return }
+    let place = docread.model.Place { part: p.part }
+    let at = t.from
+    while next_rec(d.data, mut at, t.to) is .Some(c) {
+        if c.kind != COMMENT { continue }
+        let (author, text) = ("", "")
+        let k = c.from
+        while next_rec(d.data, mut k, c.to) is .Some(x) {
+            if x.kind == STRING && x.of == 0 { author = string(d.data, x) }
+            if x.kind == STRING && x.of == 1 { text = string(d.data, x).replace("\r", "\n") }
+        }
+        if text.trim() == "" { continue }
+        if author != "" { text = "$author: $text" }
+        if p.marked {
+            hide(mut b, .Marked, place, text)
+            continue
+        }
+        d.comments += 1
+        let label = "[^c${d.comments}]: "
+        b.block(.Note, place, "$label$text", [docread.model.Spot { from: label.len(), to: label.len() + text.len(), place }])
+    }
+}
+
+priv fn is_title(s: Shape) -> bool { s.holder == 13 || s.holder == 15 || s.holder == 17 }
+
+/// Adds the header and the footer of a slide, unless they are switched off or there already.
+priv fn add_running(d: [u8], r: Rec, mut b: docread.model.Builder) {
+    let on = if first(d, r, HEADERS_ATOM) is .Some(a) { docread.ole.u16_at(d, a.from + 2) } else { 0u32 }
+    let at = r.from
+    while next_rec(d, mut at, r.to) is .Some(x) {
+        if x.kind != STRING || x.of == 0 || x.of > 2 || on & (8 << x.of) == 0 || x.to - x.from > 2_000 { continue }
+        let text = string(d, x).trim().clone()
+        let known = text == "" || b.running.len() > 1_000
+        for c in b.running { if c.text == text { known = true } }
+        if !known { b.running.push(docread.model.Cell { text, place: docread.model.Place { part: b.parts.len() } }) }
+    }
+}
+
+/// The shapes of a slide in reading order. Also finds the colour of its background.
+priv fn Deck.shapes(mut d: Deck, slide: Rec, mut p: Page) -> Vec<Shape> {
+    let out: Vec<Shape> = []
+    if slide.to - slide.from > d.left {
+        d.left = 0
+        return out
+    }
+    d.left -= slide.to - slide.from
+    let .Some(drawing) = first(d.data, slide, DRAWING) else { return out }
+    let .Some(page) = first(d.data, drawing, PAGE) else { return out }
+    // The background is a shape of its own, after the others.
+    if !p.papered && first(d.data, page, SHAPE) is .Some(s) {
+        let look = props_of(d.data, s)
+        p.paper = if look.filled is .Some(c) { fill_colour(c, p.colours) } else { .None }
+    }
+    if first(d.data, page, GROUP) is .Some(g) { out = d.gather(g, Scale { dx: 1.0 / UNIT, dy: 1.0 / UNIT, x0: 0.0, y0: 0.0 }, mut p, false, 0) }
+    out
+}
+
+/// What the properties of a shape say.
+struct Props {
+    /// Its one plain colour, as it is in the file.
+    filled: Option<u32>
+    /// Nothing is behind its text but what was drawn before.
+    clear: bool
+    hidden: bool
+    table: bool
+    art: str
+}
+
+priv fn props_of(d: [u8], shape: Rec) -> Props {
+    let p = Props { filled: .None, clear: false, hidden: false, table: false, art: "" }
+    let kind: u32 = 0
+    let fill: Option<u32> = .None
+    let on: Option<bool> = .None
+    let at = shape.from
+    while next_rec(d, mut at, shape.to) is .Some(r) {
+        if r.kind != PROPERTIES && r.kind != PROPERTIES_2 && r.kind != PROPERTIES_3 { continue }
+        // The long values come after the list, in the same order.
+        let long = r.from + r.of.to_u64() * 6
+        for i in 0..r.of.to_u64() {
+            let k = r.from + i * 6
+            if k + 6 > r.to { break }
+            let id = docread.ole.u16_at(d, k)
+            let v = docread.ole.u32_at(d, k + 2)
+            if id & 0x8000 != 0 {
+                let to = long + v.to_u64()
+                if id & 0x3FFF == 0xC0 && to <= r.to && v < 20_000 { p.art = string(d, Rec { kind: 0, of: 0, from: long, to }).replace("\0", "") }
+                long = to
+                continue
+            }
+            match id & 0x3FFF {
+                0x180 => { kind = v }
+                0x181 => { fill = .Some(v) }
+                0x1BF => if v & 0x10_0000 != 0 { on = .Some(v & 0x10 != 0) },
+                0x3BF => if v & 0x2_0000 != 0 { p.hidden = v & 2 != 0 },
+                0x39F => { p.table = v & 1 != 0 }
+                _ => {}
+            }
+        }
+    }
+    p.clear = on == .Some(false)
+    if kind == 0 && on != .Some(false) { p.filled = fill }
+    p
+}
+
+/// A colour of a shape: red, green and blue, or a number in the colours of the slide.
+priv fn fill_colour(c: u32, scheme: Vec<u32>) -> Option<u32> {
+    match c >> 24 {
+        0 | 2 => .Some(c & 0xFF_FFFF),
+        8 => if (c & 0xFF).to_u64() < scheme.len() { .Some(scheme[(c & 0xFF).to_u64()]) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The same for text, where the last byte is that number.
+priv fn ink_colour(c: u32, scheme: Vec<u32>) -> Option<u32> {
+    let i = (c >> 24).to_u64()
+    if i == 0xFE { .Some(c & 0xFF_FFFF) } else if i < scheme.len() { .Some(scheme[i]) } else { .None }
+}
+
+/// Collects the shapes of a group in reading order.
+priv fn Deck.gather(mut d: Deck, group: Rec, scale: Scale, mut p: Page, marked: bool, depth: u64) -> Vec<Shape> {
+    let units: Vec<Vec<Shape>> = []
+    let areas: Vec<docread.pptx.Area> = []
+    let inner = scale
+    let hide = marked
+    let table = false
+    let whole = NO_AREA
+    let start = true
+    let at = group.from
+    while next_rec(d.data, mut at, group.to) is .Some(r) {
+        let unit: Vec<Shape> = []
+        if r.kind == SHAPE && start {
+            // The first shape is the group itself.
+            start = false
+            let own = props_of(d.data, r)
+            hide = hide || own.hidden
+            table = own.table
+            whole = area_of(d.data, r, scale)
+            if first(d.data, r, GROUP_FRAME) is .Some(f) { if !docread.pptx.is_empty(whole) { inner = within(d.data, f, whole) } }
+            continue
+        }
+        if r.kind == SHAPE { if d.shape(r, inner, mut p, hide) is .Some(s) { unit.push(s) } }
+        if r.kind == GROUP && depth < MAX_DEPTH { unit = d.gather(r, inner, mut p, hide, depth + 1) }
+        if unit.len() == 0 { continue }
+        let a = unit[0].area
+        for s in unit { a = docread.pptx.join(a, s.area) }
+        areas.push(a)
+        units.push(unit)
+    }
+    let out: Vec<Shape> = []
+    if table {
+        for u in units { for s in u { out.push(s.clone()) } }
+        return if out.is_empty() { [] } else { [Shape { area: whole, paper: .None, marked: hide, text: .None, art: "", holder: 0, numbers: [], cells: out }] }
+    }
+    let top = docread.pptx.heading_of(areas)
+    for i in 0..units.len() { if i == top { for s in units[i] { out.push(s.clone()) } } }
+    for i in 0..units.len() { if i != top { for s in units[i] { out.push(s.clone()) } } }
+    out
+}
+
+const NO_AREA: docread.pptx.Area = docread.pptx.Area { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+
+priv fn long_at(d: [u8], at: u64) -> f64 {
+    let v = docread.ole.u32_at(d, at).to_i64()
+    (if v > 0x7FFF_FFFF { v - 0x1_0000_0000 } else { v }).to_f64()
+}
+
+priv fn short_at(d: [u8], at: u64) -> f64 {
+    let v = docread.ole.u16_at(d, at).to_i32()
+    (if v > 0x7FFF { v - 0x1_0000 } else { v }).to_f64()
+}
+
+priv fn area_of(d: [u8], shape: Rec, s: Scale) -> docread.pptx.Area {
+    let (x0, y0, x1, y1) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    if first(d, shape, CHILD_ANCHOR) is .Some(r) {
+        x0 = long_at(d, r.from)
+        y0 = long_at(d, r.from + 4)
+        x1 = long_at(d, r.from + 8)
+        y1 = long_at(d, r.from + 12)
+    } else if first(d, shape, ANCHOR) is .Some(r) {
+        // Top, left, right, bottom.
+        let long = r.to - r.from >= 16
+        y0 = if long { long_at(d, r.from) } else { short_at(d, r.from) }
+        x0 = if long { long_at(d, r.from + 4) } else { short_at(d, r.from + 2) }
+        x1 = if long { long_at(d, r.from + 8) } else { short_at(d, r.from + 4) }
+        y1 = if long { long_at(d, r.from + 12) } else { short_at(d, r.from + 6) }
+    }
+    docread.pptx.Area { x0: x0 * s.dx + s.x0, y0: y0 * s.dy + s.y0, x1: x1 * s.dx + s.x0, y1: y1 * s.dy + s.y0 }
+}
+
+/// The scale inside a group that covers `a` and counts from the corners in `f`.
+priv fn within(d: [u8], f: Rec, a: docread.pptx.Area) -> Scale {
+    let (x0, y0) = (long_at(d, f.from), long_at(d, f.from + 4))
+    let (w, h) = (long_at(d, f.from + 8) - x0, long_at(d, f.from + 12) - y0)
+    let dx = if w > 0.0 { (a.x1 - a.x0) / w } else { 1.0 / UNIT }
+    let dy = if h > 0.0 { (a.y1 - a.y0) / h } else { 1.0 / UNIT }
+    Scale { dx, dy, x0: a.x0 - x0 * dx, y0: a.y0 - y0 * dy }
+}
+
+/// A shape, if it has text. What it covers is noted either way.
+priv fn Deck.shape(mut d: Deck, r: Rec, scale: Scale, mut p: Page, marked: bool) -> Option<Shape> {
+    let own = props_of(d.data, r)
+    let area = area_of(d.data, r, scale)
+    let s = Shape { area, paper: .None, marked: marked || own.hidden, text: .None, art: own.art, holder: 0, numbers: [], cells: [] }
+    if own.filled is .Some(c) { s.paper = fill_colour(c, p.colours) } else if own.clear {
+        s.paper = p.paper
+        d.pay(p.drawn.len())
+        for a in p.drawn { if docread.pptx.touch(a, area) { s.paper = .None } }
+    }
+    if first(d.data, r, SHAPE_DATA) is .Some(data) {
+        if first(d.data, data, PLACEHOLDER) is .Some(h) { if h.to - h.from >= 5 { s.holder = d.data[h.from + 4] } }
+        if added(d.data, data, "___PPT9") is .Some(t) { if first(d.data, t, TEXT_STYLE_9) is .Some(x) { s.numbers = read_numbers(d.data, x) } }
+    }
+    if p.drawn.len() < 10_000 { p.drawn.push(area) }
+    // A date, a number, a footer or a header.
+    if s.holder >= 7 && s.holder <= 10 { return .None }
+    if first(d.data, r, TEXT_BOX) is .Some(t) {
+        s.text = .Some((t.from, t.to))
+        if first(d.data, t, OUTLINE_REF) is .Some(x) {
+            let i = docread.ole.u32_at(d.data, x.from).to_u64()
+            if i < p.entry.texts.len() {
+                // Each belongs to one shape.
+                s.text = .Some(p.entry.texts[i])
+                p.entry.texts[i] = (0, 0)
+            }
+        }
+    }
+    if s.text is .None && s.art.trim() == "" || d.left == 0 { return .None }
+    // About what it takes in memory.
+    d.pay(1_000)
+    .Some(s)
+}
+
+/// What a later version added to `r`: `___PPT9` for PowerPoint 2000, `___PPT10` for 2002.
+priv fn added(d: [u8], r: Rec, version: str) -> Option<Rec> {
+    let .Some(tags) = first(d, r, TAGS) else { return .None }
+    let at = tags.from
+    while next_rec(d, mut at, tags.to) is .Some(t) {
+        if t.kind != TAG { continue }
+        if first(d, t, STRING) is .Some(name) { if string(d, Rec { to: std.num.min(name.to, name.from + 18), ..name }) == version { return first(d, t, TAG_DATA) } }
+    }
+    .None
+}
+
+/// A paragraph without spaces around it.
+struct Line { text: str, styles: Vec<docread.model.Styled>, level: u64, bullet: bool, nine: u64 }
+
+/// The paragraphs of `t`. What nobody can see goes to the hidden text.
+priv fn Deck.lines(mut d: Deck, p: Page, s: Shape, t: Body, mut b: docread.model.Builder) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let place = place_of(p, s)
+    let levels: Vec<Level> = Vec.filled(5, Level {})
+    for i in 0u64..5 {
+        if i < d.other.len() { levels[i] = d.other[i] }
+        if p.master is .Some(m) {
+            let of: u32 = match t.kind { 6 => TITLE, 5 | 7 | 8 => BODY, _ => t.kind }
+            for k in [of, t.kind] {
+                let all = d.masters[m].styles.view_of()[std.num.min(k, 8).to_u64()]
+                if i < all.len() { levels[i] = Level { bullet: either(all[i].bullet, levels[i].bullet), look: all[i].look.over(levels[i].look) } }
+            }
+        }
+    }
+    let text: Vec<u8> = []
+    let styles: Vec<docread.model.Styled> = []
+    let (para, run, link, field) = (0u64, 0u64, 0u64, 0u64)
+    // Where the open link starts in `text`.
+    let linked: Option<u64> = .None
+    let n = t.units.len()
+    let i: u64 = 0
+    while i <= n {
+        while para < t.paras.len() && t.paras[para].to <= i { para += 1 }
+        while run < t.chars.len() && t.chars[run].to <= i { run += 1 }
+        while link < t.links.len() && t.links[link].to <= i { link += 1 }
+        let own = if para < t.paras.len() { t.paras[para] } else { ParaRun { to: 0, level: 0, bullet: .None } }
+        let level = own.level
+        let plain = levels[level].look
+        let look = (if run < t.chars.len() { t.chars[run].look } else { Look {} }).over(plain)
+        // Up to where everything stays the same.
+        let to = if run < t.chars.len() { std.num.min(t.chars[run].to, n) } else { n }
+        if link < t.links.len() {
+            if t.links[link].from > i { to = std.num.min(to, t.links[link].from) } else {
+                to = std.num.min(to, t.links[link].to)
+                if linked is .None { linked = .Some(text.len()) }
+            }
+        }
+        let (font, signs) = (d.font(look.font), d.font(look.signs))
+        let piece: Vec<u8> = []
+        let ends = false
+        while i < to && !ends {
+            let u = t.units[i].to_u32()
+            while field < t.fields.len() && t.fields[field].from < i { field += 1 }
+            i += 1
+            if field < t.fields.len() && t.fields[field].from == i - 1 {
+                if t.fields[field].kind == SLIDE_NUMBER { piece.push_str("${p.part}") }
+            } else if u == 13 { ends = true } else if u == 11 { piece.push('\n') } else {
+                let c = u
+                if u >= 0xF020 && u < 0xF100 { c = docread.symbols.symbol(if font > 0 { font } else { signs }, u) }
+                else if font > 0 && u > 32 && u < 0x100 { c = docread.symbols.symbol(font, u) }
+                else if u >= 0xD800 && u < 0xE000 {
+                    c = 0xFFFD
+                    let low = if i < n { t.units[i].to_u32() } else { 0 }
+                    if u < 0xDC00 && low >= 0xDC00 && low < 0xE000 {
+                        c = 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00)
+                        i += 1
+                    }
+                }
+                let _ = piece.push_scalar(c)
+            }
+        }
+        if reason(look, s.paper, p.colours) is .Some(why) { hide(mut b, why, place, std.text.from_utf8_lossy(piece)) } else if piece.len() > 0 {
+            let from = text.len()
+            text.push_bytes(piece)
+            // What is bold everywhere in this kind of text says nothing.
+            if look.bold == .Some(true) && plain.bold != .Some(true) { styles.push(docread.model.Styled { from, to: text.len(), style: .Bold }) }
+            if look.italic == .Some(true) && plain.italic != .Some(true) { styles.push(docread.model.Styled { from, to: text.len(), style: .Italic }) }
+        }
+        if linked is .Some(from) {
+            if ends || i >= t.links[link].to || i >= n {
+                if d.links.lookup(t.links[link].id) is .Some(address) && d.left > 0 {
+                    d.pay(address.len() * 8)
+                    styles.push(docread.model.Styled { from, to: text.len(), style: .Link { to: address } })
+                }
+                linked = .None
+            }
+        }
+        if ends || i >= n {
+            // What is around the others comes first.
+            std.sort.sort_by_key(mut styles) { x => x.from << 32 | 0xFFFF_FFFF - std.num.min(x.to, 0xFFFF_FFFF) }
+            let bullet = either(own.bullet, levels[level].bullet) ?? false
+            let own_text = std.text.from_utf8_lossy(text)
+            let skip = own_text.len() - own_text.trim_start().len()
+            for k in 0..styles.len() {
+                styles[k].from -= std.num.min(skip, styles[k].from)
+                styles[k].to -= std.num.min(skip, styles[k].to)
+            }
+            d.pay(400)
+            if d.left == 0 { break }
+            out.push(Line { text: own_text.trim().clone(), styles: std.mem.take(mut styles), level, bullet, nine: look.nine.to_u64() })
+            text.clear()
+            if !ends { break }
+        }
+    }
+    out
+}
+
+priv fn Deck.font(d: Deck, font: Option<u32>) -> u8 {
+    let i = (font ?? 0xFFFF).to_u64()
+    if i < d.fonts.len() { d.fonts[i] } else { 0 }
+}
+
+/// Why nobody can see text that looks like this.
+priv fn reason(l: Look, paper: Option<u32>, scheme: Vec<u32>) -> Option<docread.model.Why> {
+    if (l.size ?? 18) < TINY { return .Some(.Tiny) }
+    let .Some(ink) = l.ink else { return .None }
+    let .Some(a) = ink_colour(ink, scheme) else { return .None }
+    let .Some(z) = paper else { return .None }
+    if docread.opc.near(a, z) { .Some(.Faint) } else { .None }
+}
+
+priv fn hide(mut b: docread.model.Builder, why: docread.model.Why, place: docread.model.Place, text: str) {
+    let own = text.trim()
+    if own != "" { b.hidden.push(docread.model.Hidden { why, text: own.clone(), place }) }
+}
+
+priv fn place_of(p: Page, s: Shape) -> docread.model.Place { docread.model.Place { part: p.part, x0: s.area.x0, y0: s.area.y0, x1: s.area.x1, y1: s.area.y1 } }
+
+/// The text of a shape, or nothing if too much was read already.
+priv fn Deck.body_of(mut d: Deck, s: Shape) -> Body {
+    let (from, to) = s.text ?? (0, 0)
+    if to - from > d.left {
+        d.left = 0
+        from = to
+    }
+    d.left -= to - from
+    let t = read_body(d.data, from, to)
+    // Nothing but the number of the slide or the date.
+    if t.units.len() == 1 && t.fields.len() > 0 { t.units.clear() }
+    if t.units.is_empty() && s.art != "" {
+        for u in s.art.chars() { t.units.push(if u < 0x1_0000 { u.to_u16() } else { 0xFFFD }) }
+    }
+    t
+}
+
+priv fn Deck.write_shape(mut d: Deck, p: Page, s: Shape, mut b: docread.model.Builder) {
+    if s.cells.len() > 0 {
+        d.write_table(p, s, mut b)
+        return
+    }
+    let t = d.body_of(s)
+    let place = place_of(p, s)
+    let a = s.area
+    let gone: Option<docread.model.Why> = if p.marked || s.marked { .Some(.Marked) } else if !docread.pptx.is_empty(a) && (a.x1 <= 0.0 || a.y1 <= 0.0 || a.x0 >= d.width || a.y0 >= d.height) { .Some(.OffPage) } else { .None }
+    let lines = d.lines(p, s, t, mut b)
+    if is_title(s) {
+        let all: Vec<str> = []
+        for l in lines { if l.text != "" { all.push(l.text.clone()) } }
+        let text = std.text.join(all, " ").replace("\n", " ")
+        let n = b.parts.len()
+        if n > 0 && b.parts[n - 1].name == "" { b.parts[n - 1].name = text.clone() }
+        if gone is .Some(why) { hide(mut b, why, place, text) } else { b.block(.Heading { level: 1 }, place, text, []) }
+        return
+    }
+    let numbers = s.numbers.clone()
+    if numbers.is_empty() {
+        d.pay(d.numbers.len())
+        for x in d.numbers { if x.0 == p.entry.id && x.1 == t.kind { numbers = x.2.clone() } }
+        d.pay(numbers.len() * 4)
+    }
+    // Levels of the open list, and the count at each.
+    let open: Vec<(u64, u32)> = []
+    for l in lines {
+        if l.text == "" { continue }
+        if gone is .Some(why) {
+            hide(mut b, why, place, l.text)
+            continue
+        }
+        if !l.bullet {
+            open.clear()
+            b.styled(.Paragraph, place, l.text, [], l.styles)
+            continue
+        }
+        while open.len() > 0 && open[open.len() - 1].0 > l.level { open.truncate(open.len() - 1) }
+        let top = open.len()
+        let goes_on = top > 0 && open[top - 1].0 == l.level
+        let number = if l.nine < numbers.len() { numbers[l.nine] } else { 0 }
+        if number > 0 && goes_on && open[top - 1].1 > 0 { number = open[top - 1].1 + 1 }
+        if goes_on { open[top - 1] = (l.level, number) } else { open.push((l.level, number)) }
+        b.styled(.Item { level: (open.len() - 1).to_u8(), number }, place, l.text, [], l.styles)
+    }
+}
+
+priv fn Deck.write_note(mut d: Deck, p: Page, s: Shape, mut b: docread.model.Builder) {
+    let t = d.body_of(s)
+    let (text, styles) = joined(d.lines(p, s, t, mut b))
+    if p.marked { hide(mut b, .Marked, docread.model.Place { part: p.part }, text) } else { b.styled(.Note, docread.model.Place { part: p.part }, text, [], styles) }
+}
+
+/// Paragraphs as the lines of one text.
+priv fn joined(lines: Vec<Line>) -> (str, Vec<docread.model.Styled>) {
+    let text: Vec<u8> = []
+    let styles: Vec<docread.model.Styled> = []
+    for l in lines {
+        if l.text == "" { continue }
+        if text.len() > 0 { text.push('\n') }
+        for x in l.styles { styles.push(docread.model.Styled { from: x.from + text.len(), to: x.to + text.len(), style: x.style.clone() }) }
+        text.push_str(l.text)
+    }
+    (std.text.from_utf8_lossy(text), styles)
+}
+
+/// A table is a group of boxes that touch. Their corners say which row and column each is in.
+priv fn Deck.write_table(mut d: Deck, p: Page, s: Shape, mut b: docread.model.Builder) {
+    let xs: Vec<i64> = []
+    let ys: Vec<i64> = []
+    for c in s.cells {
+        xs.push(rounded(c.area.x0))
+        ys.push(rounded(c.area.y0))
+    }
+    xs = apart(move xs)
+    ys = apart(move ys)
+    let rows: Vec<Vec<docread.model.Cell>> = []
+    // Boxes all over the place would make a large table with nearly nothing in it.
+    if xs.len() * ys.len() > 64 + s.cells.len() * 16 {
+        for c in s.cells { d.write_shape(p, Shape { marked: c.marked || s.marked, ..c.clone() }, mut b) }
+        return
+    }
+    for r in 0..ys.len() {
+        let row: Vec<docread.model.Cell> = []
+        for c in 0..xs.len() { row.push(docread.model.Cell { text: "", place: docread.model.Place { part: p.part, row: (r + 1).to_u32(), col: (c + 1).to_u32() } }) }
+        rows.push(row)
+    }
+    for c in s.cells {
+        let t = d.body_of(c)
+        let (text, styles) = joined(d.lines(p, c, t, mut b))
+        let (x, y) = (nearest(xs, rounded(c.area.x0)), nearest(ys, rounded(c.area.y0)))
+        let place = docread.model.Place { row: (y + 1).to_u32(), col: (x + 1).to_u32(), ..place_of(p, c) }
+        if p.marked || s.marked || c.marked { hide(mut b, .Marked, place, text) } else if rows[y][x].text == "" { rows[y][x] = docread.model.Cell { text, place, styles } } else {
+            // Two boxes in one place are not cells of a table.
+            b.styled(.Paragraph, place, text, [], styles)
+        }
+    }
+    if !p.marked && !s.marked { b.table(place_of(p, s), rows) }
+}
+
+/// In quarters of a point, as far as anything can be on a slide.
+priv fn rounded(v: f64) -> i64 { (std.f64.max(std.f64.min(v, 1_000_000.0), -1_000_000.0) * 4.0).to_i64() }
+
+/// The different numbers, in order. Numbers that are nearly the same count as one.
+priv fn apart(move v: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    v.sort()
+    for x in v { if out.is_empty() || x - out[out.len() - 1] > 8 { out.push(x) } }
+    out
+}
+
+/// The last of `v` that is not after `x`.
+priv fn nearest(v: Vec<i64>, x: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if v[mid] <= x { lo = mid + 1 } else { hi = mid }
+    }
+    if lo > 0 { lo - 1 } else { 0 }
+}

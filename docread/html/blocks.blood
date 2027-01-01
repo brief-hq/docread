@@ -1,0 +1,452 @@
+/// Turns text with looks into blocks and tables.
+namespace docread.html
+
+@derive(Copy, Eq)
+enum Pending { None, Space, Line }
+
+/// A table and what shows whether it is one, or only puts things next to each other.
+struct Table {
+    cells: u64
+    rows: u64
+    heads: u64
+    texts: u64
+    /// Says itself that it is for the layout.
+    layout: bool
+    caption: bool
+    /// Has headings, lists or code in it.
+    rich: bool
+    /// Has another table in it.
+    nested: bool
+    /// In a cell now.
+    in_cell: bool
+}
+
+enum Piece {
+    Text { kind: docread.model.BlockKind, text: str, styles: Vec<docread.model.Styled> }
+    Table { number: u64 }
+    Row
+    Cell { span: u64, down: u64 }
+    EndCell
+    EndTable
+}
+
+/// Wider tables do not get cells over more than one column.
+const MAX_COLUMNS: u64 = 5_000
+/// Blanks that spans may add to one table.
+const MAX_BLANKS: u64 = 200_000
+
+struct Writer {
+    part: u64
+    /// The size at which to stop.
+    max: u64
+    full: bool
+    /// The current block.
+    text: Vec<u8>
+    pending: Pending
+    styles: Vec<docread.model.Styled>
+    /// The last of `styles`, if it is still open: where each kind is.
+    bold: Option<u64>
+    italic: Option<u64>
+    link: Option<u64>
+    /// The number of the open link, or 0.
+    link_now: u64
+    /// Addresses by number. One that has been used is empty: a link around many blocks is written once.
+    links: Vec<str>
+    heading: u8
+    code: bool
+    /// The level and number of the list item that the next text starts.
+    item: Option<(u8, u32)>
+    unseen: Vec<u8>
+    unseen_why: docread.model.Why
+    /// Bytes of hidden text so far.
+    unseen_size: u64
+    /// Waits for the end of the outermost table.
+    pieces: Vec<Piece>
+    pieces_size: u64
+    tables: Vec<Table>
+    /// Numbers of the tables that are open.
+    open: Vec<u64>
+}
+
+fn Writer.new(part: u64, max: u64) -> Writer {
+    Writer {
+        part, max, full: false, text: [], pending: .None, styles: [], bold: .None, italic: .None, link: .None, link_now: 0, links: [], heading: 0, code: false,
+        item: .None, unseen: [], unseen_why: .Marked, unseen_size: 0, pieces: [], pieces_size: 0, tables: [], open: [],
+    }
+}
+
+priv fn Writer.place(w: Writer) -> docread.model.Place { docread.model.Place { part: w.part } }
+
+/// Adds text. `coded` says whether it has character references.
+fn Writer.text(mut w: Writer, s: [u8], coded: bool, look: Look, mut b: docread.model.Builder) {
+    if look.hidden() is .Some(why) {
+        w.hide(s, coded, why, mut b)
+        return
+    }
+    if look.pre == CODE {
+        w.end_hidden(mut b)
+        if !w.code && !w.text.is_empty() { w.flush(mut b) }
+        w.code = true
+        if coded { decode(s, false, mut w.text) } else { w.text.push_bytes(s) }
+        return
+    }
+    let i: u64 = 0
+    while i < s.len {
+        let c = s[i]
+        if c <= ' ' {
+            i += 1
+            if c == '\n' && look.pre == LINES { w.line(look, mut b) } else { w.gap() }
+            continue
+        }
+        if c == '&' && coded {
+            let out: Vec<u8> = []
+            let n = reference(s, i, false, mut out)
+            if n > 0 { w.text(out, false, look, mut b) } else { w.put(s[i..i + 1], look, mut b) }
+            i += std.num.max(n, 1)
+            continue
+        }
+        let n = blank_at(s, i)
+        if n > 0 {
+            w.gap()
+            i += n
+            continue
+        }
+        let row = shapeless_row(s, i)
+        if row > 0 {
+            // One that joins letters stays, and so do long rows, which the model looks at. The rest only fills space.
+            let joins = row == 3 && s[i] == 0xE2 && (s[i + 2] == 0x8C || s[i + 2] == 0x8D) && w.pending is .None && !w.text.is_empty()
+            if joins || row > 9 { w.put(s[i..i + row], look, mut b) }
+            i += row
+            continue
+        }
+        let j = i + 1
+        while j < s.len && is_plain(s[j]) { j += 1 }
+        w.put(s[i..j], look, mut b)
+        i = j
+    }
+}
+
+/// `Look.pre`: as in HTML, line breaks count, or every blank counts and it is code.
+const FLOW: u8 = 0
+const LINES: u8 = 1
+const CODE: u8 = 2
+
+priv fn is_plain(c: u8) -> bool { c > ' ' && c != '&' && c != 0xC2 && c != 0xCD && c != 0xE2 && c != 0xEF }
+
+/// The length of a blank that is not ASCII, or 0.
+fn blank_at(s: [u8], i: u64) -> u64 {
+    if s[i] == 0xC2 && i + 1 < s.len && s[i + 1] == 0xA0 { return 2 }
+    if s[i] != 0xE2 || i + 2 >= s.len || s[i + 1] != 0x80 { return 0 }
+    let x = s[i + 2]
+    if x <= 0x8A || x == 0xAF || x == 0xA8 || x == 0xA9 { 3 } else { 0 }
+}
+
+/// The length of a row of characters that have no width: soft hyphens, zero-width ones, and a mark that mail uses as filler.
+fn shapeless_row(s: [u8], at: u64) -> u64 {
+    let i = at
+    while i + 1 < s.len {
+        let c = s[i]
+        if c == 0xC2 && s[i + 1] == 0xAD || c == 0xCD && s[i + 1] == 0x8F { i += 2 }
+        else if i + 2 < s.len && (c == 0xE2 && s[i + 1] == 0x80 && s[i + 2] >= 0x8B && s[i + 2] <= 0x8D || c == 0xE2 && s[i + 1] == 0x81 && s[i + 2] == 0xA0 || c == 0xEF && s[i + 1] == 0xBB && s[i + 2] == 0xBF) { i += 3 }
+        else { break }
+    }
+    i - at
+}
+
+/// Adds characters without blanks, in the style that `look` asks for.
+priv fn Writer.put(mut w: Writer, s: [u8], look: Look, mut b: docread.model.Builder) {
+    if !w.unseen.is_empty() { w.end_hidden(mut b) }
+    if w.code { w.flush(mut b) }
+    if w.text.is_empty() {
+        w.pending = .None
+        w.heading = look.heading
+    }
+    let end = w.text.len()
+    match w.pending {
+        .None => {}
+        .Space => w.text.push(' '),
+        .Line => w.text.push(if w.heading > 0 { ' ' } else { '\n' }),
+    }
+    w.pending = .None
+    let bold = look.bold && w.heading == 0
+    if w.link_now != look.link || w.bold.is_some() != bold || w.italic.is_some() != look.italic {
+        // What is inside a link or bold text ends and starts with it.
+        let link = w.link_now != look.link
+        w.end_style(w.italic, end)
+        w.italic = .None
+        if link || w.bold.is_some() != bold {
+            w.end_style(w.bold, end)
+            w.bold = .None
+        }
+        if link {
+            w.end_style(w.link, end)
+            w.link = .None
+            w.link_now = look.link
+            if look.link > 0 {
+                let to = std.mem.take(mut w.links[look.link - 1])
+                if to != "" { w.link = .Some(w.start_style(.Link { to })) }
+            }
+        }
+        if bold && w.bold is .None { w.bold = .Some(w.start_style(.Bold)) }
+        if look.italic { w.italic = .Some(w.start_style(.Italic)) }
+    }
+    w.text.push_bytes(s)
+}
+
+priv fn Writer.start_style(mut w: Writer, move style: docread.model.Style) -> u64 {
+    w.styles.push(docread.model.Styled { from: w.text.len(), to: std.u64.MAX, style })
+    w.styles.len() - 1
+}
+
+priv fn Writer.end_style(mut w: Writer, which: Option<u64>, at: u64) { if which is .Some(n) { w.styles[n].to = at } }
+
+/// Adds the address of a link and returns its number.
+fn Writer.start_link(mut w: Writer, move url: str) -> u64 {
+    w.links.push(url)
+    w.links.len()
+}
+
+/// The next text does not join the last.
+fn Writer.gap(mut w: Writer) { if w.pending is .None { w.pending = .Space } }
+
+/// A line break.
+fn Writer.line(mut w: Writer, look: Look, mut b: docread.model.Builder) {
+    if look.hidden() is .Some(_) {
+        w.unseen.push(' ')
+        return
+    }
+    if look.pre == CODE {
+        w.text.push('\n')
+        return
+    }
+    if w.text.is_empty() { return }
+    // An empty line starts a new paragraph.
+    if w.pending is .Line { w.end_block(false, mut b) } else { w.pending = .Line }
+}
+
+/// Ends a block, if there is text in it. Inside an item or a heading, only a hard end does.
+fn Writer.end_block(mut w: Writer, hard: bool, mut b: docread.model.Builder) {
+    if !w.unseen.is_empty() { w.unseen.push(' ') }
+    if !w.text.is_empty() {
+        if !hard && !w.code && (w.item is .Some(_) || w.heading > 0) {
+            w.pending = .Line
+            return
+        }
+        w.flush(mut b)
+    }
+    if hard { w.item = .None }
+}
+
+priv fn Writer.flush(mut w: Writer, mut b: docread.model.Builder) {
+    w.pending = .None
+    let kind: docread.model.BlockKind = if w.code { .Code } else if w.heading > 0 { .Heading { level: w.heading } } else if w.item is .Some(x) { .Item { level: x.0, number: x.1 } } else { .Paragraph }
+    let text = std.text.from_utf8_lossy(std.bytes.trim_ascii_end(w.text))
+    w.text.clear()
+    let styles = std.mem.take(mut w.styles)
+    w.bold = .None
+    w.italic = .None
+    w.link = .None
+    w.link_now = 0
+    w.code = false
+    w.heading = 0
+    w.item = .None
+    if text == "" { return }
+    if w.open.is_empty() { b.styled(kind, w.place(), text, [], styles) } else {
+        let t = w.open[w.open.len() - 1]
+        w.pieces_size += text.len()
+        if w.tables[t].in_cell {
+            w.tables[t].texts += 1
+            if !(kind is .Paragraph) { w.tables[t].rich = true }
+        }
+        w.pieces.push(.Text { kind, text, styles })
+    }
+    w.check(b)
+}
+
+priv fn Writer.check(mut w: Writer, b: docread.model.Builder) { if b.size() + w.pieces_size + w.unseen_size > w.max { w.full = true } }
+
+/// Adds text that nobody sees.
+fn Writer.hide(mut w: Writer, s: [u8], coded: bool, why: docread.model.Why, mut b: docread.model.Builder) {
+    if !w.unseen.is_empty() && w.unseen_why != why { w.end_hidden(mut b) }
+    w.unseen_why = why
+    let text: Vec<u8> = []
+    if coded { decode(s, false, mut text) } else { text.push_bytes(s) }
+    let d = text.view_of()
+    let i: u64 = 0
+    while i < d.len {
+        let n = if d[i] <= ' ' { 1u64 } else { blank_at(d, i) }
+        if n > 0 {
+            if w.unseen.len() > 0 && w.unseen[w.unseen.len() - 1] != ' ' { w.unseen.push(' ') }
+            i += n
+        } else if shapeless_row(d, i) > 0 { i += shapeless_row(d, i) } else {
+            let j = i + 1
+            while j < d.len && d[j] > ' ' && d[j] < 0x7F { j += 1 }
+            w.unseen.push_bytes(d[i..j])
+            i = j
+        }
+    }
+}
+
+fn Writer.end_hidden(mut w: Writer, mut b: docread.model.Builder) {
+    let text = std.text.from_utf8_lossy(std.bytes.trim_ascii(w.unseen))
+    w.unseen.clear()
+    if text == "" { return }
+    w.unseen_size += text.len()
+    b.hidden.push(docread.model.Hidden { why: w.unseen_why, text, place: w.place() })
+    w.check(b)
+}
+
+fn Writer.start_table(mut w: Writer, layout: bool) {
+    w.open.push(w.tables.len())
+    w.pieces.push(.Table { number: w.tables.len() })
+    w.tables.push(Table { cells: 0, rows: 0, heads: 0, texts: 0, layout, caption: false, rich: false, nested: false, in_cell: false })
+}
+
+fn Writer.start_row(mut w: Writer) {
+    if w.open.is_empty() { return }
+    w.tables[w.open[w.open.len() - 1]].rows += 1
+    w.pieces.push(.Row)
+}
+
+fn Writer.start_cell(mut w: Writer, head: bool, span: u64, down: u64) {
+    if w.open.is_empty() { return }
+    let t = w.open[w.open.len() - 1]
+    if w.tables[t].rows == 0 { w.start_row() }
+    w.tables[t].cells += 1
+    w.tables[t].in_cell = true
+    if head { w.tables[t].heads += 1 }
+    w.pieces.push(.Cell { span: std.num.clamp(span, 1, 1_000), down: if down == 0 { 65_534 } else { std.num.min(down, 65_534) } })
+}
+
+fn Writer.start_caption(mut w: Writer) { if w.open.len() > 0 { w.tables[w.open[w.open.len() - 1]].caption = true } }
+
+fn Writer.end_cell(mut w: Writer, mut b: docread.model.Builder) {
+    w.end_block(true, mut b)
+    if w.open.is_empty() { return }
+    let t = w.open[w.open.len() - 1]
+    if !w.tables[t].in_cell { return }
+    w.tables[t].in_cell = false
+    w.pieces.push(.EndCell)
+}
+
+fn Writer.end_table(mut w: Writer, mut b: docread.model.Builder) {
+    w.end_block(true, mut b)
+    let t = w.open.pop() catch { _ => return }
+    w.pieces.push(.EndTable)
+    if w.open.len() > 0 {
+        if w.tables[t].cells > 1 { w.tables[w.open[w.open.len() - 1]].nested = true }
+        return
+    }
+    let pieces = std.mem.take(mut w.pieces)
+    w.pieces_size = 0
+    let i: u64 = 0
+    while i < pieces.len() {
+        let next = i + 1
+        match pieces[i] {
+            .Text { kind, text, styles } => b.styled(kind, w.place(), text, [], styles),
+            .Table { number } => if w.tables[number].is_data() { if w.grid(pieces, i, mut b) is .Some(end) { next = end } },
+            _ => {}
+        }
+        i = next
+    }
+    w.tables.clear()
+    w.check(b)
+}
+
+/// Whether the table holds data, by the signs that screen readers go by too.
+priv fn Table.is_data(t: Table) -> bool {
+    if t.layout || t.nested || t.cells < 2 { return false }
+    t.heads > 0 || t.caption || t.rows > 1 && !t.rich && t.texts <= t.cells * 2
+}
+
+/// Writes the table that starts at piece `at` and returns where it ends, or `.None` if it has only one row or column.
+priv fn Writer.grid(w: Writer, pieces: Vec<Piece>, at: u64, mut b: docread.model.Builder) -> Option<u64> {
+    let rows: Vec<Vec<docread.model.Cell>> = []
+    // For each column, how many more rows the cell above reaches down.
+    let hang: Vec<u64> = []
+    let blanks = MAX_BLANKS
+    let used: Vec<bool> = []
+    let text = ""
+    let styles: Vec<docread.model.Styled> = []
+    let inside = false
+    let depth: u64 = 0
+    let before: Vec<u64> = []
+    let span_now: u64 = 1
+    let i = at + 1
+    while i < pieces.len() {
+        match pieces[i] {
+            .Table { number } => { depth += 1 }
+            .EndTable => {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            .Text { kind, text: own, styles: some } => if inside {
+                if text != "" { text.push("\n") }
+                for x in some { styles.push(docread.model.Styled { from: text.len() + x.from, to: text.len() + std.num.min(x.to, own.len()), style: x.style.clone() }) }
+                text.push(own)
+            } else { before.push(i) },
+            .Row => if depth == 0 {
+                if rows.len() > 0 {
+                    let done = rows[rows.len() - 1].len()
+                    blanks -= std.num.min(blanks, (hang.len() - std.num.min(done, hang.len())) / 64)
+                    if blanks == 0 { hang.clear() }
+                    hang_down(mut hang, done)
+                }
+                rows.push([])
+            },
+            .Cell { span, down } => if depth == 0 {
+                let r = rows.len() - 1
+                while rows[r].len() < hang.len() && hang[rows[r].len()] > 0 && blanks > 0 {
+                    hang[rows[r].len()] -= 1
+                    rows[r].push(blank())
+                    blanks -= 1
+                }
+                let c = rows[r].len()
+                span_now = if span <= blanks && c + span <= MAX_COLUMNS { span } else { 1 }
+                blanks -= span_now - 1
+                while hang.len() < c + span_now { hang.push(0) }
+                for k in c..c + span_now { hang[k] = down - 1 }
+                inside = true
+            },
+            .EndCell => if depth == 0 {
+                let r = rows.len() - 1
+                let c = rows[r].len()
+                while used.len() < c + span_now { used.push(false) }
+                if text != "" { used[c] = true }
+                rows[r].push(docread.model.Cell { text: std.mem.take(mut text), styles: std.mem.take(mut styles), place: docread.model.Place { part: w.part, row: (r + 1).to_u32(), col: (c + 1).to_u32() } })
+                for _ in 1..span_now { rows[r].push(blank()) }
+                inside = false
+            },
+        }
+        i += 1
+    }
+    let columns: u64 = 0
+    for u in used { if u { columns += 1 } }
+    // Empty rows and columns only make room.
+    let kept: Vec<Vec<docread.model.Cell>> = []
+    for row in rows {
+        let any = false
+        for c in row { if c.text != "" { any = true } }
+        if !any { continue }
+        let out: Vec<docread.model.Cell> = []
+        for c in 0..row.len() { if used[c] { out.push(row[c].clone()) } }
+        kept.push(move out)
+    }
+    if columns < 2 || kept.len() < 2 { return .None }
+    for k in before { if pieces[k] is .Text { kind, text: own, styles: some } { b.styled(kind, w.place(), own, [], some) } }
+    b.table(w.place(), kept)
+    .Some(i + 1)
+}
+
+priv fn blank() -> docread.model.Cell { docread.model.Cell { text: "", place: docread.model.Place {} } }
+
+/// Ends a row of `done` columns: cells that reach down past it have one row less to go.
+priv fn hang_down(mut hang: Vec<u64>, done: u64) {
+    for c in done..hang.len() { if hang[c] > 0 { hang[c] -= 1 } }
+}
+
+/// Ends the page.
+fn Writer.finish(mut w: Writer, mut b: docread.model.Builder) {
+    w.end_block(true, mut b)
+    w.end_hidden(mut b)
+}

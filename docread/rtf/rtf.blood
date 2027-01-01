@@ -1,0 +1,951 @@
+/// Rich Text Format (`.rtf`) as Markdown.
+///
+/// Pictures, embedded objects and everything else that is not text are passed over unread. Links to other files and
+/// templates are never followed, and fields show the result that is stored in the file.
+namespace docread.rtf
+
+@derive(Copy)
+pub struct Limits {
+    /// Most bytes of text returned. Longer text is cut and gets a warning.
+    pub text_bytes: u64 = 67_108_864
+}
+
+/// Groups inside one another beyond this many are read as part of the last one.
+const MAX_GROUPS: u64 = 2_048
+/// Word allows fewer.
+const MAX_NESTED_TABLES: i64 = 16
+const MAX_CELLS_IN_ROW: u64 = 1_024
+/// Longer field instructions are not ones this reader knows.
+const MAX_CODE: u64 = 4_096
+
+/// What the text of a group is for.
+@derive(Copy, Eq)
+enum Dest {
+    Text
+    Fonts
+    Colours
+    Styles
+    Lists
+    LevelText
+    Uses
+    /// The instruction of a field.
+    Code
+    /// The number or bullet of a list item.
+    Label
+    /// The name of the one who wrote the next comment.
+    Author
+    /// The columns of a row in an inner table.
+    RowProps
+}
+
+/// Formatting of characters.
+@derive(Copy)
+struct Char {
+    font: i64 = -1
+    bold: bool = false
+    italic: bool = false
+    struck: bool = false
+    hidden: bool = false
+    deleted: bool = false
+    /// In half points.
+    size: i64 = 24
+    ink: i64 = 0
+    /// The colour behind the text, or -1.
+    paper: i64 = -1
+    /// That colour is a marker, on which text stays black if nothing says otherwise.
+    marker: bool = false
+}
+
+/// Formatting of paragraphs.
+@derive(Copy)
+struct Para {
+    style: i64 = 0
+    outline: u8 = UNSET
+    list: i64 = 0
+    level: u8 = 0
+    old: OldList = .None
+    in_table: bool = false
+    depth: i64 = 0
+    paper: i64 = -1
+    /// Its lines have next to no height.
+    low: bool = false
+}
+
+/// What `\pn` says about a paragraph. Word 6 and 95 had lists without a table.
+@derive(Copy, Eq)
+enum OldList { None, Bullet, Number }
+
+@derive(Copy)
+struct Group {
+    dest: Dest
+    char: Char
+    para: Para
+    /// How many characters after `\u` stand for the same one in the old character set.
+    spare: u64
+    link: u32
+    /// This group began a note, a text box or a page header.
+    began: bool
+    /// Why nobody can see anything in here, whatever it looks like.
+    shut: Option<docread.model.Why> = .None
+    /// The colour of the text box around it.
+    behind: Option<u32> = .None
+}
+
+/// What is known about the next text box: its edges in twentieths of a point, and its colour.
+@derive(Copy)
+struct Shape { left: i64 = 0, top: i64 = 0, right: i64 = MAX_PAGE, bottom: i64 = MAX_PAGE, hidden: bool = false, grows: bool = false, fill: Option<u32> = .None, filled: bool = true }
+
+/// Word allows pages of 22 inches.
+const MAX_PAGE: i64 = 31_680
+/// Two points.
+const LOW: i64 = 40
+
+/// The columns of a table row: where each cell ends, in twentieths of a point, and its colour.
+struct Columns { edges: Vec<i32>, papers: Vec<i64> }
+
+@derive(Copy)
+struct RowSpan { first: u64, cells: u64, columns: u64 }
+
+/// An open table.
+struct Table {
+    row_open: bool
+    cell_open: bool
+    /// What `Flow.cell` returned for each cell.
+    cells: Vec<u64>
+    rows: Vec<RowSpan>
+    columns: Vec<Columns>
+}
+
+struct Reader {
+    /// How far the file is read.
+    at: u64
+    groups: Vec<Group>
+    /// Open groups beyond `MAX_GROUPS`.
+    extra: u64
+    t: Tables
+    f: docread.flow.Flow
+    /// Text of the current group in the bytes of its code page, and what came before it as UTF-8.
+    raw: Vec<u8>
+    text: Vec<u8>
+    /// The first half of a character that `\u` writes in two.
+    high: u32
+    /// Characters still to be passed over after `\u`.
+    skip: u64
+    pages: Vec<docread.codepage.Page>
+    cjk: Option<docread.cjk.Pages>
+    page: u32
+    /// The number of the next item of an old list.
+    old_number: u32
+    default_font: i64
+    ltr: bool
+    code: Vec<u8>
+    label: Vec<u8>
+    author: Vec<u8>
+    tables: Vec<Table>
+    /// How many tables are open around the note or text box being read.
+    bases: Vec<u64>
+    row: Columns
+    inner_row: Columns
+    in_row: bool
+    /// The colour of the next cell, or -1. `SPANNED` if it goes on from the one above.
+    shade: i64
+    /// Some cell goes on in the next row, and the row being read has next to no height.
+    merging: bool
+    low_row: bool
+    shape: Shape
+    /// The paper has a colour of its own.
+    tinted: bool
+    left_out: bool
+}
+
+pub fn is_rtf(data: [u8]) -> bool {
+    let i: u64 = if data.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    while i < data.len && i < 64 && data[i] <= ' ' { i += 1 }
+    data[i..].starts_with(b"{\\rtf")
+}
+
+/// Reads the text with its headings, lists, tables, links and notes, then the notes, in the order of the file.
+///
+/// Text marked as hidden, and text in the colour of the paper, goes to `hidden`, and so do tracked deletions. Page
+/// headers and footers go to `running`. `cjk` is needed for files that hold Chinese, Japanese or Korean text only in
+/// one of the old character sets; otherwise such characters become U+FFFD.
+pub fn read(data: [u8], limits: Limits, cjk: Option<docread.cjk.Pages>) -> docread.opc.Reading fails { docread.opc.Error } {
+    if !is_rtf(data) { fail .WrongFormat }
+    let r = Reader {
+        at: std.bytes.find_byte(data, 0, data.len, '{') + 1, groups: [], extra: 0, t: Tables.new(), f: docread.flow.Flow.new(limits.text_bytes),
+        raw: [], text: [], high: 0, skip: 0, pages: [], cjk: cjk.clone(), page: 1252, old_number: 1, default_font: 0, ltr: false, code: [], label: [], author: [],
+        tables: [], bases: [0], row: Columns { edges: [], papers: [] }, inner_row: Columns { edges: [], papers: [] }, in_row: false, shade: -1, merging: false, low_row: false, shape: Shape {}, tinted: false, left_out: false,
+    }
+    r.groups.push(Group { dest: .Text, char: Char {}, para: Para {}, spare: 1, link: 0, began: false })
+    r.run(data)
+    let warnings: Vec<docread.opc.Warning> = []
+    // Many files lack the last bracket, but not more than that.
+    if r.groups.len() > 1 || r.f.full { docread.opc.warn(mut warnings, .Truncated) }
+    if r.left_out { docread.opc.warn(mut warnings, .LeftOut) }
+    while r.groups.len() > 0 { r.close() }
+    docread.opc.Reading { document: r.f.finish(), warnings }
+}
+
+priv fn Reader.run(mut r: Reader, d: [u8]) {
+    while r.at < d.len && r.groups.len() > 0 && !r.f.full {
+        let c = d[r.at]
+        if c == '\\' { r.control(d) } else if c == '{' {
+            r.at += 1
+            r.open()
+        } else if c == '}' {
+            r.at += 1
+            r.close()
+        } else if c == '\r' || c == '\n' || c == 0 { r.at += 1 } else {
+            let to = r.at
+            let japanese = r.code_page() == 932
+            while to < d.len && d[to] != '\\' && d[to] != '{' && d[to] != '}' && (d[to] >= ' ' || d[to] == '\t') {
+                // The second half of a Japanese character can be a bracket or a backslash.
+                to += if japanese && to + 1 < d.len && (d[to] >= 0x81 && d[to] < 0xA0 || d[to] >= 0xE0 && d[to] < 0xFD) { 2 } else { 1 }
+            }
+            if to == r.at { to += 1 }
+            let from = std.num.min(r.at + r.skip, to)
+            r.skip -= from - r.at
+            r.raw.push_bytes(d[from..to])
+            r.at = to
+        }
+    }
+    r.flush()
+}
+
+priv fn Reader.open(mut r: Reader) {
+    r.flush()
+    r.skip = 0
+    if r.groups.len() >= MAX_GROUPS {
+        r.extra += 1
+        return
+    }
+    let g = r.groups[r.groups.len() - 1]
+    r.groups.push(Group { began: false, ..g })
+}
+
+priv fn Reader.close(mut r: Reader) {
+    r.flush()
+    r.skip = 0
+    if r.extra > 0 {
+        r.extra -= 1
+        return
+    }
+    let g = r.groups.pop() catch { _ => return }
+    if g.began {
+        let base = r.bases.pop() catch { _ => 0 }
+        while r.tables.len() > base { r.end_table() }
+        r.end_para(g)
+        r.f.end()
+    }
+    let n = r.groups.len()
+    if n == 0 && !r.f.is_blank() { r.end_para(g) }
+    if g.dest is .Code && n > 0 && !(r.groups[n - 1].dest is .Code) { r.end_code() }
+}
+
+priv fn Reader.top(r: Reader) -> Group { r.groups[r.groups.len() - 1] }
+
+/// Passes over the rest of the current group without reading it. The closing bracket is left.
+priv fn Reader.pass(mut r: Reader, d: [u8]) {
+    let depth: u64 = 0
+    while r.at < d.len {
+        r.at = std.bytes.find_byte3(d, r.at, d.len, '{', '}', '\\')
+        if r.at == d.len { return }
+        let c = d[r.at]
+        if c == '{' { depth += 1 } else if c == '}' {
+            if depth == 0 { return }
+            depth -= 1
+        } else if d[r.at..].starts_with(b"\\bin") {
+            let (_, n, after) = word(d, r.at + 1)
+            r.at = after + std.num.min(std.num.max(n ?? 0, 0).to_u64(), d.len - after)
+            continue
+        } else { r.at += 1 }
+        r.at = std.num.min(r.at + 1, d.len)
+    }
+}
+
+/// The control word at `at`, its number, and where the next one starts.
+priv fn word(d: [u8], at: u64) -> (str, Option<i64>, u64) {
+    let i = at
+    while i < d.len && (d[i] | 32) >= 'a' && (d[i] | 32) <= 'z' { i += 1 }
+    let name = if i - at > 20 { "" } else { std.text.from_utf8_lossy(d[at..i]) }
+    let minus = i + 1 < d.len && d[i] == '-' && d[i + 1] >= '0' && d[i + 1] <= '9'
+    if minus { i += 1 }
+    let from = i
+    let n: i64 = 0
+    while i < d.len && d[i] >= '0' && d[i] <= '9' {
+        // Numbers are 32 bits wide; more digits than that are not a number.
+        if n < 100_000_000_000 { n = n * 10 + (d[i] - '0').to_i64() }
+        i += 1
+    }
+    let number: Option<i64> = if i == from { .None } else { .Some(if minus { -n } else { n }) }
+    if i < d.len && d[i] == ' ' { i += 1 }
+    (name, number, i)
+}
+
+priv fn hex(c: u8) -> u8 {
+    let low = c | 32
+    if c >= '0' && c <= '9' { c - '0' } else if low >= 'a' && low <= 'f' { low - 'a' + 10 } else { 16 }
+}
+
+/// Reads what starts with a backslash.
+priv fn Reader.control(mut r: Reader, d: [u8]) {
+    let at = r.at + 1
+    if at >= d.len {
+        r.at = d.len
+        return
+    }
+    let c = d[at]
+    if (c | 32) >= 'a' && (c | 32) <= 'z' {
+        let (name, n, after) = word(d, at)
+        r.at = after
+        if name == "bin" { r.at = after + std.num.min(std.num.max(n ?? 0, 0).to_u64(), d.len - after) }
+        if r.skip > 0 && name != "u" {
+            r.skip -= 1
+            return
+        }
+        r.obey(d, name, n)
+        return
+    }
+    r.at = at + 1
+    if c == '\'' {
+        let hi = if at + 1 < d.len { hex(d[at + 1]) } else { 16 }
+        let lo = if at + 2 < d.len { hex(d[at + 2]) } else { 16 }
+        if hi == 16 || lo == 16 { return }
+        r.at = at + 3
+        let b = hi << 4 | lo
+        if r.skip > 0 { r.skip -= 1 } else if (b == '\r' || b == '\n') && r.top().dest is .Text { r.put('\n') } else { r.raw.push(b) }
+        return
+    }
+    if c == '*' {
+        // Anywhere else than at the start of a group it has no meaning.
+        let i = at - 1
+        while i > 0 && d[i - 1] <= ' ' { i -= 1 }
+        if i > 0 && d[i - 1] == '{' { r.starred(d) }
+        return
+    }
+    if r.skip > 0 {
+        r.skip -= 1
+        return
+    }
+    match c {
+        '\\' | '{' | '}' => r.raw.push(c),
+        '~' => r.put(0xA0),
+        '_' => r.put(0x2011),
+        '\r' | '\n' => r.obey(d, "par", .None),
+        '\t' => r.put('\t'),
+        _ => {}
+    }
+}
+
+/// `\*` marks a group that older programs should pass over. This one passes over those it has no use for.
+priv fn Reader.starred(mut r: Reader, d: [u8]) {
+    while r.at < d.len && d[r.at] <= ' ' { r.at += 1 }
+    if r.at >= d.len || d[r.at] != '\\' { return }
+    let (name, _, _) = word(d, r.at + 1)
+    let known = match name {
+        "fldinst" | "listtable" | "listoverridetable" | "nesttableprops" | "shpinst" | "shptxt" | "do" | "ud" | "annotation" | "atnauthor"
+            | "footnote" | "moMath" | "moMathPara" | "mmath" | "pn" | "pntext" | "listtext" | "shpgrp" => true,
+        "template" | "objdata" | "filetbl" | "subdocument" => {
+            r.left_out = true
+            false
+        }
+        "background" => {
+            r.tinted = true
+            false
+        }
+        _ => false,
+    }
+    if !known { r.pass(d) }
+}
+
+/// Adds one character.
+priv fn Reader.put(mut r: Reader, c: u32) {
+    r.decode()
+    r.high = 0
+    let _ = r.text.push_scalar(c)
+}
+
+/// The font of the current group.
+priv fn Reader.font(r: Reader) -> Option<u64> {
+    let n = r.top().char.font
+    r.t.fonts.find(if n < 0 { r.default_font } else { n })
+}
+
+/// Which symbol font the current group is in, or 0.
+priv fn Reader.symbols(r: Reader) -> u8 {
+    if r.font() is .Some(i) { docread.symbols.symbol_font(std.text.from_utf8_lossy(r.t.fonts.list[i].name)) } else { 0 }
+}
+
+/// The code page of the bytes that come next.
+priv fn Reader.code_page(r: Reader) -> u32 {
+    if r.font() is .Some(i) { if r.t.fonts.list[i].page > 0 { return r.t.fonts.list[i].page } }
+    r.page
+}
+
+/// Moves the bytes read so far to `text`.
+priv fn Reader.decode(mut r: Reader) {
+    if r.raw.is_empty() { return }
+    r.high = 0
+    let raw = std.mem.replace(mut r.raw, [])
+    let g = r.top()
+    let page = r.code_page()
+    let symbols = if g.dest is .Fonts || g.dest is .Colours { 0 } else { r.symbols() }
+    if symbols > 0 {
+        for i in 0..raw.len() {
+            let c = docread.symbols.symbol(symbols, raw[i].to_u32())
+            let _ = r.text.push_scalar(c)
+        }
+    } else if std.bytes.find_non_ascii(raw, 0, raw.len()) == raw.len() { r.text.push_bytes(raw) }
+    else {
+        let i: u64 = 0
+        while i < r.pages.len() && r.pages[i].id != page { i += 1 }
+        if i == r.pages.len() { r.pages.push(docread.codepage.Page.new(page, r.cjk)) }
+        let text = std.mem.replace(mut r.text, [])
+        r.pages[i].decode(raw, mut text)
+        r.text = text
+    }
+    raw.clear()
+    r.raw = raw
+}
+
+/// The text in `v`, which is empty after that.
+priv fn taken(mut v: Vec<u8>) -> str {
+    let s = std.text.from_utf8_lossy(v)
+    v.clear()
+    s
+}
+
+/// Hands on the text read so far. Call it before anything changes what the text looks like or where it goes.
+priv fn Reader.flush(mut r: Reader) {
+    r.decode()
+    if r.text.is_empty() { return }
+    let g = r.top()
+    let text = std.mem.take(mut r.text)
+    match g.dest {
+        .Text | .RowProps => {
+            let why = r.why(g)
+            r.settle(g.para)
+            if why is .Some(w) { r.f.hide(w, text) } else {
+                r.f.text(text, docread.flow.Look { bold: g.char.bold, italic: g.char.italic, struck: g.char.struck, link: g.link })
+            }
+        }
+        .Fonts => {
+            let n = r.t.fonts.list.len()
+            if n > 0 {
+                add_name(mut r.t.fonts.list[n - 1].name, text)
+                let page = page_of_name(std.text.from_utf8_lossy(r.t.fonts.list[n - 1].name))
+                if page > 0 { r.t.fonts.list[n - 1].page = page }
+            }
+        }
+        .Styles => {
+            let n = r.t.styles.list.len()
+            if n > 0 { add_name(mut r.t.styles.list[n - 1].name, text) }
+        }
+        .Colours => r.t.end_colours(text),
+        .Code => if r.code.len() < MAX_CODE { r.code.push_bytes(text) },
+        .LevelText => if r.t.newest() is .Some((i, j)) { add_name(mut r.t.lists[i].levels[j].text, text) },
+        .Label => if r.label.len() < 64 { r.label.push_bytes(text) },
+        .Author => if r.author.len() < 256 { r.author.push_bytes(text) },
+        _ => {}
+    }
+}
+
+/// Names end at a semicolon.
+priv fn add_name(mut name: Vec<u8>, text: [u8]) { for c in text { if c != ';' && name.len() < 128 { name.push(c) } } }
+
+/// Why nobody can see text in this group.
+priv fn Reader.why(r: Reader, g: Group) -> Option<docread.model.Why> {
+    if g.char.deleted { return .Some(.Deleted) }
+    if g.shut is .Some(_) { return g.shut }
+    if g.char.hidden { return .Some(.Marked) }
+    if g.char.size > 0 && g.char.size <= 4 || g.para.low { return .Some(.Tiny) }
+    let cell: i64 = -1
+    let n = r.tables.len()
+    if r.bases.len() == 1 && (g.para.in_table || r.in_row) {
+        let i = if n == 1 && r.tables[0].row_open { r.tables[0].cells.len() - first_cell(r.tables[0]) - (if r.tables[0].cell_open { 1 } else { 0 }) } else { 0 }
+        cell = if n > 1 || i >= r.row.papers.len() { SHADED } else { r.row.papers[i] }
+        if cell == SPANNED { return .Some(.Marked) }
+        if r.low_row && n < 2 { return .Some(.Tiny) }
+    }
+    let paper: Option<u32> = .Some(0xFFFFFF)
+    if g.char.paper > 0 { paper = r.t.colour(g.char.paper) } else if g.para.paper > 0 { paper = r.t.colour(g.para.paper) } else if g.behind is .Some(_) { paper = g.behind } else if r.bases.len() > 1 || r.tinted || cell == SHADED { return .None } else if cell > 0 { paper = r.t.colour(cell) }
+    let own = r.t.colour(g.char.ink)
+    if own is .None && !(g.char.marker && g.char.paper > 0) { return .None }
+    let ink = own ?? 0
+    if paper is .Some(p) { if docread.opc.near(ink, p) { return .Some(.Faint) } }
+    .None
+}
+
+/// A cell with a pattern, whose colour is not known.
+const SHADED: i64 = -2
+/// A cell of which Word shows nothing, because the one above goes on into it.
+const SPANNED: i64 = -3
+
+/// Takes in a property of a shape, as in `{\\sn fHidden}{\\sv 1}`.
+priv fn Shape.set(mut s: Shape, d: [u8]) {
+    let n = (try std.num.parse_i64(value_of(d, "\\sv "))).ok() ?? 0
+    match value_of(d, "\\sn ") {
+        "fHidden" => s.hidden = n == 1,
+        "fFitShapeToText" => s.grows = n == 1,
+        "fFilled" => s.filled = s.filled && n == 1,
+        // Other kinds are patterns, pictures and the like.
+        "fillType" => s.filled = s.filled && n == 0,
+        "fillColor" => s.fill = .Some(((n & 255) << 16 | n & 0xFF00 | n >> 16 & 255).to_u32()),
+        _ => {}
+    }
+}
+
+/// What follows `name`, up to the end of its group. Longer values than a few words are not needed.
+priv fn value_of(d: [u8], name: str) -> str {
+    let from = std.num.min(std.bytes.find(d, 0, d.len, name) + name.len(), d.len)
+    std.text.from_utf8_lossy(d[from..std.num.min(std.bytes.find_byte(d, from, d.len, '}'), from + 32)]).trim().clone()
+}
+
+/// The place in `cells` of the first cell in the open row.
+priv fn first_cell(t: Table) -> u64 {
+    let n = t.rows.len()
+    if n == 0 { 0 } else { t.rows[n - 1].first + t.rows[n - 1].cells }
+}
+
+/// Opens and closes tables until the next text is where its paragraph says.
+priv fn Reader.settle(mut r: Reader, p: Para) {
+    let base = r.bases[r.bases.len() - 1]
+    let want: u64 = if p.in_table || r.in_row && r.bases.len() == 1 { std.num.clamp(p.depth, 1, MAX_NESTED_TABLES).to_u64() } else { 0 }
+    while r.tables.len() > base + want { r.end_table() }
+    if want == 0 { return }
+    loop {
+        let n = r.tables.len()
+        if n > base {
+            if !r.tables[n - 1].row_open {
+                r.f.row()
+                r.tables[n - 1].row_open = true
+            }
+            if !r.tables[n - 1].cell_open {
+                let id = r.f.cell(1)
+                r.tables[n - 1].cells.push(id)
+                r.tables[n - 1].cell_open = true
+            }
+        }
+        if n == base + want { return }
+        r.f.open_table()
+        r.tables.push(Table { row_open: false, cell_open: false, cells: [], rows: [], columns: [] })
+    }
+}
+
+priv fn Reader.end_row(mut r: Reader) {
+    let n = r.tables.len()
+    if n <= r.bases[r.bases.len() - 1] || !r.tables[n - 1].row_open { return }
+    if r.tables[n - 1].cell_open { r.f.end_cell() }
+    let row = if r.top().dest is .RowProps { r.inner_row } else { r.row }
+    let first = first_cell(r.tables[n - 1])
+    let count = r.tables[n - 1].cells.len() - first
+    let k = r.tables[n - 1].columns.len()
+    if k == 0 || r.tables[n - 1].columns[k - 1].edges != row.edges { r.tables[n - 1].columns.push(Columns { edges: row.edges.clone(), papers: [] }) }
+    r.tables[n - 1].rows.push(RowSpan { first, cells: count, columns: r.tables[n - 1].columns.len() - 1 })
+    r.tables[n - 1].row_open = false
+    r.tables[n - 1].cell_open = false
+}
+
+/// Ends the innermost table, and works out how many columns each of its cells covers.
+priv fn Reader.end_table(mut r: Reader) {
+    let t = r.tables.pop() catch { _ => return }
+    r.f.end_table()
+    let all: Vec<i32> = []
+    for c in t.columns { for e in c.edges { all.push(e) } }
+    all.sort()
+    // Edges within a point and a half of each other are meant to be one.
+    let edges: Vec<i32> = []
+    for e in all { if edges.is_empty() || e - edges[edges.len() - 1] > 30 { edges.push(e) } }
+    let widest: u64 = 0
+    for w in t.rows { widest = std.num.max(widest, w.cells) }
+    // Rows that do not line up at all are better off as they are.
+    if edges.len() <= widest || edges.len() > widest * 2 + 2 { return }
+    for w in t.rows {
+        let own = t.columns.view_of()[w.columns].edges
+        if own.len() != w.cells { continue }
+        let from: u64 = 0
+        for i in 0..own.len() {
+            let to = from
+            while to < edges.len() && edges[to] <= own[i] { to += 1 }
+            if to > from + 1 { r.f.set_span(t.cells[w.first + i], (to - from).to_u32()) }
+            from = std.num.max(from, to)
+        }
+    }
+}
+
+/// Ends the paragraph.
+priv fn Reader.end_para(mut r: Reader, g: Group) {
+    r.flush()
+    let p = g.para
+    let label = taken(mut r.label)
+    let kind: docread.model.BlockKind = .Paragraph
+    let text = ""
+    if p.list > 0 || label.trim() != "" {
+        let (k, s) = r.t.item(p.list, p.level, label)
+        kind = k
+        text = s
+    } else if p.old is .Bullet { kind = docread.model.BlockKind.Item { level: 0, number: 0 } } else if p.old is .Number && !r.f.is_blank() {
+        kind = docread.model.BlockKind.Item { level: 0, number: r.old_number }
+    }
+    if p.list == 0 { if kind is .Item { number, .. } { if number > 0 { r.old_number = number + 1 } } }
+    let outline = if p.outline == UNSET { r.t.outline(p.style) } else { p.outline }
+    if outline < 9 {
+        if kind is .Item { level, number } { if number > 0 { text = "$number." } }
+        kind = docread.model.BlockKind.Heading { level: std.num.min(outline + 1, 6) }
+    } else if kind is .Paragraph && r.t.is_code(p.style) { kind = .Code }
+    r.f.para(kind, text)
+}
+
+/// Starts a note, a text box or a page header.
+priv fn Reader.begin(mut r: Reader, purpose: docread.flow.Purpose) {
+    r.flush()
+    let n = r.groups.len() - 1
+    if r.groups[n].began { return }
+    let g = r.groups[n]
+    // A box that is anchored in front of its paragraph still belongs to that.
+    r.settle(g.para)
+    r.f.begin(purpose, docread.flow.Look { link: g.link })
+    r.bases.push(r.tables.len())
+    r.groups[n] = Group { dest: .Text, char: Char { font: g.char.font }, para: Para {}, link: 0, began: true, ..g }
+}
+
+/// Takes in the instruction of a field.
+priv fn Reader.end_code(mut r: Reader) {
+    let code = taken(mut r.code)
+    let n = r.groups.len() - 1
+    let url = docread.flow.link_of(code)
+    if url != "" { r.groups[n].link = r.f.link(url) }
+    let parts = code.trim().split(" ")
+    match parts[0] {
+        "SYMBOL" => {
+            // `SYMBOL 183 \f "Symbol"`, which has no result of its own.
+            let at: u64 = 1
+            while at < parts.len() && parts[at] == "" { at += 1 }
+            let name = code.split("\"")
+            let font = if name.len() > 1 { docread.symbols.symbol_font(name[1]) } else { 0 }
+            if at < parts.len() {
+                let v: Option<u64> = try std.num.parse_u64(parts[at])
+                if v is .Some(c) { if c >= 32 && c < 0xFFFF { r.put(docread.symbols.symbol(font, c.to_u32())) } }
+            }
+        }
+        // `GOTOBUTTON place text` shows its text.
+        "GOTOBUTTON" | "MACROBUTTON" => if parts.len() > 2 {
+            r.decode()
+            for i in 2..parts.len() {
+                if i > 2 { r.text.push(' ') }
+                r.text.push_str(parts[i])
+            }
+        },
+        // Characters with a reading above them: `EQ \o\ar(\s\up 10(reading),characters)`.
+        "EQ" => if code.contains("\\up") {
+            let pieces = code.trim().split(",")
+            let base = pieces[pieces.len() - 1]
+            r.decode()
+            if base.ends_with(")") { r.text.push_str(base[0..base.len() - 1]) }
+        },
+        "INCLUDETEXT" | "INCLUDEPICTURE" | "DDE" | "DDEAUTO" | "LINK" | "RD" => r.left_out = true,
+        _ => {}
+    }
+}
+
+/// Carries out a control word.
+priv fn Reader.obey(mut r: Reader, d: [u8], w: str, number: Option<i64>) {
+    let n = number ?? 0
+    let on = n != 0 || number is .None
+    let k = r.groups.len() - 1
+    let g = r.groups[k]
+    match w {
+        // Characters.
+        "u" => {
+            r.decode()
+            r.unicode(n)
+            r.skip = g.spare
+            return
+        }
+        "tab" => r.put('\t'),
+        "line" | "lbr" | "page" | "column" => r.put('\n'),
+        "emdash" => r.put(0x2014),
+        "endash" => r.put(0x2013),
+        "bullet" => r.put(0x2022),
+        "lquote" => r.put(0x2018),
+        "rquote" => r.put(0x2019),
+        "ldblquote" => r.put(0x201C),
+        "rdblquote" => r.put(0x201D),
+        "emspace" | "enspace" | "qmspace" => r.put(' '),
+        "zwj" => r.put(0x200D),
+        "zwnj" => r.put(0x200C),
+        // Formatting of characters.
+        "f" => r.set_font(n),
+        "af" => if !r.ltr { r.set_font(n) },
+        "rtlch" | "ltrch" => r.ltr = true,
+        "loch" | "hich" | "dbch" => r.ltr = false,
+        "plain" => {
+            r.flush()
+            r.groups[k].char = Char { deleted: g.char.deleted }
+        }
+        "b" => if g.char.bold != on {
+            r.flush()
+            r.groups[k].char.bold = on
+        },
+        "i" => if g.char.italic != on {
+            r.flush()
+            r.groups[k].char.italic = on
+        },
+        "strike" | "striked" => if g.char.struck != on {
+            r.flush()
+            r.groups[k].char.struck = on
+        },
+        "v" => {
+            r.flush()
+            r.groups[k].char.hidden = on
+        }
+        "deleted" => {
+            r.flush()
+            r.groups[k].char.deleted = on
+        }
+        "fs" => {
+            r.flush()
+            r.groups[k].char.size = n
+        }
+        "cf" => if g.char.ink != n {
+            r.flush()
+            r.groups[k].char.ink = n
+        },
+        "cb" | "highlight" | "chcbpat" => if g.char.paper != n {
+            r.flush()
+            r.groups[k].char.paper = n
+            r.groups[k].char.marker = w == "highlight"
+        },
+        "uc" => r.groups[k].spare = std.num.clamp(n, 0, 64).to_u64(),
+        // Paragraphs.
+        "par" | "sect" => if g.dest is .Text || g.dest is .RowProps {
+            r.flush()
+            // A paragraph whose mark is hidden or deleted runs on into the next.
+            if !g.char.deleted && !(g.char.hidden && !r.f.is_blank()) {
+                if !r.f.is_blank() { r.settle(g.para) }
+                r.end_para(g)
+            }
+        },
+        "pard" => {
+            r.flush()
+            r.groups[k].para = Para {}
+        }
+        "s" => if g.dest is .Styles { r.t.styles.add(n, Style { name: [], outline: UNSET, base: std.u64.MAX }) } else { r.groups[k].para.style = n },
+        "outlinelevel" => {
+            let level = std.num.clamp(n, 0, 9).to_u8()
+            let i = r.t.styles.list.len()
+            if g.dest is .Styles { if i > 0 { r.t.styles.list[i - 1].outline = level } } else { r.groups[k].para.outline = level }
+        }
+        "sbasedon" => {
+            let i = r.t.styles.list.len()
+            if g.dest is .Styles && i > 0 { r.t.styles.list[i - 1].base = std.num.clamp(n, 0, MAX_NUMBER).to_u64() }
+        }
+        "ls" => if g.dest is .Uses {
+            r.t.uses.add(n, Use { list: r.t.pending, place: UNKNOWN, starts: r.t.starts })
+            r.t.starts = [0; 9]
+        } else { r.groups[k].para.list = n },
+        "ilvl" => r.groups[k].para.level = std.num.clamp(n, 0, 8).to_u8(),
+        "cbpat" => r.groups[k].para.paper = n,
+        // A negative height is exact.
+        "sl" => r.groups[k].para.low = n < 0 && n > -LOW,
+        _ => r.obey_rest(d, w, n)
+    }
+}
+
+priv fn Reader.set_font(mut r: Reader, n: i64) {
+    let k = r.groups.len() - 1
+    if r.groups[k].dest is .Fonts {
+        r.flush()
+        r.t.fonts.add(n, Font { name: [], page: 0 })
+    }
+    if r.groups[k].char.font == n { return }
+    r.flush()
+    r.groups[k].char.font = n
+}
+
+/// Adds the character of `\u`. Those beyond 32,767 are written as negative numbers.
+priv fn Reader.unicode(mut r: Reader, n: i64) {
+    let c: u32 = if n < 0 { (std.num.max(n, -65_536) + 65_536).to_u32() } else { std.num.min(n, 0x10FFFF).to_u32() }
+    if c >= 0xD800 && c < 0xDC00 {
+        r.high = c
+        return
+    }
+    if c >= 0xDC00 && c < 0xE000 {
+        let high = r.high
+        r.put(if high == 0 { 0xFFFD } else { 0x10000 + ((high - 0xD800) << 10) + (c - 0xDC00) })
+        return
+    }
+    if c >= 0xF000 && c < 0xF100 {
+        // The private use area holds the characters of symbol fonts.
+        let font = r.symbols()
+        r.put(if font > 0 { docread.symbols.symbol(font, c) } else { c })
+        return
+    }
+    r.put(c)
+}
+
+/// Control words for tables, notes and what comes before the text.
+priv fn Reader.obey_rest(mut r: Reader, d: [u8], name: str, n: i64) {
+    let k = r.groups.len() - 1
+    let g = r.groups[k]
+    match name {
+        // Tables.
+        "intbl" => r.groups[k].para.in_table = true,
+        "itap" => {
+            r.groups[k].para.depth = n
+            r.groups[k].para.in_table = n > 0
+        }
+        "trowd" => {
+            if g.dest is .RowProps { r.inner_row = Columns { edges: [], papers: [] } } else {
+                r.row = Columns { edges: [], papers: [] }
+                r.in_row = true
+                r.low_row = false
+            }
+            r.shade = -1
+        }
+        "trrh" => if !(g.dest is .RowProps) { r.low_row = n < 0 && n > -LOW },
+        "clcbpat" => if r.shade != SPANNED { r.shade = n },
+        "clshdng" => if n > 0 && r.shade != SPANNED { r.shade = SHADED },
+        "clvmgf" => r.merging = true,
+        "clvmrg" => if r.merging { r.shade = SPANNED },
+        "cellx" => {
+            let edge = std.num.clamp(n, -100_000, 100_000).to_i32()
+            if g.dest is .RowProps {
+                if r.inner_row.edges.len() < MAX_CELLS_IN_ROW { r.inner_row.edges.push(edge) }
+            } else if r.row.edges.len() < MAX_CELLS_IN_ROW {
+                r.row.edges.push(edge)
+                r.row.papers.push(r.shade)
+            }
+            r.shade = -1
+        }
+        "cell" | "nestcell" => {
+            r.flush()
+            let p = g.para
+            // Some programs leave out that the paragraph is in a table.
+            p.in_table = true
+            if name == "cell" { p.depth = 1 } else { p.depth = std.num.max(p.depth, 2) }
+            r.settle(p)
+            r.end_para(g)
+            r.f.end_cell()
+            r.tables[r.tables.len() - 1].cell_open = false
+        }
+        "row" | "nestrow" => {
+            r.flush()
+            let base = r.bases[r.bases.len() - 1]
+            if name == "row" { while r.tables.len() > base + 1 { r.end_table() } }
+            r.end_row()
+            if name == "row" { r.in_row = false }
+        }
+        // Parts of the text.
+        "footnote" => {
+            while r.at < d.len && d[r.at] <= ' ' { r.at += 1 }
+            r.begin(if d[r.at..].starts_with(b"\\ftnalt") { .Endnote } else { .Footnote })
+        }
+        "annotation" => {
+            r.begin(.Comment)
+            let author = taken(mut r.author).trim().clone()
+            if author != "" { r.f.text(std.bytes.of_str("$author: "), docread.flow.Look {}) }
+        }
+        "header" | "headerl" | "headerr" | "headerf" | "footer" | "footerl" | "footerr" | "footerf" => r.begin(.Running),
+        "shp" => r.shape = Shape {},
+        "shpleft" => r.shape.left = n,
+        "shptop" => r.shape.top = n,
+        "shpright" => r.shape.right = n,
+        "shpbottom" => r.shape.bottom = n,
+        "sp" => if k > 0 {
+            let from = r.at
+            r.pass(d)
+            r.shape.set(d[from..r.at])
+        },
+        "shptxt" | "dptxbxtext" => {
+            r.begin(.Box)
+            let s = r.shape
+            if s.hidden { r.groups[k].shut = .Some(.Marked) } else if s.right < -MAX_PAGE || s.left > MAX_PAGE { r.groups[k].shut = .Some(.OffPage) } else if !s.grows && std.num.min(s.right - s.left, s.bottom - s.top) < LOW { r.groups[k].shut = .Some(.Tiny) }
+            r.groups[k].behind = if s.filled { s.fill } else { .None }
+        }
+        // Of a field inside an instruction only the result counts.
+        "fldinst" => if g.dest is .Code { r.pass(d) } else { r.divert(.Code) },
+        "leveltext" => if g.dest is .Lists { r.divert(.LevelText) } else { r.pass(d) },
+        "listtext" | "pntext" => {
+            r.divert(.Label)
+            r.label.clear()
+        }
+        "atnauthor" => {
+            r.divert(.Author)
+            r.author.clear()
+        }
+        "nesttableprops" => r.divert(.RowProps),
+        "fonttbl" => r.divert(.Fonts),
+        "colortbl" => r.divert(.Colours),
+        "stylesheet" => r.divert(.Styles),
+        "listtable" => r.divert(.Lists),
+        "listoverridetable" => r.divert(.Uses),
+        "objdata" => {
+            r.left_out = true
+            if k > 0 { r.pass(d) }
+        }
+        // `\upr` has the same text twice, and the second is better.
+        "upr" => {
+            while r.at < d.len && d[r.at] <= ' ' { r.at += 1 }
+            if r.at < d.len && d[r.at] == '{' {
+                r.at += 1
+                r.pass(d)
+                r.at = std.num.min(r.at + 1, d.len)
+            }
+        }
+        "pict" | "nonshppict" | "shprslt" | "info" | "xe" | "tc" | "tcn" | "falt" | "panose" | "fontemb" | "fontfile" | "ftnsep" | "ftnsepc" | "ftncn" | "aftnsep"
+            | "aftnsepc" | "aftncn" | "nonesttables" | "pntxta" | "pntxtb" | "levelnumbers" | "listname" | "liststylename" | "private"
+            | "mmathPict" | "objclass" | "objname" | "bkmkstart" | "bkmkend" | "template" | "mctrlPr" | "mctrlpr" => if k > 0 { r.pass(d) },
+        "pn" => {
+            r.groups[k].dest = .RowProps
+            r.old_number = 1
+        }
+        "pnlvlblt" => if k > 0 { r.groups[k - 1].para.old = .Bullet },
+        "pnlvlbody" | "pnlvl" => if k > 0 { r.groups[k - 1].para.old = .Number },
+        "pnstart" => r.old_number = std.num.clamp(n, 1, 1_000_000).to_u32(),
+        // The document and its tables.
+        "ansicpg" => if n > 0 { r.page = std.num.min(n, 65_535).to_u32() },
+        "mac" => r.page = 10_000,
+        "pc" => r.page = 437,
+        "pca" => r.page = 850,
+        "deff" => r.default_font = n,
+        "viewbksp" => if n != 0 { r.tinted = true },
+        "fcharset" | "cpg" => {
+            let i = r.t.fonts.list.len()
+            let page = if name == "cpg" { std.num.clamp(n, 0, 65_535).to_u32() } else { docread.codepage.of_charset(std.num.clamp(n, 0, 1_000).to_u32()) }
+            if g.dest is .Fonts && i > 0 && (page > 0) { r.t.fonts.list[i - 1].page = page }
+        }
+        "red" | "green" | "blue" => if g.dest is .Colours {
+            let shift: u32 = match name { "red" => 16, "green" => 8, _ => 0 }
+            r.flush()
+            r.t.colour = r.t.colour & ~(255u32 << shift) | std.num.clamp(n, 0, 255).to_u32() << shift
+            r.t.given = true
+        },
+        "list" => if g.dest is .Lists && r.t.lists.len() < MAX_ENTRIES { r.t.lists.push(List { id: 0, levels: [], counts: [0; 9] }) },
+        "listlevel" => {
+            let i = r.t.lists.len()
+            if g.dest is .Lists && i > 0 && r.t.lists[i - 1].levels.len() < 9 { r.t.lists[i - 1].levels.push(Level { format: 0, start: 1, legal: false, text: [] }) }
+        }
+        "levelnfc" | "levelnfcn" | "levelstartat" => {
+            let v = std.num.clamp(n, 0, 1_000_000).to_u32()
+            if g.dest is .Lists { if r.t.newest() is .Some((i, j)) {
+                if name == "levelstartat" { r.t.lists[i].levels[j].start = v } else { r.t.lists[i].levels[j].format = v }
+            } } else if g.dest is .Uses && name == "levelstartat" && r.t.level > 0 && r.t.level < 10 { r.t.starts[r.t.level - 1] = v }
+        }
+        "lfolevel" => r.t.level = std.num.min(r.t.level + 1, 10),
+        "listoverride" => r.t.level = 0,
+        "levellegal" => if g.dest is .Lists { if r.t.newest() is .Some((i, j)) { r.t.lists[i].levels[j].legal = n != 0 } },
+        "listid" => {
+            let i = r.t.lists.len()
+            if g.dest is .Lists && i > 0 { r.t.lists[i - 1].id = n }
+            if g.dest is .Uses { r.t.pending = n }
+        }
+        _ => {}
+    }
+}
+
+/// Sends the text of the current group elsewhere.
+priv fn Reader.divert(mut r: Reader, dest: Dest) {
+    r.flush()
+    r.groups[r.groups.len() - 1].dest = dest
+}

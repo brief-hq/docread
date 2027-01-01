@@ -1,0 +1,149 @@
+namespace docread.ole
+
+/// A compound file with these streams. "A/B" is stream B in storage A, and no two storages have the same name.
+pub fn compound(streams: [(str, Vec<u8>)]) -> Vec<u8> {
+    let small: Vec<u8> = []
+    let small_table: Vec<u32> = []
+    let large: Vec<u8> = []
+    let table: Vec<u32> = []
+    // Name, kind, child, next, start, size.
+    let rows: Vec<(str, u8, u32, u32, u32, u64)> = [("Root Entry", 5, 0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0)]
+    for s in streams {
+        let parts = s.0.split("/")
+        let up: u64 = 0
+        for name in parts.view_of()[0..parts.len() - 1] {
+            let found: u64 = 0
+            for i in 1..rows.len() { if rows[i].0 == name { found = i } }
+            if found == 0 {
+                found = rows.len()
+                rows.push((name.clone(), 1, 0xFFFF_FFFF, rows[up].2, 0, 0))
+                rows[up].2 = found.to_u32()
+            }
+            up = found
+        }
+        let is_small = s.1.len() < 4096
+        let start = if is_small { (small.len() / 64).to_u32() } else { (large.len() / 512).to_u32() }
+        rows.push((parts[parts.len() - 1].clone(), 2, 0xFFFF_FFFF, rows[up].2, start, s.1.len()))
+        rows[up].2 = (rows.len() - 1).to_u32()
+        if is_small { add(mut small, mut small_table, s.1, 64) } else { add(mut large, mut table, s.1, 512) }
+    }
+    rows[0].4 = table.len().to_u32()
+    rows[0].5 = small.len()
+    add(mut large, mut table, small, 512)
+    let small_at = table.len().to_u32()
+    let t: Vec<u8> = []
+    for x in small_table { t.push_u32_le(x) }
+    fill(mut t, 512, 0xFF)
+    add(mut large, mut table, t, 512)
+    let rows_at = table.len().to_u32()
+    let d: Vec<u8> = []
+    for r in rows {
+        let from = d.len()
+        for c in std.bytes.of_str(r.0) { d.push_u16_le(c.to_u16()) }
+        while d.len() < from + 64 { d.push(0) }
+        d.push_u16_le((r.0.len() * 2 + 2).to_u16())
+        d.push(r.1)
+        d.push(1)
+        d.push_u32_le(0xFFFF_FFFF)
+        d.push_u32_le(r.3)
+        d.push_u32_le(r.2)
+        while d.len() < from + 116 { d.push(0) }
+        d.push_u32_le(r.4)
+        d.push_u64_le(r.5)
+    }
+    add(mut large, mut table, d, 512)
+    // The table describes itself too.
+    let count: u64 = 1
+    while count * 128 < table.len() + count { count += 1 }
+    let table_at = table.len().to_u32()
+    for _ in 0..count { table.push(0xFFFF_FFFD) }
+    let out: Vec<u8> = []
+    out.push_bytes(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")
+    while out.len() < 24 { out.push(0) }
+    for x in [0x3Eu16, 3, 0xFFFE, 9, 6] { out.push_u16_le(x) }
+    while out.len() < 44 { out.push(0) }
+    for x in [count.to_u32(), rows_at, 0, 4096, small_at, 1, 0xFFFF_FFFE, 0] { out.push_u32_le(x) }
+    for i in 0..109u32 { out.push_u32_le(if i.to_u64() < count { table_at + i } else { 0xFFFF_FFFF }) }
+    out.push_bytes(large)
+    for x in table { out.push_u32_le(x) }
+    fill(mut out, 512, 0xFF)
+    out
+}
+
+priv fn fill(mut v: Vec<u8>, size: u64, c: u8) { while v.len() % size != 0 { v.push(c) } }
+
+/// Adds a chain of sectors that follow each other.
+priv fn add(mut body: Vec<u8>, mut table: Vec<u32>, data: [u8], size: u64) {
+    body.push_bytes(data)
+    while body.len() % size != 0 { body.push(0) }
+    while table.len() < body.len() / size { table.push(table.len().to_u32() + 1) }
+    if data.len > 0 { table[table.len() - 1] = 0xFFFF_FFFE }
+}
+
+fn sample() -> Vec<u8> {
+    let long: Vec<u8> = []
+    for i in 0..5000u32 { long.push((i % 251).to_u8()) }
+    let short: Vec<u8> = []
+    for i in 0..150u32 { short.push((i % 7).to_u8()) }
+    compound([("Long", long), ("One", b"first".to_vec()), ("Box/Short", short), ("Box/Two", b"second".to_vec())])
+}
+
+test "streams of both sizes, in and out of a storage" {
+    let data = sample()
+    let f = File.open(data, Limits {})?
+    let .Some(long) = f.stream(data, "long")? else { assert false }
+    assert long.len() == 5000 && long[4999] == 230
+    let .Some(short) = f.stream(data, "Box/Short")? else { assert false }
+    assert short.len() == 150 && short[149] == 149 % 7
+    assert f.stream(data, "Box/Two")? == .Some(b"second".to_vec())
+    assert f.find("Two") is .None && f.find("Box/One") is .None
+    let .Some(i) = f.find("BOX/TWO") else { assert false }
+    assert f.path(i) == "Box/Two" && f.entries[f.entries[i].parent].children.len() == 2
+}
+
+test "a chain that is out of order, goes in a circle or is cut off" {
+    let data = sample()
+    // Sectors 0 to 9 hold "Long", so the table is in the last sector. Swap sectors 1 and 2, with their contents.
+    let table = data.len() - 512
+    for x in [(0u64, 2u32), (2, 1), (1, 3)] { data.put_u32_le(table + x.0 * 4, x.1) }
+    for i in 0u64..512 {
+        let a = data[1024 + i]
+        data[1024 + i] = data[1536 + i]
+        data[1536 + i] = a
+    }
+    let f = File.open(data, Limits {})?
+    let .Some(long) = f.stream(data, "Long")? else { assert false }
+    for i in 0u64..5000 { assert long[i].to_u64() == i % 251 }
+    data.put_u32_le(table + 12, 0)
+    f = File.open(data, Limits {})?
+    let .Some(round) = f.stream(data, "Long")? else { assert false }
+    assert round.len() == 5000
+    // The table itself is gone. The directory is then one sector, which is enough here.
+    let plain = sample()
+    plain.truncate(table)
+    f = File.open(plain, Limits {})?
+    let .Some(guess) = f.stream(plain, "Long")? else { assert false }
+    for i in 0u64..5000 { assert guess[i].to_u64() == i % 251 }
+}
+
+test "a directory that goes in a circle, and reads over the limit" {
+    let data = sample()
+    let f = File.open(data, Limits { total_bytes: 5003 })?
+    assert f.stream(data, "Long")?.is_some()
+    assert (try f.stream(data, "One")) is .Err(.TooLarge)
+    let dir = (u32_at(data, 48).to_u64() + 1) * 512
+    // Entry 3 is the storage "Box". It becomes its own child and its own neighbour.
+    for at in [68u64, 72, 76] { data.put_u32_le(dir + 3 * 128 + at, 3) }
+    let g = File.open(data, Limits {})?
+    assert g.entries[3].children.is_empty() && g.path(3) == "Box"
+    assert g.stream(data, "Two")? == .Some(b"second".to_vec())
+    assert (try File.open(b"PK\x03\x04", Limits {})) is .Err(.NotOle)
+    assert (try File.open(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", Limits {})) is .Err(.Damaged)
+}
+
+test "text in UTF-16, with a half of a pair and a number past the end" {
+    let out: Vec<u8> = []
+    push_utf16(b"a\0\xAC\x20\x3D\xD8\x00\xDE\x3D\xD8b\0c", mut out)
+    assert out.to_str()? == "a€😀\u{FFFD}b"
+    assert u32_at(b"\x01\x02\x03", 0) == 0x030201 && u32_at(b"\x01", 9) == 0 && u16_at(b"\x01\x02", 1) == 2
+}

@@ -1,0 +1,321 @@
+/// The fields at the top of a mail, as RFC 5322, 2047 and 2231 describe them.
+namespace docread.mail
+
+/// One field. Its value can go on over several lines.
+@derive(Copy)
+struct Field { name: docread.html.Span, value: docread.html.Span }
+
+struct Fields {
+    list: Vec<Field>
+    /// Where the text below the fields starts.
+    body: u64
+}
+
+/// The end of the line at `i`, after its line feed.
+fn after_line(d: [u8], i: u64, end: u64) -> u64 { std.num.min(std.bytes.find_byte(d, i, end, '\n') + 1, end) }
+
+fn is_empty_line(d: [u8], i: u64, end: u64) -> bool { i >= end || d[i] == '\n' || d[i] == '\r' && (i + 1 == end || d[i + 1] == '\n') }
+
+/// The end of the field name at `i`, where the colon is, or `i` if there is none.
+fn name_end(d: [u8], i: u64, end: u64) -> u64 {
+    let j = i
+    while j < end && d[j] > ' ' && d[j] < 127 && d[j] != ':' { j += 1 }
+    let colon = j
+    while colon < end && (d[colon] == ' ' || d[colon] == '\t') { colon += 1 }
+    if colon < end && d[colon] == ':' { j } else { i }
+}
+
+/// Reads fields up to an empty line, or to a line that can't be one: the text starts there.
+fn fields(d: [u8], from: u64, end: u64) -> Fields {
+    let list: Vec<Field> = []
+    let i = from
+    while !is_empty_line(d, i, end) {
+        let next = after_line(d, i, end)
+        if (d[i] == ' ' || d[i] == '\t') && list.len() > 0 {
+            let n = list.len() - 1
+            list[n].value.to = next
+        } else {
+            let stop = name_end(d, i, next)
+            // Mailboxes put a line of their own first.
+            if stop == i && !(docread.html.has_at(d, i, "from ") || docread.html.has_at(d, i, ">from ")) { return Fields { list, body: i } }
+            if stop > i { list.push(Field { name: docread.html.Span { from: i, to: stop }, value: docread.html.Span { from: std.bytes.find_byte(d, stop, next, ':') + 1, to: next } }) }
+        }
+        i = next
+    }
+    Fields { list, body: after_line(d, std.num.min(i, end), end) }
+}
+
+/// The value of the first field called `name`, on one line, or nothing.
+fn Fields.get(f: Fields, d: [u8], name: str) -> Vec<u8> {
+    for x in f.list { if x.name.to - x.name.from == name.len() && docread.html.has_at(d, x.name.from, name) { return unfolded(d[x.value.from..x.value.to]) } }
+    []
+}
+
+/// The values of all fields called `name`. Mail may have only one `From`, and programs disagree about which to show when there are more.
+fn Fields.all(f: Fields, d: [u8], name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in f.list {
+        if x.name.to - x.name.from == name.len() && docread.html.has_at(d, x.name.from, name) {
+            if out.len() > 0 { out.push_str(", ") }
+            out.push_bytes(unfolded(d[x.value.from..x.value.to]))
+        }
+    }
+    out
+}
+
+priv fn unfolded(v: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.bytes.trim_ascii(v) { if c != '\r' && c != '\n' { out.push(c) } }
+    out
+}
+
+/// A text on one line, without characters that would change how the text around it is shown.
+fn one_line(s: str) -> str {
+    let out: Vec<u8> = []
+    for c in s.chars() {
+        let u: u32 = c
+        if u < 32 || u == 127 || u == 0x85 || u == 0x2028 || u == 0x2029 { out.push(' ') } else if !is_unseen(u) { let _ = out.push_scalar(u) }
+    }
+    std.text.from_utf8_lossy(std.bytes.trim_ascii(out))
+}
+
+/// Characters without a shape, and those that turn the direction of the text. The two joiners matter in some languages.
+priv fn is_unseen(u: u32) -> bool {
+    u == 0xAD || u == 0x200B || u == 0x200E || u == 0x200F || u >= 0x202A && u <= 0x202E || u >= 0x2060 && u <= 0x206F || u == 0xFEFF || u >= 0xE0000 && u < 0xE1000 || u >= 0x80 && u < 0xA0
+}
+
+/// An address for a person to read: what can't be seen in it is shown as U+FFFD, since without it this would be another address.
+fn plain_address(s: str) -> str {
+    let out: Vec<u8> = []
+    for c in s.chars() {
+        let u: u32 = c
+        let _ = out.push_scalar(if u < ' ' || u == 127 || u == 0x200C || u == 0x200D || is_unseen(u) { 0xFFFD } else { u })
+    }
+    std.text.from_utf8_lossy(std.bytes.trim_ascii(out))
+}
+
+fn text_of(v: [u8], charset: str, mut k: docread.charset.Decoder) -> str { std.text.from_utf8_lossy(k.decode(v, charset)) }
+
+/// The parts of an encoded word such as `=?utf-8?Q?a=20b?=` at `i`.
+@derive(Copy)
+priv struct Word { charset: docread.html.Span, base64: bool, text: docread.html.Span }
+
+/// Words should end after 75 bytes, and not all do.
+priv const MAX_WORD: u64 = 4_000
+
+priv fn word_at(v: [u8], i: u64) -> Option<Word> {
+    if !docread.html.has_at(v, i, "=?") { return .None }
+    let a = std.bytes.find_byte(v, i + 2, std.num.min(i + 60, v.len), '?')
+    if a + 3 >= v.len || v[a] != '?' || v[a + 2] != '?' { return .None }
+    let kind = v[a + 1] | 32
+    if kind != 'b' && kind != 'q' { return .None }
+    let most = std.num.min(a + MAX_WORD, v.len)
+    let end = std.bytes.find(v, a + 3, most, "?=")
+    if end == most { return .None }
+    // The name of a language can follow after a star.
+    .Some(Word { charset: docread.html.Span { from: i + 2, to: std.bytes.find_byte(v, i + 2, a, '*') }, base64: kind == 'b', text: docread.html.Span { from: a + 3, to: end } })
+}
+
+/// Text from a field, with its encoded words decoded, on one line.
+fn words(v: [u8], mut k: docread.charset.Decoder) -> str {
+    let out: Vec<u8> = []
+    // A character can be split over two encoded words, so the bytes of neighbours are put together first.
+    let held: Vec<u8> = []
+    let label = ""
+    let i: u64 = 0
+    while i < v.len {
+        let j = i
+        while j < v.len && docread.html.is_blank(v[j]) { j += 1 }
+        if word_at(v, if held.len() > 0 { j } else { i }) is .Some(w) {
+            let name = std.text.from_utf8_lossy(v[w.charset.from..w.charset.to])
+            if name != label {
+                out.push_bytes(k.decode(held, label))
+                held.clear()
+                label = name
+            }
+            let text = v[w.text.from..w.text.to]
+            if w.base64 { push_base64(text, mut held) } else {
+                let spaced: Vec<u8> = []
+                for c in text { spaced.push(if c == '_' { 32u8 } else { c }) }
+                push_hex(spaced, '=', mut held)
+            }
+            i = w.text.to + 2
+            continue
+        }
+        if held.len() > 0 {
+            out.push_bytes(k.decode(held, label))
+            held.clear()
+        }
+        let next = std.num.max(std.bytes.find(v, i + 1, v.len, "=?"), i + 1)
+        out.push_str(text_of(v[i..next], "", mut k))
+        i = next
+    }
+    out.push_bytes(k.decode(held, label))
+    one_line(std.text.from_utf8_lossy(out))
+}
+
+/// Who a mail is from or to, as `Name <address>` with commas in between.
+///
+/// Only the address in angle brackets is one. A name that could pass for an address is put in quotes, and encoded words in
+/// an address are left as they are, because mail is not sent to what they say.
+fn people(v: [u8], mut k: docread.charset.Decoder) -> str {
+    let out: Vec<str> = []
+    let text: Vec<u8> = []
+    let comment: Vec<u8> = []
+    let address: Option<str> = .None
+    // Before this place, `text` has no `@`.
+    let sure: u64 = 0
+    let i: u64 = 0
+    while i <= v.len {
+        let c = if i < v.len { v[i] } else { 44u8 }
+        i += 1
+        if c == ':' { sure = std.bytes.find_byte(text, sure, text.len(), '@') }
+        if c == '=' && word_at(v, i - 1) is .Some(w) {
+            // Careless programs leave commas and brackets in it.
+            text.push_bytes(v[i - 1..w.text.to + 2])
+            i = w.text.to + 2
+        } else if c == '"' {
+            text.push(c)
+            while i < v.len && v[i] != '"' {
+                if v[i] == '\\' && i + 1 < v.len { i += 1 }
+                text.push(if v[i] == '"' { 39u8 } else { v[i] })
+                i += 1
+            }
+            text.push(c)
+            i += 1
+        } else if c == '(' {
+            let depth: u64 = 1
+            while i < v.len {
+                if v[i] == '(' { depth += 1 }
+                if v[i] == ')' { depth -= 1 }
+                i += 1
+                if depth == 0 { break }
+                comment.push(v[i - 1])
+            }
+        } else if c == ',' || c == ';' || c == '<' && address is .Some(_) {
+            push_person(text, comment, address, mut k, mut out)
+            text.clear()
+            sure = 0
+            comment.clear()
+            address = .None
+            if c == '<' { i -= 1 }
+        } else if c == '<' {
+            let end = i
+            while end < v.len && v[end] != '>' && v[end] != '<' { end += 1 }
+            address = .Some(plain_address(text_of(bare_address(v[i..end]), "", mut k)))
+            i = if end < v.len && v[end] == '>' { end + 1 } else { end }
+        } else if c == ':' && sure == text.len() {
+            // The name of a group. Without anyone in it, only the name says something.
+            let empty = i
+            while empty < v.len && (docread.html.is_blank(v[empty]) || v[empty] == ';') { empty += 1 }
+            if empty < v.len {
+                text.clear()
+                sure = 0
+            }
+        } else { text.push(c) }
+    }
+    std.text.join(out, ", ")
+}
+
+/// An address without comments and without a list of servers to go by (`@a,@b:c@d`), neither of which mail programs use.
+priv fn bare_address(v: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let depth: u64 = 0
+    for c in std.bytes.trim_ascii(v) {
+        if c == '(' { depth += 1 } else if c == ')' && depth > 0 { depth -= 1 } else if depth == 0 {
+            if c == ':' && out.len() > 0 && out[0] == '@' { out.clear() } else { out.push(c) }
+        }
+    }
+    out
+}
+
+priv fn push_person(text: [u8], comment: [u8], address: Option<str>, mut k: docread.charset.Decoder, mut out: Vec<str>) {
+    let t = std.bytes.trim_ascii(text)
+    let bare = std.bytes.find_byte(t, 0, t.len, '@') < t.len && std.bytes.find(t, 0, t.len, "=?") == t.len && std.bytes.find_byte(t, 0, t.len, ' ') == t.len
+    let to = if address is .Some(a) { a } else if bare { plain_address(text_of(t, "", mut k)) } else { "" }
+    let said = if bare && address is .None || t.len == 0 { comment } else { t }
+    // Quotes can be around the whole name or an encoded word in it.
+    let name = one_line(words(said, mut k).replace("\"", ""))
+    push_named(name, to, mut out)
+}
+
+/// Adds someone with this name and address, either of which can be "".
+fn push_named(name: str, address: str, mut out: Vec<str>) {
+    if name == "" || std.text.eq_ignore_ascii_case(name, address) {
+        if address != "" { out.push(address.clone()) }
+        return
+    }
+    let doubtful = name.contains("@") || name.contains("<") || name.contains(">") || name.contains(",") || name.contains(";")
+    let shown = if doubtful { "\"$name\"" } else { name.clone() }
+    out.push(if address == "" { shown } else { "$shown <$address>" })
+}
+
+/// The value of a parameter such as `charset` in a field like `text/html; charset=utf-8`, or "".
+///
+/// RFC 2231 writes long ones in pieces, `name*0=`, and others in an encoding of their own, `name*=utf-8'en'a%20b`.
+fn param(v: [u8], name: str, mut k: docread.charset.Decoder) -> str {
+    let bytes: Vec<u8> = []
+    let charset = ""
+    let pieces: u64 = 0
+    let plain = ""
+    let i = std.bytes.find_byte(v, 0, v.len, ';')
+    while i < v.len {
+        i += 1
+        while i < v.len && docread.html.is_blank(v[i]) { i += 1 }
+        let from = i
+        while i < v.len && v[i] != '=' && v[i] != ';' { i += 1 }
+        let key = std.bytes.trim_ascii(v[from..i])
+        if i >= v.len || v[i] == ';' { continue }
+        i += 1
+        while i < v.len && docread.html.is_blank(v[i]) { i += 1 }
+        let value: Vec<u8> = []
+        if i < v.len && v[i] == '"' {
+            i += 1
+            while i < v.len && v[i] != '"' {
+                // A path of a careless program has backslashes that do not escape.
+                if v[i] == '\\' && i + 1 < v.len && (v[i + 1] == '"' || v[i + 1] == '\\') { i += 1 }
+                value.push(v[i])
+                i += 1
+            }
+            while i < v.len && v[i] != ';' { i += 1 }
+        } else {
+            let start = i
+            while i < v.len && v[i] != ';' { i += 1 }
+            value.push_bytes(std.bytes.trim_ascii(v[start..i]))
+        }
+        if !docread.html.has_at(key, 0, name) { continue }
+        if key.len == name.len() {
+            if plain == "" { plain = words(value, mut k) }
+            continue
+        }
+        if key[name.len()] != '*' { continue }
+        let encoded = key[key.len - 1] == '*'
+        let first = pieces == 0
+        pieces += 1
+        if !encoded {
+            bytes.push_bytes(value)
+            continue
+        }
+        let start: u64 = 0
+        if first {
+            let a = std.bytes.find_byte(value, 0, value.len(), '\'')
+            let b = std.bytes.find_byte(value, std.num.min(a + 1, value.len()), value.len(), '\'')
+            if b < value.len() {
+                charset = std.text.from_utf8_lossy(value.view_of()[0..a])
+                start = b + 1
+            }
+        }
+        push_hex(value.view_of()[start..], '%', mut bytes)
+    }
+    if pieces > 0 { one_line(text_of(bytes, charset, mut k)) } else { plain }
+}
+
+/// The name of an attached file without the folders in front. It is only a label: nothing should be written to it.
+pub fn file_name(s: str) -> str {
+    let name = one_line(s)
+    let d = std.bytes.of_str(name)
+    let from: u64 = 0
+    for i in 0..d.len() { if d[i] == '/' || d[i] == '\\' { from = i + 1 } }
+    let last = name[from..].trim().clone()
+    if last == "." || last == ".." { "" } else { last }
+}

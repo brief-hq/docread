@@ -1,0 +1,175 @@
+/// Tables kept as plain text (`.csv`, `.tsv`): a line for each row, with a separator between the cells.
+///
+/// Nothing in such a file says that it is one. `read` recognises those that leave little doubt, and takes the
+/// word of a caller who knows for the rest.
+namespace docread.csv
+
+/// In the order in which they win when two of them split the rows equally well.
+const SEPARATORS: [u8; 4] = ['\t', ';', ',', '|']
+/// How many rows are looked at to find the separator.
+const SAMPLE: u64 = 1_000
+/// Quotes that never close are tried this many times. After that a quote is a character like any other.
+const MAX_OPEN: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum Error { NotCsv }
+
+/// `sure` is for a file known to be a table. Without it, a file must look like one: the same number of cells in every
+/// row, with at least two columns and two rows, or three rows if no tabs separate them.
+pub fn read(data: [u8], limits: docread.opc.Limits, sure: bool) -> docread.opc.Reading fails { Error } {
+    let d = decode(data)
+    if !sure {
+        for c in d { if c < ' ' && c != '\t' && c != '\n' && c != '\r' && c != 12 { fail .NotCsv } }
+        // Web pages and JSON have rows of equal length now and then.
+        let head = std.bytes.trim_ascii(d)
+        if head.is_empty() || head[0] == '<' || head[0] == '{' || head[0] == '[' { fail .NotCsv }
+    }
+    let at: u64 = 0
+    let separator: u8 = 0
+    // A line that Excel writes and reads.
+    if d.len() > 5 && std.text.ascii_lower_str(std.text.from_utf8_lossy(d[0..4])) == "sep=" && (d[5] == '\r' || d[5] == '\n') {
+        separator = d[4]
+        at = if d[5] == '\r' && d.len() > 6 && d[6] == '\n' { 7 } else { 6 }
+    }
+    let least: u64 = 0
+    for s in SEPARATORS {
+        if separator != 0 { break }
+        let n = count_even(d, at, s, sure)
+        if n > least && (sure || n > (if s == '\t' { 1 } else { 2 })) {
+            least = n
+            separator = s
+        }
+    }
+    if separator == 0 {
+        if !sure { fail .NotCsv }
+        separator = ','
+    }
+    let sheet = docread.xlsx.Sheet.new()
+    let warnings: Vec<docread.opc.Warning> = []
+    let book = docread.xlsx.Book.new()
+    let f = Fields { at, separator, open: 0 }
+    let row: u32 = 1
+    let col: u32 = 1
+    let quoted: Vec<u8> = []
+    while f.next(d, mut quoted) is .Some(x) {
+        let text = if x.quoted { quoted.view_of() } else { d[x.from..x.to] }
+        if text.len > 0 {
+            if col > docread.xlsx.LAST_COLUMN.to_u32() || sheet.size() + text.len > limits.text_bytes {
+                docread.opc.warn(mut warnings, .Truncated)
+                if col <= docread.xlsx.LAST_COLUMN.to_u32() { break }
+            } else { sheet.put_plain(book, row, col, 0, text) }
+        }
+        col += 1
+        if x.last {
+            row += 1
+            col = 1
+        }
+    }
+    let b = docread.model.Builder.new()
+    b.parts.push(docread.model.Part { name: "", width: 0.0, height: 0.0 })
+    let _ = docread.xlsx.write_sheet(mut b, mut sheet, "", 1, false)
+    docread.opc.Reading { document: b.finish(), warnings }
+}
+
+/// The text as UTF-8. What is neither UTF-8 nor UTF-16 counts as Windows-1252.
+priv fn decode(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if data.starts_with(b"\xEF\xBB\xBF") {
+        out.push_bytes(data[3..])
+    } else if data.starts_with(b"\xFF\xFE") {
+        docread.ole.push_utf16(data[2..], mut out)
+    } else if data.starts_with(b"\xFE\xFF") {
+        docread.ole.push_utf16(swap(data[2..]), mut out)
+    } else {
+        // Most characters in UTF-16 have a zero byte, and other text has none.
+        let zeros: [u64; 2] = [0, 0]
+        let n = std.num.min(data.len & ~1u64, 1024)
+        for i in 0..n { if data[i] == 0 { zeros[i % 2] += 1 } }
+        if zeros[1] > n / 4 && zeros[0] == 0 { docread.ole.push_utf16(data, mut out) } else if zeros[0] > n / 4 && zeros[1] == 0 { docread.ole.push_utf16(swap(data), mut out) } else { out.push_bytes(data) }
+    }
+    if (try std.text.from_utf8_slice(out)).ok() is .Some(_) { return out }
+    let wide: Vec<u8> = []
+    docread.codepage.Page.new(1252, .None).decode(out, mut wide)
+    wide
+}
+
+priv fn swap(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len)
+    for i in 0..d.len / 2 {
+        out.push(d[i * 2 + 1])
+        out.push(d[i * 2])
+    }
+    out
+}
+
+/// How many of the first rows have the same number of cells, and at least two, with this separator.
+/// If not `sure`, all of them must, and most separators must not stand in front of a space, as commas in sentences do.
+priv fn count_even(d: [u8], from: u64, separator: u8, sure: bool) -> u64 {
+    let f = Fields { at: from, separator, open: 0 }
+    let quoted: Vec<u8> = []
+    // By number of cells, up to 1023.
+    let rows: [u64; 1024] = [0; 1024]
+    let all: u64 = 0
+    let cells: u64 = 0
+    let separators: u64 = 0
+    let spaced: u64 = 0
+    let blank = true
+    while all < SAMPLE {
+        let .Some(x) = f.next(d, mut quoted) else { break }
+        if x.from < x.to {
+            blank = false
+            if cells > 0 && d[x.from] == ' ' { spaced += 1 }
+        }
+        cells += 1
+        if !x.last { continue }
+        if cells > 1 || !blank {
+            all += 1
+            separators += cells - 1
+            rows[std.num.min(cells, 1023)] += 1
+        }
+        cells = 0
+        blank = true
+    }
+    let most: u64 = 0
+    for i in 2..1024 { most = std.num.max(most, rows[i]) }
+    if !sure && (most < all || spaced * 2 > separators) { return 0 }
+    most
+}
+
+/// Goes through the cells of a file.
+struct Fields { at: u64, separator: u8, open: u64 }
+
+/// A cell: bytes `from..to`, or the text that was put in `quoted`.
+struct Field { from: u64, to: u64, quoted: bool, last: bool }
+
+/// The next cell. Inside quotes, separators and line ends are text, and two quotes are one.
+fn Fields.next(mut f: Fields, d: [u8], mut quoted: Vec<u8>) -> Option<Field> {
+    if f.at >= d.len { return .None }
+    let from = f.at
+    let i = from
+    let is_quoted = false
+    if d[i] == '"' && f.open < MAX_OPEN {
+        quoted.clear()
+        let at = i + 1
+        while at < d.len {
+            let q = std.bytes.find_byte(d, at, d.len, '"')
+            quoted.push_bytes(d[at..q])
+            at = q + 1
+            if q == d.len { break }
+            if at >= d.len || d[at] != '"' {
+                is_quoted = true
+                i = at
+                break
+            }
+            quoted.push('"')
+            at += 1
+        }
+        if !is_quoted { f.open += 1 }
+    }
+    let after = i
+    while i < d.len && d[i] != f.separator && d[i] != '\n' && d[i] != '\r' { i += 1 }
+    if is_quoted { quoted.push_bytes(d[after..i]) }
+    let last = i >= d.len || d[i] != f.separator
+    f.at = if i + 1 < d.len && d[i] == '\r' && d[i + 1] == '\n' { i + 2 } else { i + 1 }
+    .Some(Field { from, to: i, quoted: is_quoted, last })
+}

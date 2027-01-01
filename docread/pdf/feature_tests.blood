@@ -71,8 +71,8 @@ test "a file that needs a password says so" {
 
 test "the revision 6 password hash, where one round more or less would show" {
     // From Python's hashlib and OpenSSL.
-    assert std.bytes.eq(hash_256("salt0074", 6), hex("965d908b269cfdbd183bcee1e715f494c41553c6f0743fe6e242a84dfb22b4fa"))
-    assert std.bytes.eq(hash_256("salt0000", 6), hex("36320fb56f7c9e24fa620e775a89d75ece91003478e009097e81a058323598ea"))
+    assert std.bytes.eq(hash_256("salt0074", [], 6), hex("965d908b269cfdbd183bcee1e715f494c41553c6f0743fe6e242a84dfb22b4fa"))
+    assert std.bytes.eq(hash_256("salt0000", [], 6), hex("36320fb56f7c9e24fa620e775a89d75ece91003478e009097e81a058323598ea"))
 }
 
 test "what is encrypted comes back whole, at every length" {
@@ -132,11 +132,11 @@ test "ASCII85 and RunLength byte for byte" {
     let data = hex("00000000ff00000000000000000000010203040506070809")
     for n in 0..data.len() + 1 {
         let part = data.view_of()[..n]
-        if !(std.bytes.eq(ascii85(a85_pack(part)), part)) { std.test.fail_msg("$n") }
-        if !(std.bytes.eq(run_length(runs_pack(part)), part)) { std.test.fail_msg("$n") }
+        if !(std.bytes.eq(ascii85(a85_pack(part), 1_000_000), part)) { std.test.fail_msg("$n") }
+        if !(std.bytes.eq(run_length(runs_pack(part), 1_000_000), part)) { std.test.fail_msg("$n") }
     }
     // From Adobe's own example: "Man " is 9jqo^.
-    assert std.bytes.eq(ascii85("9jqo^~>"), "Man ")
+    assert std.bytes.eq(ascii85("9jqo^~>", 100), "Man ")
 }
 
 test "predictors byte for byte, on bytes that often tie" {
@@ -262,13 +262,126 @@ test "the Adobe collections decode to what they were made from" {
         (t.cns1, 19179, 0xF145539F, 661, 0x4E2D),
         (t.korea1, 18352, 0xC894BB03, 1086, 0xAC00),
     ] {
-        let all = collection(coded)
+        let all = collection(coded.texts)
         let bytes: Vec<u8> = []
         for c in all { let _ = bytes.push_scalar(c) }
         assert all.len() == n
         assert std.hash.crc32(bytes) == crc
         assert all[at] == cp
     }
+}
+
+test "the national codes lead to the glyphs that Adobe's character maps give" {
+    let t = docread.cjk.tables()
+    // CRC-32 of the glyph numbers of all 65,536 codes, two bytes each.
+    for (name, crc) in [
+        ("90ms-RKSJ-H", 0x4ED54633u32), ("EUC-H", 0xC51F602B), ("H", 0xFDD68767), ("GBK-EUC-H", 0x8076E2F9), ("GBKp-EUC-H", 0xFF840C1C),
+        ("GB-EUC-H", 0x752E83C1), ("ETen-B5-H", 0xFE844F20), ("KSCms-UHC-H", 0x2B37B591), ("KSC-EUC-H", 0x52D5C1AD),
+    ] {
+        let set = if name.starts_with("GB") { t.gb1 } else if name.starts_with("K") { t.korea1 } else if name.starts_with("ET") { t.cns1 } else { t.japan1 }
+        let f = no_font()
+        national_codes(name, set.codes, collection(set.texts), mut f)
+        let bytes: Vec<u8> = []
+        for c in f.cids {
+            bytes.push((c >> 8).to_u8())
+            bytes.push((c & 255).to_u8())
+        }
+        std.test.assert_eq("$name", std.hash.crc32(bytes), crc)
+    }
+}
+
+priv fn no_font() -> Font {
+    let doc = Doc { data: [], work: 1, room: 1, cut: false, own: [], near: [], turn: 0, slots: [], trailer: Dict.new(), streams: Map.new(), rebuilt: true, lock: .None, layers: Map.new() }
+    build_font(mut doc, Dict.new(), .None)
+}
+
+test "the glyphs of MS Mincho, as a file that shows them has them" {
+    let order = ms_order(docread.cjk.tables())
+    let text: Vec<u8> = []
+    for glyph in [4420u64, 3865, 7047, 4631, 2146, 24, 15910] { push_char(order[glyph], mut text) }
+    assert text == std.bytes.of_str("四半期報の5（")
+}
+
+test "the widths of glyphs show which letters they are" {
+    let m = Maker.new()
+    let widths = ""
+    for g in 1..95 { widths = "$widths ${HELVETICA[std.num.max(g, 3) - 3]}" }
+    let about = m.add("<</Type/FontDescriptor/FontName/Unheard>>")
+    let inner = m.add("<</Type/Font/Subtype/CIDFontType2/BaseFont/Unheard/FontDescriptor $about 0 R/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/W[1[$widths]]>>")
+    let wide = m.add("<</Type/Font/Subtype/Type0/BaseFont/Unheard/Encoding/Identity-H/DescendantFonts[$inner 0 R]>>")
+    // Glyph 3 is the space, so letters are 29 below their code.
+    m.show(wide, "<002b0048004f004f0052>")
+    assert plain(m) == "Hello"
+}
+
+test "fonts of signs, by code and by name" {
+    assert shown("<</Type/Font/Subtype/Type1/BaseFont/ZapfDingbats>>", "(4l\\325)") == "✔●→"
+    assert shown("<</Type/Font/Subtype/Type1/BaseFont/ZapfDingbats/Encoding<</Differences[65/a73/a20]>>>>", "(AB)") == "■✔"
+    assert shown("<</Type/Font/Subtype/Type1/BaseFont/Symbol>>", "(abS)") == "αβΣ"
+}
+
+test "bitmap fonts of TeX, whose glyphs are only numbered" {
+    let names = ""
+    let widths = ""
+    for c in 11..128 {
+        names = "$names/a$c"
+        widths = "$widths ${20 + c * 7 % 30}"
+    }
+    let font = "<</Type/Font/Subtype/Type3/FontMatrix[.02 0 0 .02 0 0]/FontBBox[0 0 50 50]/CharProcs<<>>/FirstChar 11/LastChar 127/Widths[$widths]/Encoding<</Differences[11$names]>>>>"
+    assert shown(font, "(\\014ve {\\\\ten\")") == "five –“ten”"
+}
+
+test "codes of control characters that the map leaves at that" {
+    let m = Maker.new()
+    let file = m.stream("", "%!PS\n/Encoding 256 array\ndup 24 /one put\nreadonly def\ncurrentdict end")
+    let about = m.add("<</Type/FontDescriptor/FontName/Made/Flags 4/FontFile $file 0 R>>")
+    let map = m.stream("", "2 beginbfchar <18> <0018> <30> <0030> endbfchar")
+    let f = m.add("<</Type/Font/Subtype/Type1/BaseFont/Made/FontDescriptor $about 0 R/ToUnicode $map 0 R/FirstChar 24/Widths[500]/Encoding/WinAnsiEncoding>>")
+    m.show(f, "(\\03000)")
+    assert plain(m) == "100"
+}
+
+/// What operators that come after `/F 10 Tf 50 700 Td` show in Helvetica.
+priv fn drawn(ops: str) -> str {
+    let m = Maker.new()
+    let f = m.add(HELVETICA_FONT)
+    m.page("/Resources<</Font<</F $f 0 R>>>>", "BT /F 10 Tf 50 700 Td $ops ET")
+    plain(m)
+}
+
+test "letters drawn twice are read once, and letters that are double stay" {
+    assert drawn("[(b)546(b)0(o)546(o)0(o)546(o)0(k)490(k)] TJ") == "book"
+    assert drawn("[(b)-10(o)-10(o)-10(k)] TJ") == "book"
+}
+
+test "an accent joins the letter it is drawn over" {
+    assert drawn("[(caf)] TJ 14.3 0.1 Td [(\\264)] TJ -0.9 -0.1 Td [(e fran)] TJ") == "café fran"
+    assert drawn("[(caf\\264e)] TJ") == "caf´e"
+}
+
+test "a tilted line is one line" {
+    let ops = ""
+    for i in 0..5 { ops = "$ops 1 .12 -.12 1 ${50 + i * 6} ${400 + i}.${9 - i * 2} Tm (${["h", "o", "u", "n", "d"][i]}) Tj" }
+    assert drawn(ops) == "hound"
+}
+
+test "operators inside an array are not obeyed" {
+    assert drawn("[(one) 0 -50 Td (two)] TJ") == "onetwo"
+}
+
+test "fonts that the page's own resources leave out come from above" {
+    let m = Maker.new()
+    let f = m.add(HELVETICA_FONT)
+    m.page("/Resources<</XObject<<>>>>", "BT /F 10 Tf 50 700 Td (Above) Tj ET")
+    m.parts[1].head = "<</Type/Pages/Kids[${m.kids}]/Count 1/Resources<</Font<</F $f 0 R>>>>>>"
+    assert plain(m) == "Above"
+}
+
+test "a file whose first line is gone" {
+    let data = sample().build(Shape {})
+    data.consume(8)
+    data[0] = '%'
+    assert said(data) == SAMPLE_TEXT
 }
 
 // Fonts where only the embedded program knows.
@@ -367,6 +480,21 @@ test "a page tree that loops comes to an end" {
     let m = sample()
     m.parts[1] = Part { head: "<</Type/Pages/Kids[2 0 R${m.kids} 2 0 R]/Count 9>>", data: .None }
     assert plain(m) == SAMPLE_TEXT
+}
+
+test "two halves of a character shown one after the other" {
+    let m = Maker.new()
+    let map = m.stream("", "beginbfchar <0001> <D83D> <0002> <DE00> <0003> <0041> endbfchar")
+    let f = m.add("<</Type/Font/Subtype/Type0/BaseFont/A/Encoding/Identity-H/DescendantFonts[<<>>]/ToUnicode $map 0 R>>")
+    let g = m.add(HELVETICA_FONT)
+    let fonts = "/Resources<</Font<</F $f 0 R/G $g 0 R>>>>"
+    m.page(fonts, "BT /F 10 Tf 50 700 Td <00030001> Tj 2 Tr <00020003> Tj 0 Tr 0 -40 Td <0001> Tj 2 Tr <0002> Tj 0 Tr <0003> Tj ET")
+    // What ends at the same place on the page before is not the first half.
+    m.page(fonts, "BT /F 10 Tf 50 700 Td <0001> Tj ET")
+    m.page(fonts, "BT /G 10 Tf 50 700 Td (abc) Tj /F 10 Tf 0 -40 Td <0002> Tj ET")
+    assert plain(m) == "A\u{1F600}A\n\u{1F600}A\n\u{C}\u{FFFD}\n\u{C}abc\n\u{FFFD}"
+    let r = try read(m.build(Shape {}), Limits {})
+    assert r is .Ok(x) && x.document.text.contains("\u{1F600}") && x.document.text.contains("abc")
 }
 
 test "every rotation reads upright" {

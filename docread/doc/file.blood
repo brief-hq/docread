@@ -1,0 +1,362 @@
+/// The parts of a Word file: its header, the pieces of its text and where their properties are.
+namespace docread.doc
+
+/// Bytes in one of the streams.
+@derive(Copy)
+struct Span { stream: Stream, from: u64, to: u64 }
+
+@derive(Copy, Eq)
+enum Stream { Main, Table, Data }
+
+const NOTHING: Span = Span { stream: .Main, from: 0, to: 0 }
+
+/// Text that is in one place. Word appends changes to the file and links the pieces together.
+struct Piece {
+    /// Position of the first character in the text, and of the one after the last.
+    from: u32
+    to: u32
+    /// Where it is in the main stream.
+    at: u64
+    /// Two bytes for each character.
+    wide: bool
+    /// Changes to the properties of everything in the piece.
+    extra: Span
+    /// The same for a single property: its old number and its value.
+    single: Option<(u32, u8)>
+}
+
+/// The pages that hold the properties of characters or of paragraphs, by position in the main stream.
+struct Bins { from: Vec<u32>, page: Vec<u32>, paras: bool }
+
+struct Font { symbol: u8, page: u32 }
+
+struct Word {
+    main: Vec<u8>
+    table: Vec<u8>
+    data: Vec<u8>
+    /// Word 6 or 95: older, smaller structures, and text in the code page of its font.
+    old: bool
+    /// Word 95 for East Asian languages: old structures, but two bytes for each character.
+    old_wide: bool
+    pieces: Vec<Piece>
+    chars: Bins
+    paras: Bins
+    fonts: Vec<Font>
+    styles: Vec<Style>
+    /// The code page for text whose font does not say.
+    page: u32
+    /// The one for characters of two bytes.
+    far_page: u32
+    /// Some of the text is missing from the file.
+    cut: bool
+}
+
+fn Word.stream(w: Word, s: Stream) -> [u8] {
+    match s {
+        .Main => w.main,
+        .Table => if w.old { w.main } else { w.table },
+        .Data => w.data,
+    }
+}
+
+fn Word.bytes(w: Word, s: Span) -> [u8] { w.stream(s.stream)[s.from..s.to] }
+
+/// Where a structure is that the header names by its place in the list of them, or an empty span.
+fn Word.part(w: Word, i: u64) -> Span {
+    // The old header has other fields in the middle of the list.
+    let at = if !w.old { 0x9A + i * 8 } else if i < 38 { 0x58 + i * 8 } else { 0x192 + (i - 38) * 8 }
+    let from = docread.ole.u32_at(w.main, at).to_u64()
+    let to = from + docread.ole.u32_at(w.main, at + 4).to_u64()
+    if !w.old && i >= docread.ole.u16_at(w.main, 0x98).to_u64() || to > w.stream(.Table).len { return NOTHING }
+    Span { stream: .Table, from, to }
+}
+
+/// A list of positions in the text, each with data of a fixed size.
+@derive(Copy)
+struct Plc { at: u64, count: u64, size: u64 }
+
+fn Word.plc(w: Word, i: u64, size: u64) -> Plc {
+    let s = w.part(i)
+    Plc { at: s.from, count: if s.to - s.from < 4 { 0 } else { (s.to - s.from - 4) / (4 + size) }, size }
+}
+
+/// Position `k`, which may be one more than the last.
+fn Word.pos(w: Word, p: Plc, k: u64) -> u32 { docread.ole.u32_at(w.stream(.Table), p.at + k * 4) }
+
+/// The same for a part of the text that goes from `from` to `to`, where the list counts from the start of the part.
+fn Word.inside(w: Word, p: Plc, k: u64, from: u32, to: u32) -> u32 { from + std.num.min(w.pos(p, k), to - from) }
+
+/// Where the data of entry `k` is.
+fn Plc.item(p: Plc, k: u64) -> u64 { p.at + (p.count + 1) * 4 + k * p.size }
+
+fn Word.u16(w: Word, at: u64) -> u32 { docread.ole.u16_at(w.stream(.Table), at) }
+fn Word.u32(w: Word, at: u64) -> u32 { docread.ole.u32_at(w.stream(.Table), at) }
+
+/// Finds the pieces of the text. All together they can't be longer than the stream they are in.
+fn Word.load_pieces(mut w: Word, length: u32) {
+    let clx = w.part(33)
+    let extras: Vec<Span> = []
+    let at = clx.from
+    while at < clx.to && w.stream(.Table)[at] == 1 {
+        let n = w.u16(at + 1).to_u64()
+        extras.push(Span { stream: .Table, from: std.num.min(at + 3, clx.to), to: std.num.min(at + 3 + n, clx.to) })
+        at += 3 + n
+    }
+    let left = w.main.len()
+    if at + 5 < clx.to && w.stream(.Table)[at] == 2 {
+        let size = std.num.min(w.u32(at + 1).to_u64(), clx.to - at - 5)
+        let p = Plc { at: at + 5, count: if size < 4 { 0 } else { (size - 4) / 12 }, size: 8 }
+        let cp: u32 = 0
+        for k in 0..p.count {
+            let from = w.pos(p, k)
+            let to = w.pos(p, k + 1)
+            if from != cp { w.cut = true }
+            if to <= from || from < cp { continue }
+            let d = p.item(k)
+            let fc = w.u32(d + 2)
+            let wide = if w.old { w.old_wide } else { fc & 0x4000_0000 == 0 }
+            let at = if w.old { fc.to_u64() } else if wide { (fc & 0x3FFF_FFFF).to_u64() } else { (fc & 0x3FFF_FFFF).to_u64() / 2 }
+            let prm = w.u16(d + 6)
+            let extra = NOTHING
+            let single: Option<(u32, u8)> = .None
+            if prm & 1 == 1 {
+                let i = (prm >> 1).to_u64()
+                if i < extras.len() { extra = extras[i] }
+            } else if prm != 0 { single = .Some((prm >> 1 & 0x7F, (prm >> 8).to_u8())) }
+            w.add(Piece { from, to, at, wide, extra, single }, mut left)
+            cp = to
+        }
+    } else if w.old {
+        w.add(Piece { from: 0, to: length, at: docread.ole.u32_at(w.main, 0x18).to_u64(), wide: w.old_wide, extra: NOTHING, single: .None }, mut left)
+    }
+}
+
+/// Adds a piece. What is outside the file is cut, and the positions stay as they are.
+priv fn Word.add(mut w: Word, move p: Piece, mut left: u64) {
+    let size: u64 = if p.wide { 2 } else { 1 }
+    let most = std.num.min(w.main.len() - std.num.min(p.at, w.main.len()), left) / size
+    if (p.to - p.from).to_u64() > most {
+        p.to = p.from + most.to_u32()
+        w.cut = true
+    }
+    left -= (p.to - p.from).to_u64() * size
+    if p.to > p.from { w.pieces.push(p) }
+}
+
+/// The piece that holds position `cp`, or the next one after it.
+fn Word.piece(w: Word, cp: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = w.pieces.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if w.pieces[mid].to <= cp { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn Word.load_bins(w: Word, i: u64, paras: bool) -> Bins {
+    let b = Bins { from: [], page: [], paras }
+    let p = w.plc(i, if w.old { 2 } else { 4 })
+    for k in 0..p.count {
+        b.from.push(w.pos(p, k))
+        b.page.push(if w.old { w.u16(p.item(k)) } else { w.u32(p.item(k)) & 0x3F_FFFF })
+    }
+    if !w.old { return b }
+    // Word 6 may name only the first pages. The others follow in order.
+    let at: u64 = if paras { 2 } else { 0 }
+    let first = docread.ole.u16_at(w.main, 0x18A + at)
+    for k in b.page.len()..docread.ole.u16_at(w.main, 0x18E + at).to_u64() {
+        let page = first + k.to_u32()
+        let start = docread.ole.u32_at(w.main, page.to_u64() * 512)
+        if b.from.len() > 0 && start <= b.from[b.from.len() - 1] { break }
+        b.from.push(start)
+        b.page.push(page)
+    }
+    b
+}
+
+/// The properties at a place in the main stream, and the places between which they hold.
+fn Word.look_up(w: Word, b: Bins, at: u64) -> (Span, u64, u64) {
+    let none = (NOTHING, at, std.u64.MAX)
+    let i = after(b.from, at)
+    if i == 0 { return none }
+    let base = b.page[i - 1].to_u64() * 512
+    if base + 512 > w.main.len() { return none }
+    let d = w.main.view_of()[base..base + 512]
+    let size: u64 = if !b.paras { 1 } else if w.old { 7 } else { 13 }
+    let count = std.num.min(d[511].to_u64(), 507 / (4 + size))
+    let lo: u64 = 0
+    let hi = count + 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if docread.ole.u32_at(d, mid * 4).to_u64() <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 || lo > count { return none }
+    // The places can be out of order in a damaged file.
+    let to = std.num.max(docread.ole.u32_at(d, lo * 4).to_u64(), at + 1)
+    let from = docread.ole.u32_at(d, lo * 4 - 4).to_u64()
+    let o = d[(count + 1) * 4 + (lo - 1) * size].to_u64() * 2
+    if o == 0 || o >= 511 { return (NOTHING, from, to) }
+    let n = d[o].to_u64()
+    o += 1
+    if b.paras {
+        // The length is in words, and counts its own byte when that is the first.
+        if w.old { n *= 2 } else if n > 0 { n = n * 2 - 1 } else {
+            n = d[o].to_u64() * 2
+            o += 1
+        }
+    }
+    (Span { stream: .Main, from: base + std.num.min(o, 511), to: base + std.num.min(o + n, 511) }, from, to)
+}
+
+/// How many of these sorted numbers are at most `x`.
+fn after(v: Vec<u32>, x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if v[mid].to_u64() <= x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// One change to the properties: what it changes, by its Word 97 number, and where its value is.
+@derive(Copy)
+struct Change { code: u32, at: u64, len: u64 }
+
+/// How long the values of the old numbers are: `v` starts with its length, `w` with one of two bytes, `x` is 12.
+priv const OLD_SIZES: [u8; 201] = b"0?2v11111111v11v2222422v11222122222221222222122222110????????????111v24123v1????2vv0?111111112132212121v1vv2v22??????111v2222??????11v??331122112211221111222211221022222222??????????22211xw2wv454242254"
+
+/// The next change in a list of them.
+fn next_change(d: [u8], mut at: u64, old: bool) -> Option<Change> {
+    if at + 1 >= d.len { return .None }
+    let code: u32 = 0
+    let len: u64 = 0
+    if old {
+        let c = d[at].to_u32()
+        at += 1
+        let size: u8 = if c < 201 { OLD_SIZES[c.to_u64()] } else { '?' }
+        match size {
+            '?' => {
+                at = d.len
+                return .None
+            }
+            'v' => {
+                len = d[at].to_u64()
+                at += 1
+            }
+            'w' => {
+                len = std.num.max(docread.ole.u16_at(d, at), 1).to_u64() - 1
+                at += 2
+            }
+            'x' => { len = 12 }
+            _ => { len = (size - '0').to_u64() }
+        }
+        code = of_old(c)
+    } else {
+        code = docread.ole.u16_at(d, at)
+        at += 2
+        match code >> 13 {
+            0 | 1 => { len = 1 }
+            2 | 4 | 5 => { len = 2 }
+            3 => { len = 4 }
+            7 => { len = 3 }
+            _ => if code == TABLE_ROW || code == 0xD606 {
+                len = std.num.max(docread.ole.u16_at(d, at), 1).to_u64() - 1
+                at += 2
+            } else if at < d.len {
+                len = d[at].to_u64()
+                at += 1
+                // Too many tab stops for the length to count: those that go, then those that come.
+                if code == 0xC615 && len == 255 && at < d.len {
+                    let gone = d[at].to_u64() * 4 + 1
+                    len = gone + (if at + gone < d.len { d[at + gone].to_u64() * 3 + 1 } else { 0 })
+                }
+            },
+        }
+    }
+    if at > d.len || len > d.len - at {
+        at = d.len
+        return .None
+    }
+    let found = Change { code, at, len }
+    at += len
+    .Some(found)
+}
+
+// Changes by number. Word calls them sprms.
+const PARA_STYLE: u32 = 0x4600
+/// In a tracked change, what comes before these is how it was.
+const PARA_NEW: u32 = 0x2664
+const CHAR_NEW: u32 = 0x2A90
+const IN_TABLE: u32 = 0x2416
+const ROW_END: u32 = 0x2417
+const DEPTH: u32 = 0x6649
+const INNER_CELL: u32 = 0x244B
+const INNER_ROW: u32 = 0x244C
+const OUTLINE: u32 = 0x2640
+const LIST: u32 = 0x460B
+const LIST_LEVEL: u32 = 0x260A
+const OLD_LIST: u32 = 0xC63E
+const OLD_LIST_LEVEL: u32 = 0x2625
+const OLD_OUTLINE: u32 = 0xD202
+const PARA_FILL_OLD: u32 = 0x442D
+const PARA_FILL: u32 = 0xC64D
+/// The properties are in the data stream, because they are too long.
+const PARA_ELSEWHERE: u32 = 0x6646
+const TABLE_ELSEWHERE: u32 = 0x646B
+const TABLE_ROW: u32 = 0xD608
+/// Left, middle or right.
+const TABLE_PLACE: u32 = 0x5400
+const TABLE_STYLE: u32 = 0x563A
+const CELL_FILLS_OLD: u32 = 0xD609
+const CELL_FILLS: u32 = 0xD612
+const CELL_FILLS_2: u32 = 0xD616
+const CELL_FILLS_3: u32 = 0xD60C
+const DELETED: u32 = 0x0800
+const CHAR_STYLE: u32 = 0x4A30
+const PLAIN: u32 = 0x2A33
+const BOLD: u32 = 0x0835
+const ITALIC: u32 = 0x0836
+const VANISH: u32 = 0x083C
+const OUTLINED: u32 = 0x0838
+const SHADOWED: u32 = 0x0839
+const EMBOSSED: u32 = 0x0858
+const ENGRAVED: u32 = 0x0854
+const FONT: u32 = 0x4A4F
+const SYMBOL: u32 = 0x6A09
+const COLOUR_OLD: u32 = 0x2A42
+const COLOUR: u32 = 0x6870
+const SIZE: u32 = 0x4A43
+const FILL_OLD: u32 = 0x4866
+const FILL: u32 = 0xCA71
+const MARKER: u32 = 0x2A0C
+
+/// The number that an old one became in Word 97, or 0 for those that do not matter here.
+fn of_old(c: u32) -> u32 {
+    match c {
+        2 => PARA_STYLE,
+        12 => OLD_LIST,
+        13 => OLD_LIST_LEVEL,
+        24 => IN_TABLE,
+        25 => ROW_END,
+        47 => PARA_FILL_OLD,
+        65 => DELETED,
+        74 => SYMBOL,
+        80 => CHAR_STYLE,
+        83 => PLAIN,
+        85 => BOLD,
+        86 => ITALIC,
+        88 => OUTLINED,
+        89 => SHADOWED,
+        92 => VANISH,
+        93 => FONT,
+        98 => COLOUR_OLD,
+        99 => SIZE,
+        133 => OLD_OUTLINE,
+        182 => TABLE_PLACE,
+        190 => TABLE_ROW,
+        191 => CELL_FILLS_OLD,
+        _ => 0,
+    }
+}

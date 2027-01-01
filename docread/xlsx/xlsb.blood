@@ -1,0 +1,262 @@
+/// Excel's binary workbooks (`.xlsb`): the same package and parts as `.xlsx`, with records in place of XML.
+namespace docread.xlsx
+
+// Record types.
+const ROW: u64 = 0
+const BLANK: u64 = 1
+const RK: u64 = 2
+const ERROR: u64 = 3
+const BOOL: u64 = 4
+const REAL: u64 = 5
+const STRING: u64 = 6
+const SHARED: u64 = 7
+const FORMULA_STRING: u64 = 8
+const FORMULA_NUMBER: u64 = 9
+const FORMULA_BOOL: u64 = 10
+const FORMULA_ERROR: u64 = 11
+// From 12 to 18 come BLANK to SHARED again, without a column: they follow the cell before.
+const FIRST_SHORT: u64 = 12
+const LAST_SHORT: u64 = 18
+const SHARED_ITEM: u64 = 19
+const FONT: u64 = 43
+const FORMAT: u64 = 44
+const FILL: u64 = 45
+const XF: u64 = 47
+const COLUMN: u64 = 60
+const RICH_STRING: u64 = 62
+const BOOK_PROPS: u64 = 153
+const SHEET: u64 = 156
+const MERGE: u64 = 176
+const TABLE: u64 = 343
+const CONDITIONAL: u64 = 461
+const MARGINS: u64 = 479
+const LINK: u64 = 494
+const CELL_XFS: u64 = 617
+const CELL_XFS_END: u64 = 618
+const COMMENT: u64 = 635
+const COMMENT_TEXT: u64 = 637
+
+/// A record. Its content is `from..to`.
+@derive(Copy)
+struct Record { kind: u64, from: u64, to: u64 }
+
+/// The record at `at`, or `.None` at the end. What is cut off is read as far as it goes.
+priv fn record(d: [u8], mut at: u64) -> Option<Record> {
+    if at >= d.len { return .None }
+    let kind = seven_bits(d, mut at, 2)
+    let size = seven_bits(d, mut at, 4)
+    let from = at
+    at = std.num.min(from + size, d.len)
+    .Some(Record { kind, from, to: at })
+}
+
+/// A number of up to `most` bytes, seven bits in each, low bits first.
+priv fn seven_bits(d: [u8], mut at: u64, most: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..most {
+        if at >= d.len { break }
+        let b = d[at].to_u64()
+        at += 1
+        v = v | (b & 127) << (i * 7)
+        if b < 128 { break }
+    }
+    v
+}
+
+/// The string at `at`, its length in front, which is moved past it. A missing one is "".
+priv fn wide(d: [u8], mut at: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = docread.ole.u32_at(d, at).to_u64()
+    at = std.num.min(at + 4, d.len)
+    if n == 0xFFFF_FFFF { return out }
+    let to = std.num.min(at + n * 2, d.len)
+    docread.ole.push_utf16(d[at..to], mut out)
+    at = to
+    out
+}
+
+priv fn wide_str(d: [u8], mut at: u64) -> str { std.text.from_utf8_lossy(wide(d, mut at)) }
+
+/// Four numbers: the first and last row, then the first and last column, all counted from 0.
+priv fn corners(d: [u8]) -> Option<Area> {
+    let v: [u64; 4] = [0; 4]
+    for i in 0..4 { v[i] = docread.ole.u32_at(d, i * 4).to_u64() + 1 }
+    if d.len < 16 || v[1] < v[0] || v[3] < v[2] || v[1] > LAST_ROW || v[3] > LAST_COLUMN { return .None }
+    .Some(Area { row0: v[0].to_u32(), row1: v[1].to_u32(), col0: v[2].to_u32(), col1: v[3].to_u32() })
+}
+
+fn read_binary(mut p: docread.opc.Package, main: str) -> docread.opc.Reading fails { docread.opc.Error } {
+    let .Some(body) = p.raw(main)? else { fail p.missing() }
+    let rels = p.rels(main)?
+    let paths = docread.opc.by_id(rels)
+    let warnings: Vec<docread.opc.Warning> = []
+    let book = Book.new()
+    if p.raw(docread.opc.of_kind(rels, "sharedStrings"))? is .Some(d) {
+        let at: u64 = 0
+        while record(d, mut at) is .Some(r) {
+            if r.kind != SHARED_ITEM { continue }
+            let from = r.from + 1
+            book.strings.bytes.push_bytes(wide(d[..r.to], mut from))
+            book.strings.ends.push(book.strings.bytes.len())
+        }
+    }
+    if p.raw(docread.opc.of_kind(rels, "styles"))? is .Some(d) { book.styles = binary_styles(d) }
+    let b = docread.model.Builder.new()
+    let room = p.limits.text_bytes
+    let at: u64 = 0
+    while record(body, mut at) is .Some(r) {
+        let d = body.view_of()[r.from..r.to]
+        if r.kind == BOOK_PROPS { book.from_1904 = docread.ole.u32_at(d, 0) & 1 == 1 }
+        if r.kind != SHEET { continue }
+        let next: u64 = 8
+        let id = wide_str(d, mut next)
+        let name = wide_str(d, mut next)
+        b.parts.push(docread.model.Part { name: name.clone(), width: 0.0, height: 0.0 })
+        if room == 0 || docread.opc.is_full(b, p.limits.text_bytes) {
+            docread.opc.warn(mut warnings, .Truncated)
+            continue
+        }
+        let path = paths.lookup(id) ?? ""
+        let sheet = Sheet.new()
+        let found = p.raw(path) catch { _ => .None }
+        if found is .Some(s) {
+            let links = p.links(path) catch { _ => Map.new() }
+            if !binary_sheet(s, book, links, room, mut sheet) { docread.opc.warn(mut warnings, .Truncated) }
+            around(mut p, path, mut sheet) catch { _ => docread.opc.warn(mut warnings, .DamagedPart) }
+        } else {
+            docread.opc.warn(mut warnings, .DamagedPart)
+        }
+        let part = b.parts.len()
+        room -= std.num.min(room, write_sheet(mut b, mut sheet, name, part, docread.ole.u32_at(d, 0) & 3 != 0))
+    }
+    if p.is_damaged() { docread.opc.warn(mut warnings, .DamagedPart) }
+    docread.opc.Reading { document: b.finish(), warnings }
+}
+
+priv fn binary_styles(data: [u8]) -> Styles {
+    let out = Styles.new()
+    let codes: Map<u64, str> = Map.new()
+    let fonts: Vec<Option<u32>> = []
+    let fills: Vec<Option<u32>> = []
+    let cells = false
+    let at: u64 = 0
+    while record(data, mut at) is .Some(r) {
+        let d = data[r.from..r.to]
+        if r.kind == FORMAT {
+            let from: u64 = 2
+            codes.insert(docread.ole.u16_at(d, 0).to_u64(), wide_str(d, mut from))
+        } else if r.kind == FONT {
+            fonts.push(if docread.ole.u16_at(d, 0) <= 40 { .Some(TOO_SMALL) } else if docread.ole.u16_at(d, 12) & 0xFE == 0 { .Some(0) } else { binary_colour(d, 12) })
+        } else if r.kind == FILL {
+            let kind = docread.ole.u32_at(d, 0)
+            fills.push(if kind == 0 { .Some(0xFFFFFF) } else if kind == 1 { binary_colour(d, 4) } else { .None })
+        } else if r.kind == CELL_XFS || r.kind == CELL_XFS_END {
+            cells = r.kind == CELL_XFS
+        } else if r.kind == XF && cells {
+            out.add(docread.ole.u16_at(d, 2).to_u64(), codes, pick(fonts, .Some(docread.ole.u16_at(d, 4).to_i64())), pick(fills, .Some(docread.ole.u16_at(d, 6).to_i64())))
+        }
+    }
+    out
+}
+
+/// A colour as RGB, when the file states it outright.
+priv fn binary_colour(d: [u8], at: u64) -> Option<u32> {
+    let head = docread.ole.u32_at(d, at)
+    // A kind, an index, and how much lighter or darker.
+    let index = head >> 8 & 255
+    if head >> 16 != 0 { return .None }
+    match head >> 1 & 127 {
+        1 => docread.xlsx.palette(index),
+        2 => {
+            let c = docread.ole.u32_at(d, at + 4)
+            .Some((c & 255) << 16 | c & 0xFF00 | c >> 16 & 255)
+        }
+        3 => if index == 0 { .Some(0xFFFFFF) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Whether a row of this many twentieths of a point shows nothing. 0 is from programs that leave it open.
+fn is_flat(height: u32) -> bool { height > 0 && height < 40 }
+
+/// Reads the cells of one sheet. Returns false when it stopped after `room` bytes of text.
+priv fn binary_sheet(data: [u8], book: Book, links: Map<str, str>, room: u64, mut out: Sheet) -> bool {
+    let row: u64 = 0
+    let col: u64 = 0
+    let at: u64 = 0
+    while record(data, mut at) is .Some(r) {
+        let d = data[r.from..r.to]
+        if r.kind == ROW {
+            col = 0
+            row = docread.ole.u32_at(d, 0).to_u64() + 1
+            if (docread.ole.u16_at(d, 10) & 0x1000 != 0 || is_flat(docread.ole.u16_at(d, 8))) && row <= LAST_ROW { out.hidden_rows.push(row.to_u32()) }
+        } else if r.kind <= LAST_SHORT || r.kind == RICH_STRING {
+            let short = r.kind >= FIRST_SHORT && r.kind <= LAST_SHORT
+            col = if short { col + 1 } else { docread.ole.u32_at(d, 0).to_u64() + 1 }
+            let kind = if short { r.kind - FIRST_SHORT + BLANK } else { r.kind }
+            let rest = d[std.num.min(if short { 0 } else { 4 }, d.len)..]
+            if kind == BLANK || rest.len < 5 || row == 0 || row > LAST_ROW || col > LAST_COLUMN { continue }
+            binary_cell(kind, rest, row.to_u32(), col.to_u32(), book, mut out)
+            if out.size() > room { return false }
+        } else if r.kind == COLUMN {
+            if docread.ole.u16_at(d, 16) & 1 == 1 { out.hide_columns(docread.ole.u32_at(d, 0).to_u64() + 1, docread.ole.u32_at(d, 4).to_u64() + 1) }
+        } else if r.kind == MERGE {
+            if corners(d) is .Some(a) { out.merges.push(a) }
+        } else if r.kind == LINK {
+            let from: u64 = 16
+            if corners(d) is .Some(a) { out.link(a, links.lookup(wide_str(d, mut from)) ?? "") }
+        } else if r.kind == MARGINS {
+            let from: u64 = 2
+            for _ in 0..6 { out.add_margin(wide_str(d, mut from)) }
+        } else if r.kind == CONDITIONAL {
+            let i: u64 = 12
+            while i < d.len && out.painted.len() < MAX_PAINTED {
+                if corners(d[i..]) is .Some(a) { out.painted.push(a) }
+                i += 16
+            }
+        }
+    }
+    true
+}
+
+/// Adds a cell. `d` starts with its format, which its value follows.
+priv fn binary_cell(kind: u64, d: [u8], row: u32, col: u32, book: Book, mut out: Sheet) {
+    let style = (docread.ole.u32_at(d, 0) & 0xFF_FFFF).to_u64()
+    let from: u64 = if kind == RICH_STRING { 5 } else { 4 }
+    match kind {
+        RK => out.put_number(book, row, col, style, Decimal.of_rk(docread.ole.u32_at(d, 4))),
+        REAL | FORMULA_NUMBER => out.put_number(book, row, col, style, Decimal.of(f64_at(d, 4))),
+        SHARED => out.put_shared(book, row, col, style, docread.ole.u32_at(d, 4).to_u64()),
+        STRING | FORMULA_STRING | RICH_STRING => out.put_text(book, row, col, style, wide(d, mut from)),
+        BOOL | FORMULA_BOOL => out.put_plain(book, row, col, style, std.bytes.of_str(if d[4] == 0 { "FALSE" } else { "TRUE" })),
+        ERROR | FORMULA_ERROR => out.put_plain(book, row, col, style, std.bytes.of_str(error_name(d[4]))),
+        _ => {}
+    }
+}
+
+/// Finds where a table is.
+fn binary_table(data: [u8], mut out: Sheet) {
+    let at: u64 = 0
+    while record(data, mut at) is .Some(r) {
+        if r.kind == TABLE {
+            if corners(data[r.from..r.to]) is .Some(a) { out.painted.push(a) }
+            return
+        }
+    }
+}
+
+fn binary_comments(mut p: docread.opc.Package, path: str, threads: bool, mut out: Sheet) fails { docread.opc.Error } {
+    let .Some(data) = p.raw(path)? else { return }
+    let (row, col): (u64, u64) = (0, 0)
+    let at: u64 = 0
+    while record(data, mut at) is .Some(r) {
+        let d = data.view_of()[r.from..r.to]
+        if r.kind == COMMENT {
+            row = docread.ole.u32_at(d, 4).to_u64() + 1
+            col = docread.ole.u32_at(d, 12).to_u64() + 1
+        } else if r.kind == COMMENT_TEXT {
+            let from: u64 = 1
+            out.comment(row, col, std.bytes.Bytes.from_vec(wide(d, mut from)), threads)
+        }
+    }
+}

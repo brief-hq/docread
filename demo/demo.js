@@ -3,7 +3,7 @@ import { print, sheet } from './halftone.js';
 
 const REASONS = {
   faint: 'Same colour as its background', tiny: 'Too small to read', 'off-page': 'Outside the page', invisible: 'Drawn without ink',
-  covered: 'Something is drawn over it', marked: 'Marked as hidden in the file', shapeless: 'Characters with no shape',
+  covered: 'Something is drawn over it', deleted: 'Deleted, but still in the file', marked: 'Marked as hidden in the file', shapeless: 'Characters with no shape',
 };
 // Long files would slow the page down, not the reader.
 const SHOWN = 3000;
@@ -11,7 +11,11 @@ const $ = id => document.getElementById(id);
 const make = (tag, name, text) => { const e = document.createElement(tag); if (name) e.className = name; if (text) e.textContent = text; return e; };
 const svg = (tag, set) => { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const k in set) e.setAttribute(k, set[k]); return e; };
 
+const PARTS = {
+  xlsx: 'Sheets', xlsb: 'Sheets', xls: 'Sheets', ods: 'Sheets', csv: 'Sheet', pptx: 'Slides', ppt: 'Slides', odp: 'Slides', epub: 'Chapters', mail: 'Mail', html: 'Page',
+};
 let docread;
+let opened = 0;
 let last;
 let shown;
 let pages = [];
@@ -40,8 +44,8 @@ function link(box, places) {
 function drawPages(doc) {
   pages = [];
   const map = $('map');
-  map.replaceChildren(make('h2', 'label', doc.kind === 'xlsx' ? 'Sheets' : doc.kind === 'pptx' ? 'Slides' : 'Pages'));
-  if (!doc.pages.length) map.append(make('p', 'empty', 'Word files do not store where pages begin.'));
+  map.replaceChildren(make('h2', 'label', PARTS[doc.kind] ?? 'Pages'));
+  if (!doc.pages.length) map.append(make('p', 'empty', 'This kind of file does not store where pages begin.'));
   doc.pages.slice(0, 300).forEach((page, i) => {
     if (page.width) {
       const sheet = svg('svg', { class: 'page', viewBox: `0 0 ${page.width} ${page.height}` });
@@ -61,13 +65,45 @@ function drawPages(doc) {
   });
 }
 
+/** Bold, italic and struck out text, and links, which show their address but do not go there. */
+function inline(box, source) {
+  const open = [box];
+  const style = tag => {
+    if (open.at(-1).localName === tag) return open.pop();
+    const next = make(tag);
+    open.at(-1).append(next);
+    return open.push(next);
+  };
+  for (const [part] of source.matchAll(/\\[!-\/:-@[-`{-~]|\*+|~~|\[|\]\((?:<[^>]*>|[^)\s]*)\)|[^\\*~[\]]+|[^]/g)) {
+    const top = open.at(-1);
+    if (part[0] === '*') {
+      // `***` ends the inner style first.
+      for (let n = part.length; n;) {
+        const one = n === 1 || (n % 2 && open.at(-1).localName === 'i');
+        style(one ? 'i' : 'b');
+        n -= one ? 1 : 2;
+      }
+    } else if (part === '~~') {
+      style('s');
+    } else if (part === '[') {
+      style('u');
+    } else if (part.startsWith('](') && top.localName === 'u') {
+      top.title = part.slice(2, -1);
+      open.pop();
+    } else {
+      top.append(part.length > 1 && part[0] === '\\' ? part[1] : part);
+    }
+  }
+  return box;
+}
+
 function table(source) {
   const box = make('table');
   source.split('\n').forEach((line, n) => {
     if (n === 1) return;
     const row = make('tr');
     const cells = line.replace(/\\\|/g, '\u0001').split('|').slice(1, -1);
-    for (const c of cells) row.append(make(n ? 'td' : 'th', '', c.replace(/\u0001/g, '|').trim()));
+    for (const c of cells) row.append(inline(make(n ? 'td' : 'th'), c.replace(/\u0001/g, '|').trim()));
     box.append(row);
   });
   return box;
@@ -82,7 +118,11 @@ function drawText(doc) {
     const text = doc.markdown.slice(b.start, b.end);
     const box = make('div', `block ${b.type} l${b.level ?? 0}`);
     if (b.type === 'table') box.append(table(text));
-    else box.textContent = b.type === 'item' ? `${b.number ? b.number + '.' : '•'} ${text}` : text;
+    else if (b.type === 'code') box.textContent = text;
+    else {
+      if (b.type === 'item') box.append(`${b.number ? b.number + '.' : '•'} `);
+      inline(box, text);
+    }
     if (b.type === 'item') box.style.marginLeft = `${b.level * 22 - 8}px`;
     return link(box, () => doc.locate(b.start, b.end));
   });
@@ -103,29 +143,58 @@ function drawHidden(doc) {
   if (doc.hidden.length > 200) box.append(make('p', 'empty', `And ${doc.hidden.length - 200} more.`));
 }
 
-function open(bytes, name) {
-  const start = performance.now();
+function drawFiles(doc, bytes) {
+  if (!doc.attachments.length) return;
+  const box = $('hidden');
+  box.append(make('h2', 'label', 'Files inside this one'));
+  doc.attachments.slice(0, 200).forEach((file, i) => {
+    const button = make('button', 'inner', file.name || 'no name');
+    button.onclick = () => {
+      try { open(docread.attachment(bytes, i), file.name || 'no name'); } catch (error) { fail(file.name, error); }
+    };
+    box.append(button);
+  });
+}
+
+function fail(name, error) {
+  $('result').hidden = true;
+  $('status').className = 'bad';
+  $('status').textContent = `${name} could not be read. ${error.message}.`;
+}
+
+async function open(bytes, name) {
+  const turn = ++opened;
   try {
     last = [bytes, name];
-    const doc = docread.read(bytes, { guessHeadings: $('guess').checked });
+    const options = { guessHeadings: $('guess').checked, csv: /\.[ct]sv$/i.test(name) };
+    // Only the part for this file is fetched, and the tables for old Asian encodings only if characters are missing.
+    let reader = await load({ file: bytes });
+    let start = performance.now();
+    let doc = reader.read(bytes, options);
+    if (doc.unknownCharacters) {
+      reader = await load({ file: bytes, cjk: true });
+      start = performance.now();
+      doc = reader.read(bytes, options);
+    }
+    if (turn !== opened) return;
     const time = performance.now() - start;
+    docread = reader;
     shown = doc;
     drawPages(doc);
     drawText(doc);
     drawHidden(doc);
+    drawFiles(doc, bytes);
     $('text').scrollTop = 0;
     $('result').hidden = false;
     document.body.classList.add('opened');
     const facts = [name, `read in ${time < 10 ? time.toFixed(1) : Math.round(time)} ms`, `${doc.markdown.length.toLocaleString()} characters`];
     if (doc.hidden.length) facts.push(`${doc.hidden.length.toLocaleString()} hidden`);
     if (doc.scannedPages) facts.push(`${doc.scannedPages} scanned pages without text`);
-    if (doc.leftOut) facts.push('comments, page headers or embedded files left out');
+    if (doc.leftOut) facts.push('a part of the file was left out');
     $('status').className = '';
     $('status').textContent = facts.join(' · ');
   } catch (error) {
-    $('result').hidden = true;
-    $('status').className = 'bad';
-    $('status').textContent = `${name} could not be read. ${error.message}.`;
+    if (turn === opened) fail(name, error);
   }
 }
 
@@ -187,10 +256,4 @@ function draw(now) {
 print(art, sheet(art.width, art.height, 1.05));
 requestAnimationFrame(draw);
 
-try {
-  docread = await load(new URL('../js/docread-cjk.wasm', import.meta.url));
-  $('status').textContent = 'ready.';
-} catch (error) {
-  $('status').className = 'bad';
-  $('status').textContent = `The reader did not load. ${error.message}`;
-}
+$('status').textContent = 'ready.';

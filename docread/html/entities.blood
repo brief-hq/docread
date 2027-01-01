@@ -1,0 +1,79 @@
+/// Character references such as `&eacute;` and `&#8217;`.
+namespace docread.html
+
+/// Names that HTML also takes without the semicolon.
+priv const OLD_NAMES: str = " AElig:Æ AMP:& Aacute:Á Acirc:Â Agrave:À Aring:Å Atilde:Ã Auml:Ä COPY:© Ccedil:Ç ETH:Ð Eacute:É Ecirc:Ê Egrave:È Euml:Ë GT:> Iacute:Í Icirc:Î Igrave:Ì Iuml:Ï LT:< Ntilde:Ñ Oacute:Ó Ocirc:Ô Ograve:Ò Oslash:Ø Otilde:Õ Ouml:Ö QUOT:\" REG:® THORN:Þ Uacute:Ú Ucirc:Û Ugrave:Ù Uuml:Ü Yacute:Ý aacute:á acirc:â acute:´ aelig:æ agrave:à amp:& aring:å atilde:ã auml:ä brvbar:¦ ccedil:ç cedil:¸ cent:¢ copy:© curren:¤ deg:° divide:÷ eacute:é ecirc:ê egrave:è eth:ð euml:ë frac12:½ frac14:¼ frac34:¾ gt:> iacute:í icirc:î iexcl:¡ igrave:ì iquest:¿ iuml:ï laquo:« lt:< macr:¯ micro:µ middot:· nbsp:\u{a0} not:¬ ntilde:ñ oacute:ó ocirc:ô ograve:ò ordf:ª ordm:º oslash:ø otilde:õ ouml:ö para:¶ plusmn:± pound:£ quot:\" raquo:» reg:® sect:§ shy:\u{ad} sup1:¹ sup2:² sup3:³ szlig:ß thorn:þ times:× uacute:ú ucirc:û ugrave:ù uml:¨ uuml:ü yacute:ý yen:¥ yuml:ÿ "
+
+/// The names of HTML 4 and the more usual ones of HTML 5, about a quarter of all.
+priv const NAMES: str = " Abreve:Ă Alpha:Α Amacr:Ā Aogon:Ą ApplyFunction:\u{2061} Beta:Β Cacute:Ć Ccaron:Č Chi:Χ Copf:ℂ Cscr:𝒞 Dagger:‡ Dcaron:Ď Delta:Δ DoubleRightArrow:⇒ Dstrok:Đ ENG:Ŋ Ecaron:Ě Element:∈ Emacr:Ē Eogon:Ę Epsilon:Ε Eta:Η Fscr:ℱ Gamma:Γ Gbreve:Ğ Gcedil:Ģ Gt:≫ Hat:^ Hscr:ℋ Hstrok:Ħ IJlig:Ĳ Idot:İ Im:ℑ Imacr:Ī Integral:∫ InvisibleTimes:\u{2062} Iota:Ι Kappa:Κ Kcedil:Ķ Lacute:Ĺ Lambda:Λ Lang:⟪ Lcaron:Ľ Lcedil:Ļ LeftArrow:← Leftarrow:⇐ Leftrightarrow:⇔ Lscr:ℒ Lstrok:Ł Lt:≪ Mu:Μ Nacute:Ń Ncaron:Ň Ncedil:Ņ NewLine:\n NoBreak:\u{2060} Nopf:ℕ Nu:Ν OElig:Œ Odblac:Ő Omacr:Ō Omega:Ω Omicron:Ο Phi:Φ Pi:Π Popf:ℙ Prime:″ Psi:Ψ Qopf:ℚ Racute:Ŕ Rang:⟫ Rcaron:Ř Rcedil:Ŗ Re:ℜ Rho:Ρ RightArrow:→ Rightarrow:⇒ Ropf:ℝ Sacute:Ś Scaron:Š Scedil:Ş Sigma:Σ Square:□ TRADE:™ Tab:\t Tau:Τ Tcaron:Ť Tcedil:Ţ Theta:Θ Udblac:Ű Umacr:Ū Upsilon:Υ Uring:Ů Vdash:⊩ Xi:Ξ Yuml:Ÿ Zacute:Ź Zcaron:Ž Zdot:Ż ZeroWidthSpace:\u{200b} Zeta:Ζ Zopf:ℤ abreve:ă alefsym:ℵ alpha:α amacr:ā and:∧ ang:∠ angle:∠ angmsd:∡ aogon:ą apos:' approx:≈ ast:* asymp:≈ bdquo:„ beta:β bigcap:⋂ bigcirc:◯ bigcup:⋃ bigstar:★ blacksquare:▪ blacktriangleright:▸ blank:␣ block:█ bot:⊥ boxplus:⊞ breve:˘ bsol:\\ bull:• cacute:ć cap:∩ caron:ˇ ccaron:č check:✓ checkmark:✓ chi:χ cir:○ circ:ˆ clubs:♣ colon:: comma:, commat:@ compfn:∘ complexes:ℂ cong:≅ copysr:℗ crarr:↵ cross:✗ cup:∪ dArr:⇓ dagger:† darr:↓ dash:‐ dashv:⊣ dblac:˝ dcaron:ď delta:δ diams:♦ dollar:$$ dot:˙ downarrow:↓ dstrok:đ dtri:▿ ecaron:ě ell:ℓ emacr:ē empty:∅ emptyset:∅ emsp:\u{2003} emsp13:\u{2004} emsp14:\u{2005} eng:ŋ ensp:\u{2002} eogon:ę epsi:ε epsilon:ε epsiv:ϵ equals:= equiv:≡ eta:η euro:€ excl:! exist:∃ female:♀ ffilig:ﬃ fflig:ﬀ ffllig:ﬄ filig:ﬁ fjlig:fj flat:♭ fllig:ﬂ fnof:ƒ forall:∀ frac13:⅓ frac15:⅕ frac18:⅛ frac23:⅔ frac38:⅜ frac58:⅝ frac78:⅞ frasl:⁄ gamma:γ gbreve:ğ ge:≥ geq:≥ geqslant:⩾ ges:⩾ gg:≫ grave:` hArr:⇔ hairsp:\u{200a} half:½ harr:↔ hbar:ℏ hearts:♥ hellip:… horbar:― hslash:ℏ hstrok:ħ hyphen:‐ ijlig:ĳ imacr:ī image:ℑ imath:ı in:∈ incare:℅ infin:∞ infintie:⧝ inodot:ı int:∫ integers:ℤ iota:ι isin:∈ kappa:κ kcedil:ķ lArr:⇐ lacute:ĺ lambda:λ lang:⟨ langle:⟨ larr:← larrhk:↩ lbrace:{ lbrack:[ lcaron:ľ lcedil:ļ lceil:⌈ lcub:{ ldquo:“ le:≤ leftarrow:← leftrightarrow:↔ leq:≤ leqslant:⩽ les:⩽ lfloor:⌊ ll:≪ lowast:∗ lowbar:_ loz:◊ lozf:⧫ lpar:( lrm:\u{200e} lsaquo:‹ lsqb:[ lsquo:‘ lstrok:ł ltri:◃ male:♂ malt:✠ maltese:✠ map:↦ mapsto:↦ mdash:— midast:* minus:− mldr:… models:⊧ mp:∓ mu:μ nabla:∇ nacute:ń natural:♮ naturals:ℕ ncaron:ň ncedil:ņ ndash:– ne:≠ nearr:↗ nexist:∄ ni:∋ nldr:‥ notin:∉ npar:∦ nsub:⊄ nu:ν num:# numero:№ numsp:\u{2007} nwarr:↖ odblac:ő odot:⊙ oelig:œ ogon:˛ oint:∮ oline:‾ omacr:ō omega:ω omicron:ο ominus:⊖ oplus:⊕ or:∨ otimes:⊗ par:∥ parallel:∥ part:∂ percnt:% period:. permil:‰ perp:⊥ phi:φ phiv:ϕ phone:☎ pi:π piv:ϖ planck:ℏ plus:+ pm:± prime:′ primes:ℙ prod:∏ prop:∝ propto:∝ psi:ψ puncsp:\u{2008} quest:? rArr:⇒ racute:ŕ radic:√ rang:⟩ rangle:⟩ rarr:→ rarrhk:↪ rarrw:↝ rationals:ℚ rbrace:} rbrack:] rcaron:ř rcedil:ŗ rceil:⌉ rcub:} rdquo:” real:ℜ reals:ℝ rfloor:⌋ rho:ρ rightarrow:→ ring:˚ rlm:\u{200f} rpar:) rsaquo:› rsqb:] rsquo:’ rtri:▹ sacute:ś sbquo:‚ scaron:š scedil:ş sdot:⋅ searr:↘ semi:; setminus:∖ sharp:♯ sigma:σ sigmaf:ς sim:∼ smallsetminus:∖ sol:/ spades:♠ squ:□ square:□ squf:▪ star:☆ starf:★ straightepsilon:ϵ straightphi:ϕ sub:⊂ sube:⊆ subset:⊂ subseteq:⊆ sum:∑ sung:♪ sup:⊃ supe:⊇ supset:⊃ supseteq:⊇ swarr:↙ target:⌖ tau:τ tcaron:ť tcedil:ţ telrec:⌕ there4:∴ theta:θ thetasym:ϑ thetav:ϑ thinsp:\u{2009} tilde:˜ top:⊤ trade:™ triangle:▵ uArr:⇑ uarr:↑ udblac:ű umacr:ū uparrow:↑ upsih:ϒ upsilon:υ uring:ů utri:▵ varepsilon:ϵ varnothing:∅ varphi:ϕ varr:↕ vdash:⊢ vee:∨ vellip:⋮ verbar:| vert:| vprop:∝ wedge:∧ weierp:℘ xi:ξ zacute:ź zcaron:ž zdot:ż zeta:ζ zwj:\u{200d} zwnj:\u{200c} "
+
+/// What browsers make of `&#128;` to `&#159;`: the characters of Windows-1252.
+priv const C1: [u16; 32] = [
+    8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143,
+    144, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376,
+]
+
+/// The character that is meant by `v`: numbers from 128 to 159 are from Windows-1252 and not from Unicode.
+fn letter_of(v: u32) -> u32 { if v >= 128 && v < 160 { C1[(v - 128).to_u64()].to_u32() } else { v } }
+
+/// The character reference whose `&` is at `at`: appends what it stands for and returns its length, or returns 0.
+/// In an attribute, a name without a semicolon may be part of a web address.
+fn reference(d: [u8], at: u64, attribute: bool, mut out: Vec<u8>) -> u64 {
+    let i = at + 1
+    if i < d.len && d[i] == '#' { return number(d, at, mut out) }
+    while i < d.len && i - at < 32 && std.text.is_ascii_alnum(d[i]) { i += 1 }
+    if i == at + 1 { return 0 }
+    if i < d.len && d[i] == ';' {
+        if named(NAMES, d[at + 1..i], mut out) || named(OLD_NAMES, d[at + 1..i], mut out) { return i + 1 - at }
+    }
+    let to = std.num.min(i, at + 7)
+    while to > at + 2 {
+        let more = to < d.len && (std.text.is_ascii_alnum(d[to]) || d[to] == '=')
+        if !(attribute && more) && named(OLD_NAMES, d[at + 1..to], mut out) { return to - at }
+        to -= 1
+    }
+    0
+}
+
+priv fn named(list: [u8], name: [u8], mut out: Vec<u8>) -> bool {
+    let key: Vec<u8> = [' ']
+    key.push_bytes(name)
+    key.push(':')
+    let i = std.bytes.find(list, 0, list.len, key) + key.len()
+    if i >= list.len { return false }
+    out.push_bytes(list[i..std.bytes.find_byte(list, i + 1, list.len, ' ')])
+    true
+}
+
+priv fn number(d: [u8], at: u64, mut out: Vec<u8>) -> u64 {
+    let i = at + 2
+    let hex = i < d.len && (d[i] | 32) == 'x'
+    if hex { i += 1 }
+    let first = i
+    let v: u32 = 0
+    while i < d.len && (if hex { std.text.is_ascii_hexdigit(d[i]) } else { std.text.is_ascii_digit(d[i]) }) {
+        let c = d[i]
+        let digit = if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 }
+        v = std.num.min(v * (if hex { 16 } else { 10 }) + digit.to_u32(), 0x11_0000)
+        i += 1
+    }
+    if i == first { return 0 }
+    v = letter_of(v)
+    if v == 0 || v > 0x10_FFFF || v >= 0xD800 && v < 0xE000 { v = 0xFFFD }
+    let _ = out.push_scalar(v)
+    if i < d.len && d[i] == ';' { i += 1 }
+    i - at
+}
+
+/// Appends `d` with its character references resolved.
+pub fn decode(d: [u8], attribute: bool, mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < d.len {
+        let j = std.bytes.find_byte(d, i, d.len, '&')
+        out.push_bytes(d[i..j])
+        if j == d.len { return }
+        let n = reference(d, j, attribute, mut out)
+        if n == 0 { out.push('&') }
+        i = j + std.num.max(n, 1)
+    }
+}

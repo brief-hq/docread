@@ -1,0 +1,104 @@
+/// The records that an Excel 97-2003 workbook is made of, and the strings in them.
+namespace docread.xls
+
+const CONTINUE: u32 = 0x3C
+
+/// A record: its type, and where its content starts and ends.
+@derive(Copy)
+struct Record { kind: u32, from: u64, to: u64 }
+
+/// The record at `at`, which moves past it, or `.None` at the end. What is cut off is read as far as it goes.
+fn record(d: [u8], mut at: u64) -> Option<Record> {
+    if at >= d.len || d.len - at < 4 { return .None }
+    let from = at + 4
+    let to = std.num.min(from + docread.ole.u16_at(d, at + 2).to_u64(), d.len)
+    let kind = docread.ole.u16_at(d, at)
+    at = to
+    .Some(Record { kind, from, to })
+}
+
+/// Whether the record starts a sheet, a chart or the part before the sheets.
+fn Record.opens(r: Record) -> bool { match r.kind { 0x009 | 0x209 | 0x409 | 0x809 => true, _ => false } }
+
+/// A place in the content of a record. It goes on in the CONTINUE records that follow, as a record holds 8224 bytes.
+struct Run { at: u64, end: u64 }
+
+fn Record.run(r: Record) -> Run { Run { at: r.from, end: r.to } }
+
+/// Moves to the next piece when this one is used up. False when there is none.
+fn Run.more(mut r: Run, d: [u8]) -> bool {
+    while r.at >= r.end {
+        let next = r.end
+        let .Some(c) = record(d, mut next) else { return false }
+        if c.kind != CONTINUE { return false }
+        r.at = c.from
+        r.end = c.to
+    }
+    true
+}
+
+/// A number of `size` bytes, low byte first.
+fn Run.number(mut r: Run, d: [u8], size: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..size {
+        if !r.more(d) { break }
+        v = v | d[r.at].to_u64() << (i * 8)
+        r.at += 1
+    }
+    v
+}
+
+fn Run.skip(mut r: Run, d: [u8], count: u64) {
+    let left = count
+    while left > 0 && r.more(d) {
+        let n = std.num.min(left, r.end - r.at)
+        r.at += n
+        left -= n
+    }
+}
+
+/// Adds `count` characters. Those of a piece are all one byte or all two bytes wide, and each new piece says so again.
+fn Run.characters(mut r: Run, d: [u8], count: u64, wide: bool, mut out: Vec<u8>) {
+    let left = count
+    let two = wide
+    while left > 0 {
+        if r.at >= r.end {
+            if !r.more(d) { return }
+            two = d[r.at] & 1 == 1
+            r.at += 1
+            continue
+        }
+        let n = std.num.min(left, if two { (r.end - r.at) / 2 } else { r.end - r.at })
+        if n == 0 {
+            r.at = r.end
+        } else if two {
+            docread.ole.push_utf16(d[r.at..r.at + n * 2], mut out)
+            r.at += n * 2
+        } else {
+            for c in d[r.at..r.at + n] { if c < 128 { out.push(c) } else { let _ = out.push_scalar(c.to_u32()) } }
+            r.at += n
+        }
+        left -= n
+    }
+}
+
+/// Adds the string at `r`, whose length takes `size` bytes. Before Excel 97 strings were bytes in the code page `page`.
+fn Run.string(mut r: Run, d: [u8], size: u64, page: Option<docread.codepage.Page>, mut out: Vec<u8>) {
+    let n = r.number(d, size)
+    if page is .Some(p) {
+        let raw: Vec<u8> = []
+        while raw.len() < n && r.more(d) {
+            let m = std.num.min(n - raw.len(), r.end - r.at)
+            raw.push_bytes(d[r.at..r.at + m])
+            r.at += m
+        }
+        p.decode(raw, mut out)
+        return
+    }
+    let flags = r.number(d, 1)
+    let runs = if flags & 8 != 0 { r.number(d, 2) } else { 0 }
+    let extra = if flags & 4 != 0 { r.number(d, 4) } else { 0 }
+    r.characters(d, n, flags & 1 == 1, mut out)
+    // Fonts of parts of the string, and how to pronounce it.
+    r.skip(d, runs * 4 + extra)
+}

@@ -33,7 +33,7 @@ priv fn why_hidden(content: str) -> str {
     if d.text != "In view\n" { return "text: ${d.text}" }
     let out: Vec<u8> = []
     for h in d.hidden {
-        out.push_str(match h.why { .Faint => "faint", .Tiny => "tiny", .OffPage => "off", .Invisible => "invisible", .Covered => "covered", .Marked => "marked", .Shapeless => "shapeless" })
+        out.push_str(match h.why { .Faint => "faint", .Tiny => "tiny", .OffPage => "off", .Invisible => "invisible", .Covered => "covered", .Marked => "marked", .Deleted => "deleted", .Shapeless => "shapeless" })
         out.push_str(": ${h.text}. ")
     }
     std.text.from_utf8_lossy(out)
@@ -57,12 +57,26 @@ test "large type that heads nothing is not a heading" {
     for b in seen_with(sheet(s, "", ""), Limits { guess_headings: true }).blocks { assert b.kind is .Paragraph }
 }
 
+test "authors and addresses in bold are not headings" {
+    let body = "This line of text is long enough to fill the page from side to side"
+    let s = "${put("B", 20, 20, 370, "The title")}"
+    let y = 345
+    for line in ["First part", "ANNA B. SMITH1, CARL DOE2, EVA POE", "www.example.org", "Second part"] {
+        s = "$s${put("B", 14, 20, y, line)}${put("F", 10, 20, y - 18, body)}${put("F", 10, 20, y - 30, body)}"
+        y -= 70
+    }
+    let heads: Vec<str> = []
+    let d = seen_with(sheet(s, "", ""), Limits { guess_headings: true })
+    for b in d.blocks { if b.kind is .Heading(_) { heads.push(d.text[b.from..b.to].clone()) } }
+    assert heads == ["The title", "First part", "Second part"]
+}
+
 test "unless asked to guess, only tags and bookmarks make headings" {
     let s = "${put("B", 14, 20, 370, "In the bookmarks")}${put("F", 10, 20, 352, "Some text under the first of them.")}${put("B", 14, 20, 320, "Not in them")}${put("F", 10, 20, 302, "Some text under the second of them.")}"
     let marks = "7 0 obj <</Type/Outlines/First 8 0 R/Last 8 0 R/Count 1>> endobj
 8 0 obj <</Title(In the bookmarks)/Parent 7 0 R/Dest[3 0 R/Fit]>> endobj"
     let d = seen(sheet(s, "/Outlines 7 0 R", marks))
-    assert d.text == "# In the bookmarks\n\nSome text under the first of them.\n\nNot in them\n\nSome text under the second of them.\n"
+    assert d.text == "# In the bookmarks\n\nSome text under the first of them.\n\n**Not in them**\n\nSome text under the second of them.\n"
 }
 
 test "a table with ruled lines" {
@@ -72,6 +86,87 @@ test "a table with ruled lines" {
     assert d.text == "| Year | Sales \\| net |\n| --- | --- |\n| 2025 | 7 |\n"
     let last = d.spots[d.spots.len() - 1]
     assert d.text[last.from..last.to] == "7" && last.place.row == 2 && last.place.col == 2
+}
+
+test "sorting leaves equal keys in order" {
+    assert ascending([2.0, 1.0, 2.0, -1.0, 1.0]) == [3, 1, 4, 0, 2]
+}
+
+test "a narrow gap is a column where it runs down through the rows" {
+    let s = "BT 20 300 Td /F 10 Tf (bad  ) Tj /B 10 Tf (six) Tj /F 10 Tf (  7) Tj ET ${put("F", 10, 20, 288, "dab  34  8")}${put("F", 10, 20, 276, "abd  56  9")}${put("F", 10, 20, 264, "bda  78  6")}${put("F", 10, 20, 252, "cab  90  5")}"
+    assert seen(sheet(s, "", "")).text == "| bad | **six** | 7 |\n| --- | --- | --- |\n| dab | 34 | 8 |\n| abd | 56 | 9 |\n| bda | 78 | 6 |\n| cab | 90 | 5 |\n"
+}
+
+test "a piece that reaches over two columns does not make them one" {
+    let s = put("F", 10, 20, 320, "Ten rows of a table and then no more")
+    let want = ""
+    for y in 0..10u32 {
+        s = "$s${put("F", 10, 20, 290 - y * 12, "a$y")}${put("F", 10, 100, 290 - y * 12, if y == 4 { "reaches over the gap" } else { "b$y" })}${if y == 4 { "" } else { put("F", 10, 150, 290 - y * 12, "c$y") }}${put("F", 10, 300, 290 - y * 12, "d$y")}"
+        want = "$want| a$y | ${if y == 4 { "reaches over the gap |" } else { "b$y | c$y" }} | d$y |\n${if y == 0 { "| --- | --- | --- | --- |\n" } else { "" }}"
+    }
+    assert seen(sheet(s, "", "")).text == "Ten rows of a table and then no more\n\n$want"
+}
+
+test "cells that wrap are one cell each, drawn from the top or by rows" {
+    let cells = ""
+    let rows = ""
+    for r in 0..3u32 {
+        let y = 300 - r * 40
+        cells = "$cells${put("F", 10, 20, y, "left$r")}${put("F", 10, 120, y + 6, "upper$r")}${put("F", 10, 120, y - 6, "lower$r")}${put("F", 10, 220, y, "right$r")}"
+        rows = "$rows${put("F", 10, 20, y, "left$r")}${put("F", 10, 120, y, "upper$r")}${put("F", 10, 220, y, "right$r")}${put("F", 10, 120, y - 12, "lower$r")}"
+    }
+    let want = "| left0 | upper0 lower0 | right0 |\n| --- | --- | --- |\n| left1 | upper1 lower1 | right1 |\n| left2 | upper2 lower2 | right2 |\n"
+    assert seen(sheet(cells, "", "")).text == want
+    assert seen(sheet(rows, "", "")).text == want
+}
+
+test "columns are read from left to right" {
+    let right = ""
+    let left = ""
+    for i in 0..12u32 {
+        right = "$right${put("F", 10, 220, 300 - i * 12, "and right $i goes on with words")}"
+        left = "$left${put("F", 10, 20, 300 - i * 12, "and left $i goes on with words")}"
+    }
+    let text = seen(sheet("$right$left", "", "")).text
+    assert text.starts_with("and left 0 goes on with words and left 1 goes") && text.contains("and right 11 goes")
+}
+
+test "the numbers of lines are left out" {
+    let s = ""
+    for i in 0..12u32 { s = "$s${put("F", 6, 5, 300 - i * 12, "${i + 21}")}${put("F", 10, 20, 300 - i * 12, "and line $i goes on with words")}" }
+    let d = seen(sheet(s, "", ""))
+    assert d.text.starts_with("and line 0 goes on with words and line 1 goes")
+    assert d.running.len() == 12 && d.running[0].text == "21"
+}
+
+test "numbers at the top of a page may be a table, and text on its side in the margin is not read with the rest" {
+    let s = "BT /F 8 Tf 0 1 -1 0 20 100 Tm (Downloaded today) Tj ET "
+    for i in 0..13u32 { s = "$s${put("F", 10, 60, 380 - i * 12, "Row $i")}${put("F", 10, 200, 380 - i * 12, "4$i")}${put("F", 10, 300, 380 - i * 12, "5$i")}" }
+    let d = seen(sheet(s, "", ""))
+    assert d.text.starts_with("| Row 0 | 40 | 50 |\n")
+    assert d.running.len() == 1 && d.running[0].text == "Downloaded today"
+}
+
+test "styles and columns hold where a hyphen goes and where letters overlap" {
+    // The word goes on with a letter of two bytes, and another style starts after it.
+    let plain = "Some text that is longer than what is styled in this paragraph, so that bold stands out and"
+    let s = "${put("F", 10, 20, 300, plain)}BT /F 10 Tf 20 288 Td (this is ) Tj /B 10 Tf (one para-) Tj ET BT /F 10 Tf 20 276 Td (\\371graph) Tj /B 10 Tf ( in two) Tj ET"
+    assert seen(sheet(s, "", "")).text == "$plain this is **one para**\u{F8}graph **in two**\n"
+    // Spacing of less than nothing makes each piece end before it starts.
+    let t = "-20 Tc "
+    for y in 0..4u32 { t = "$t${put("F", 10, 120, 300 - y * 12, "abcd")}${put("F", 10, 220, 300 - y * 12, "efgh")}${put("F", 10, 320, 300 - y * 12, "ijkl")}" }
+    assert seen(sheet(t, "", "")).text.starts_with("| abcd | efgh | ijkl |\n")
+}
+
+test "bold, italic and links" {
+    let plain = "Some text that is longer than what is styled in this paragraph, so that bold stands out."
+    let s = "${put("F", 10, 20, 300, plain)}BT /F 10 Tf 20 288 Td (See ) Tj /B 10 Tf (both words) Tj /F 10 Tf ( at our site or) Tj /B 10 Tf ( x) Tj ET "
+    let link = "<</Subtype/Link/Rect[RECT 298]/A<</S/URI/URI(https://a.example/)>>>>"
+    // "site" starts 104 points in. The first link lies below the second. The others would run a script and a program.
+    let more = "${link.replace("RECT", "92 286 200").replace("a.example", "below.example")} ${link.replace("RECT", "121 286 143")} <</Subtype/Link/Rect[20 286 36 298]/A<</S/JavaScript/JS(go\\(\\))>>>> <</Subtype/Link/Rect[20 286 36 298]/A<</S/Launch/F(cmd.exe)/URI(https://a.example/run)>>>> <</Subtype/Screen/Rect[20 286 36 298]/A<</S/URI/URI(https://a.example/film)>>>>"
+    let src = sheet(s, "", "").replace("/StructParents 0", "/Annots[$more]")
+    let text = seen(src).text
+    assert text == "$plain See **both words** [at our](https://below.example/) [site](https://a.example/) or x\n"
 }
 
 test "text that nobody sees is kept apart, with the reason" {
@@ -97,6 +192,92 @@ test "text that only might be hidden stays" {
     }
 }
 
+/// A page with two layers, of which 8 is off and 9 is on, and more things to paint with.
+priv fn dressed(content: str, usual: str) -> docread.model.Document {
+    let spaces = "/ColorSpace<</Spot[/Separation/Ink/DeviceGray<<>>]/Lab[/Lab<<>>]/List[/Indexed/DeviceRGB 1<000000FFFFFF>]>>"
+    let more = "/ExtGState<</Thin<</ca .1>>/Half<</ca .5>>>>/Shading<</All 11 0 R/Some<</ShadingType 2>>>>/Pattern<</All<</Shading 11 0 R>>>>/XObject<</Pic 12 0 R/Mask 13 0 R>>"
+    let src = sheet("${put("F", 10, 20, 300, "In view")}$content", "/OCProperties<</OCGs[8 0 R 9 0 R]/D<<$usual>>>>", "8 0 obj <</Type/OCG>> endobj
+9 0 obj <</Type/OCG>> endobj
+10 0 obj <</Type/OCMD/OCGs[8 0 R]>> endobj
+11 0 obj <</ShadingType 2/Extend[true true]>> endobj
+12 0 obj <</Subtype/Image/Length 1>> stream
+x
+endstream endobj
+13 0 obj <</Subtype/Image/ImageMask true/Length 1>> stream
+x
+endstream endobj")
+    seen(src.replace("/Resources<<", "/Resources<</Properties<</Off 8 0 R/On 9 0 R/Group 10 0 R>>$spaces$more"))
+}
+
+test "less common ways to keep text out of sight" {
+    let text = put("F", 10, 20, 200, "secret")
+    let all = ["/Spot cs 0 scn $text", "/Lab cs 99 0 0 sc $text", "/List cs 1 sc $text", "1 Tr 1 G $text", "2 Tr 1 g 1 G $text",
+        // Each of two hidden lines in one place does not save the other.
+        "1 g $text ${put("F", 10, 20, 201, "a secret")}",
+        "0 G 30 w 10 205 m 200 205 l S $text", "$text 0 G 30 w 10 205 m 200 205 l S",
+        "$text q 200 0 0 30 10 190 cm /Pic Do Q", "$text q 200 0 0 30 10 190 cm BI /W 1 /H 1 ID x EI Q",
+        "$text q 10 190 100 30 re W n /All sh Q", "$text /Pattern cs /All scn 10 190 100 30 re f",
+        "q 300 300 20 20 re W n $text Q", "q 0 0 0 0 re W n $text Q",
+        "/Thin gs $text", "50 Tz .01 0 0 1 20 0 cm $text", put("F", 1, 20, 200, "secret"),
+        "/OC /Off BDC $text EMC", "/OC /Group BDC $text EMC"]
+    for s in all {
+        let d = dressed(s, "/OFF[8 0 R]")
+        std.test.assert_eq(s, d.text, "In view\n")
+        assert d.hidden.len() > 0 && d.hidden[0].text.contains("secret")
+    }
+    assert dressed("/OC /On BDC $text EMC", "/BaseState/OFF").hidden[0].why is .Marked
+    assert dressed("/OC /On BDC $text EMC", "/BaseState/OFF/ON[9 0 R]").hidden.len() == 0
+}
+
+test "text in view under, over and through what is painted" {
+    let text = put("F", 10, 20, 200, "secret")
+    let all = ["0 G 30 w 10 205 m 200 205 l S 1 g $text",
+        "0 g 0 150 m 0 260 150 260 150 150 c h f 1 g $text",
+        "$text /OC /Off BDC 10 190 100 30 re f q 200 0 0 30 10 190 cm /Pic Do Q EMC",
+        "$text q 200 0 0 30 10 190 cm /Mask Do Q", "$text /Half gs 10 190 100 30 re f", "$text q 10 190 100 30 re W n /Some sh Q",
+        // A box on its corner leaves room beside it.
+        "$text q .7 .7 -.7 .7 90 170 cm 0 0 80 80 re f Q",
+        // The letters are a hole that the box is seen through.
+        "q BT 7 Tr /F 10 Tf 20 200 Td (secret) Tj ET 0 0 400 400 re f Q",
+        // Under the scan of a whole page.
+        "$text q 400 0 0 400 0 0 cm /Pic Do Q",
+        // Small only because the drawing is.
+        "q .1 0 0 .1 20 200 cm ${put("F", 15, 0, 0, "secret")} Q",
+        // One slice of text that is painted in slices.
+        "q 20 190 .3 30 re W n $text Q",
+        // A thick line that only crosses the word.
+        "0 G 4 w 35 190 m 35 220 l S 0 g $text"]
+    for s in all {
+        let d = dressed(s, "/OFF[8 0 R]")
+        std.test.assert_eq(s, d.text, "In view\n\nsecret\n")
+        assert d.hidden.len() == 0
+    }
+}
+
+test "a busy page is checked to its end, or says that it was not" {
+    let out: Vec<u8> = []
+    out.push_str(".9 1 1 rg ")
+    for _ in 0..5_000 { out.push_str("0 0 400 400 re f ") }
+    out.push_str("0 g ")
+    for i in 0..5_000u32 { out.push_str(put("F", 8, 20 + i % 12 * 30, 20 + i / 12 % 30 * 12, "w")) }
+    out.push_str(".9 1 1 rg ${put("F", 12, 20, 390, "secret")}")
+    let busy = std.text.from_utf8_lossy(out)
+    let d = seen(sheet(busy, "", ""))
+    assert d.hidden.len() == 1 && d.hidden[0].text == "secret"
+    let many = ""
+    for _ in 0..200 { many = "$many 0 0 400 400 re f" }
+    let all: Vec<u8> = []
+    for _ in 0..101 { all.push_str(many) }
+    let r = try read(sheet(std.text.from_utf8_lossy(all), "", ""), Limits {})
+    assert r is .Ok(x) && x.warnings.len() == 1 && x.warnings[0] is .Truncated
+}
+
+test "a page may say that its units are larger" {
+    let d = seen(sheet(put("F", 1, 20, 300, "Large"), "", "").replace("/StructParents 0", "/UserUnit 10"))
+    assert d.text == "Large\n" && d.hidden.len() == 0
+    assert d.parts[0].width == 4_000.0 && d.blocks[0].place.x0 > 199.0 && d.blocks[0].place.x0 < 201.0
+}
+
 test "the file's own structure wins over the look of the page" {
     let s = "/P <</MCID 1>> BDC ${put("B", 18, 20, 370, "Drawn first, but the file says to read it second, as plain text")} EMC /H1 <</MCID 0>> BDC ${put("F", 10, 20, 300, "A heading in small type")} EMC"
     let tree = "7 0 obj <</Type/StructTreeRoot/K[8 0 R 9 0 R]>> endobj
@@ -116,5 +297,22 @@ test "a turned page has its places as it is shown" {
         let p = d.blocks[0].place
         assert p.x0 < x && p.x1 > x && p.y0 < y && p.y1 > y
         assert (p.x1 - p.x0 > p.y1 - p.y0) == (turn == 0 || turn == 180)
+    }
+}
+
+/// Traps if the work grows with the square of the page: 2,000 rows take 83 million steps, and 4,000 take 163 million.
+@budget(max_steps: 120_000_000)
+priv fn bounded_seen(src: str) -> docread.model.Document { seen(src) }
+
+test "pages made to look like endless tables come to an end" {
+    // Two gaps in the same place on every row, and rows that never end.
+    let twice = ""
+    let row = ""
+    for i in 0..2_000u32 {
+        twice = "$twice${put("F", 4, 10, 9000 - i * 2, "ab  cd")}${put("F", 4, 10, 9000 - i * 2, "ba  dc")}"
+        row = "$row${put("F", 2, 10 + i * 4, 500, "a")}"
+    }
+    for s in [twice, row] {
+        assert bounded_seen(sheet(s, "", "").replace("[0 0 400 400]", "[0 0 9999 9999]")).text.len() > 2_000
     }
 }

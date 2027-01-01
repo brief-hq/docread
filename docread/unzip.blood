@@ -1,0 +1,267 @@
+/// The ZIP container that Office, OpenDocument and EPUB files share. Nothing is copied or unpacked before it is asked for.
+///
+/// The list at the end of the file decides what is in it. If that list is broken, the headers in front of each
+/// entry do. What the two say must agree:
+/// - An entry whose own header has another name or method than the list says is not read.
+/// - An entry that starts before the one in front of it ends is not read.
+/// - Of two entries with the same name, the last in the list counts, as in most programs. Of two that differ in case,
+///   the one that is asked for.
+/// Each of these, a wrong checksum and a broken list set `damaged`.
+namespace docread.unzip
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No entry could be found.
+    NotZip
+    TooManyEntries
+    /// The entry needs a password.
+    Encrypted
+    /// Nothing of the entry can be read.
+    Unreadable
+    TooLarge
+}
+
+pub struct Entry {
+    pub path: str
+    /// What the file claims. Never trusted.
+    pub size: u64
+    packed: u64
+    method: u16
+    flags: u16
+    crc: u32
+    /// Where its own header is.
+    at: u64
+    /// It starts inside another one.
+    inside: bool
+}
+
+pub struct File {
+    data: [u8]
+    /// In the order of the list.
+    pub entries: Vec<Entry>
+    by_path: Map<str, u64>
+    /// Something was wrong, so what was read may not be all of it.
+    pub damaged: bool
+    /// Bytes that may still be unpacked to find how much of bad entries is good.
+    repairs: u64
+}
+
+const REPAIRS: u64 = 134_217_728
+
+@overflow(wrap)
+priv fn u16_at(d: [u8], at: u64) -> u64 { d[at].to_u64() | d[at + 1].to_u64() << 8 }
+
+priv fn u32_at(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+
+/// Whether `d` has `n` bytes at `at` that start with the signature `PK` and `kind`.
+priv fn is_at(d: [u8], at: u64, kind: [u8; 2], n: u64) -> bool {
+    at <= d.len && d.len - at >= n && d[at] == 'P' && d[at + 1] == 'K' && d[at + 2] == kind[0] && d[at + 3] == kind[1]
+}
+
+const LOCAL: [u8; 2] = [3, 4]
+const CENTRAL: [u8; 2] = [1, 2]
+const LAST: [u8; 2] = [5, 6]
+const LAST_64: [u8; 2] = [6, 6]
+const LOCATOR_64: [u8; 2] = [6, 7]
+
+pub fn File.open(data: [u8], max_entries: u64) -> File fails { Error } {
+    let f = File { data, entries: [], by_path: Map.new(), damaged: false, repairs: REPAIRS }
+    let whole = false
+    if directory(data) is .Some(dir) {
+        if dir.1 > max_entries { fail .TooManyEntries }
+        whole = list(data, dir.0, dir.1, mut f.entries)
+    }
+    if !whole {
+        f.damaged = true
+        f.entries.clear()
+        walk(data, max_entries, mut f.entries)?
+    }
+    if f.entries.is_empty() { fail .NotZip }
+    f.find_overlaps()
+    for i in 0..f.entries.len() {
+        if f.by_path.contains(f.entries[i].path) { f.damaged = true }
+        f.by_path.insert(f.entries[i].path.clone(), i)
+    }
+    for i in 0..f.entries.len() {
+        let low = std.text.ascii_lower_str(f.entries[i].path)
+        if low == f.entries[i].path { continue }
+        if f.by_path.contains(low) { f.damaged = true } else { f.by_path.insert(low, i) }
+    }
+    f
+}
+
+/// Where the list of entries starts, and how many there are.
+priv fn directory(d: [u8]) -> Option<(u64, u64)> {
+    if d.len < 22 { return .None }
+    let at = d.len - 22
+    let stop = if at > 65_535 { at - 65_535 } else { 0 }
+    loop {
+        // A comment may follow, and a few stray bytes, such as a line break, are common in files from the web.
+        if is_at(d, at, LAST, 22) {
+            let end = at + 22 + u16_at(d, at + 20)
+            if end <= d.len && d.len - end <= 16 { break }
+        }
+        if at == stop { return .None }
+        at -= 1
+    }
+    let count = u16_at(d, at + 10)
+    let start = u32_at(d, at + 16)
+    if (count == 0xFFFF || start == 0xFFFF_FFFF) && at >= 20 && is_at(d, at - 20, LOCATOR_64, 20) {
+        let big = std.bytes.load_u64_le(d, at - 12)
+        if is_at(d, big, LAST_64, 56) { return .Some((std.bytes.load_u64_le(d, big + 48), std.bytes.load_u64_le(d, big + 32))) }
+    }
+    .Some((start, count))
+}
+
+/// Reads the list. False if it is not what it should be.
+priv fn list(d: [u8], start: u64, count: u64, mut entries: Vec<Entry>) -> bool {
+    let at = start
+    for _ in 0..count {
+        if !is_at(d, at, CENTRAL, 46) { return false }
+        let name_end = at + 46 + u16_at(d, at + 28)
+        let extra_end = name_end + u16_at(d, at + 30)
+        let next = extra_end + u16_at(d, at + 32)
+        if next > d.len { return false }
+        let e = Entry {
+            path: clean(d[at + 46..name_end]), size: u32_at(d, at + 24), packed: u32_at(d, at + 20), method: u16_at(d, at + 10).to_u16(),
+            flags: u16_at(d, at + 8).to_u16(), crc: u32_at(d, at + 16).to_u32(), at: u32_at(d, at + 42), inside: false,
+        }
+        // In large files the real numbers are in an extra field.
+        let x = name_end
+        while x + 4 <= extra_end {
+            let end = std.num.min(x + 4 + u16_at(d, x + 2), extra_end)
+            if u16_at(d, x) == 1 {
+                let v = x + 4
+                if e.size == 0xFFFF_FFFF && v + 8 <= end { e.size = std.bytes.load_u64_le(d, v); v += 8 }
+                if e.packed == 0xFFFF_FFFF && v + 8 <= end { e.packed = std.bytes.load_u64_le(d, v); v += 8 }
+                if e.at == 0xFFFF_FFFF && v + 8 <= end { e.at = std.bytes.load_u64_le(d, v) }
+            }
+            x = end
+        }
+        entries.push(e)
+        at = next
+    }
+    count > 0
+}
+
+/// Some programs write Windows paths.
+priv fn clean(name: [u8]) -> str { std.text.from_utf8_lossy(name).replace("\\", "/") }
+
+/// Finds entries by their own headers, from the start of the file to its end.
+priv fn walk(d: [u8], max_entries: u64, mut entries: Vec<Entry>) fails { Error } {
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(d, std.num.min(at, d.len), d.len, b"PK\x03\x04")
+        if !is_at(d, at, LOCAL, 30) { break }
+        let name_end = at + 30 + u16_at(d, at + 26)
+        let start = name_end + u16_at(d, at + 28)
+        if start > d.len || name_end == at + 30 {
+            at += 4
+            continue
+        }
+        if entries.len() >= max_entries { fail .TooManyEntries }
+        let e = Entry {
+            path: clean(d[at + 30..name_end]), size: u32_at(d, at + 22), packed: u32_at(d, at + 18), method: u16_at(d, at + 8).to_u16(),
+            flags: u16_at(d, at + 6).to_u16(), crc: u32_at(d, at + 14).to_u32(), at, inside: false,
+        }
+        if e.flags & 8 != 0 && e.packed == 0 || e.packed > d.len - start {
+            // The size comes after the data or is wrong: the data may go on to the next entry.
+            let next = std.bytes.find(d, start, d.len, b"PK\x03\x04")
+            e.packed = std.bytes.find(d, start, next, b"PK\x01\x02") - start
+            e.size = std.u64.MAX
+        }
+        at = start + e.packed
+        entries.push(e)
+    }
+}
+
+/// Where the data of an entry starts, if its own header agrees with the list.
+priv fn start_of(d: [u8], e: Entry) -> Option<u64> {
+    if !is_at(d, e.at, LOCAL, 30) { return .None }
+    let name_end = e.at + 30 + u16_at(d, e.at + 26)
+    let start = name_end + u16_at(d, e.at + 28)
+    if start > d.len || u16_at(d, e.at + 8) != e.method.to_u64() || clean(d[e.at + 30..name_end]) != e.path { return .None }
+    .Some(start)
+}
+
+priv fn File.find_overlaps(mut f: File) {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..f.entries.len() { order.push((f.entries[i].at, i)) }
+    std.sort.sort_by_key(mut order) { x => x.0 }
+    let end: u64 = 0
+    for x in order {
+        if x.0 < end {
+            f.entries[x.1].inside = true
+            f.damaged = true
+            continue
+        }
+        // Headers that disagree are found when the entry is read.
+        let start = std.num.min(start_of(f.data, f.entries[x.1]) ?? x.0, f.data.len)
+        end = start + std.num.min(f.entries[x.1].packed, f.data.len - start)
+    }
+}
+
+/// The entry with this path, or else one that differs only in ASCII case.
+pub fn File.find(f: File, path: str) -> Option<u64> {
+    if f.by_path.lookup(path) is .Some(i) { return .Some(i) }
+    f.by_path.lookup(std.text.ascii_lower_str(path))
+}
+
+/// Unpacks entry `i`, which may come to `max` bytes at most. What can be saved of a bad entry is returned.
+pub fn File.read(mut f: File, i: u64, max: u64) -> Vec<u8> fails { Error } { unpack(f.data, f.entries[i], max, mut f.repairs, mut f.damaged)? }
+
+priv fn unpack(d: [u8], e: Entry, max: u64, mut repairs: u64, mut damaged: bool) -> Vec<u8> fails { Error } {
+    if e.flags & 1 != 0 { fail .Encrypted }
+    let found = if e.inside || e.method != 0 && e.method != 8 { Option<u64>.None } else { start_of(d, e) }
+    let .Some(start) = found else {
+        damaged = true
+        fail .Unreadable
+    }
+    let raw = d[start..start + std.num.min(e.packed, d.len - start)]
+    let out: Vec<u8> = []
+    let whole = raw.len == e.packed
+    if e.method == 0 {
+        if raw.len > max { fail .TooLarge }
+        out.push_bytes(raw)
+    } else {
+        // Room for the size that is claimed, unless so few bytes are unlikely to hold that much.
+        let options = std.compress.deflate.Options { max_out: max, max_blocks: std.u64.MAX, size_hint: std.num.min(std.num.min(e.size, max), raw.len * 24 + 1_024) }
+        match try std.compress.deflate.inflate_consumed_into(raw, options, std.compress.deflate.WINDOW, mut out) {
+            .Ok(_) => {}
+            .Err(why) => {
+                if why is .OutputTooLarge { fail .TooLarge }
+                whole = false
+                out = repair(raw, max, mut repairs)
+            }
+        }
+    }
+    // An entry found without the list may have its size and checksum after the data.
+    if whole && e.size != std.u64.MAX { whole = out.len() == e.size && std.hash.crc32(out) == e.crc }
+    if !whole {
+        damaged = true
+        if out.is_empty() && e.size > 0 { fail .Unreadable }
+    }
+    out
+}
+
+/// What can be unpacked of data that is cut short or goes bad partway.
+priv fn repair(raw: [u8], max: u64, mut repairs: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Data that is cut unpacks up to the cut, but bad data fails whole, so look for the longest good start.
+    let good: u64 = 0
+    let bad = raw.len + 1
+    while good + 1 < bad && repairs > 0 {
+        let mid = if bad > raw.len { raw.len } else { good + (bad - good) / 2 }
+        if part(raw[..mid], std.num.min(max, repairs), mut out) { good = mid } else { bad = mid }
+        // A failed try may have unpacked as much as the last good one, or more.
+        repairs -= std.num.min(repairs, std.num.max(out.len(), mid * 4))
+    }
+    let _ = part(raw[..good], max, mut out)
+    out
+}
+
+priv fn part(raw: [u8], max: u64, mut out: Vec<u8>) -> bool {
+    out.clear()
+    let options = std.compress.deflate.Options { max_out: max, max_blocks: std.u64.MAX }
+    (try std.compress.deflate.inflate_prefix_into(raw, options, std.compress.deflate.WINDOW, mut out)).is_ok()
+}

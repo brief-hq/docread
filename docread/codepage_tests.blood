@@ -1,0 +1,29 @@
+namespace docread.codepage
+
+priv fn decoded(id: u32, bytes: [u8], cjk: Option<docread.cjk.Pages>) -> str {
+    let out: Vec<u8> = []
+    Page.new(id, cjk).decode(bytes, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "one byte pages" {
+    assert decoded(1251, b"\xCF\xF0\xE8 ok", .None) == "При ok"
+    assert decoded(437, b"\x80\xFF", .None) == "Ç\u{a0}"
+    assert decoded(10000, b"\x8Et\x8E", .None) == "été"
+    assert decoded(1252, b"\x80\x81", .None) == "€\u{fffd}"
+    assert decoded(65001, b"\xC3\xA9", .None) == "é"
+}
+
+test "two byte pages, with what Windows added to them" {
+    let all: Option<docread.cjk.Pages> = .Some(docread.cjk.pages())
+    assert decoded(932, b"\x93\xFA\x96{\xB1", all) == "日本ｱ"
+    // The second character of each of the next two is not in the national standard.
+    assert decoded(936, b"\xD6\xD0\x81@\xFD\x9B\x80", all) == "中丂龥€"
+    assert decoded(949, b"\xB0\xA1\x8Cc\xC6R", all) == "가똠힣"
+    assert decoded(950, b"\xA4\xA4", all) == "中"
+}
+
+test "two byte pages stay in step when a character is unknown or cut" {
+    assert decoded(932, b"\x93\xFAa\x93", .None) == "\u{fffd}a\u{fffd}"
+    assert decoded(949, b"\xB0\nb", .None) == "\u{fffd}\nb"
+}

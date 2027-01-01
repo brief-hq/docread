@@ -113,16 +113,7 @@ pub fn Document.push_json(d: Document, mut out: Vec<u8>) {
     for i in 0..d.hidden.len() {
         let h = d.hidden[i]
         if i > 0 { out.push(',') }
-        let why = match h.why {
-            .Faint => "faint",
-            .Tiny => "tiny",
-            .OffPage => "off-page",
-            .Invisible => "invisible",
-            .Covered => "covered",
-            .Marked => "marked",
-            .Shapeless => "shapeless",
-        }
-        out.push_str("[\"$why\",")
+        out.push_str("[\"${h.why.name()}\",")
         push_quoted(h.text, mut out)
         out.push(',')
         push_place(h.place, mut out)
@@ -138,4 +129,18 @@ pub fn Document.push_json(d: Document, mut out: Vec<u8>) {
         out.push(']')
     }
     out.push(']')
+}
+
+/// Why text is hidden, in the words that the JavaScript side uses.
+pub fn Why.name(w: Why) -> str {
+    match w {
+        .Faint => "faint",
+        .Tiny => "tiny",
+        .OffPage => "off-page",
+        .Invisible => "invisible",
+        .Covered => "covered",
+        .Marked => "marked",
+        .Deleted => "deleted",
+        .Shapeless => "shapeless",
+    }
 }

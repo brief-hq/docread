@@ -80,11 +80,26 @@ test "text over the limit is cut between characters, with a warning" {
 
 test "too deep, badly nested, damaged and foreign files are refused" {
     let many = ""
-    for _ in 0..600 { many = "$many<w:p>" }
+    for _ in 0..70_000 { many.push("<w:p>") }
     assert (try plain(many)) is .Err(.TooDeep)
-    assert (try plain("<w:p></w:r>")) is .Err(.BadXml { .. })
+    assert (try plain("<w:p></w:r>")) is .Err(.BadXml)
     assert (try text(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1 doc", Limits {})) is .Err(.LegacyDoc)
     assert (try text(b"%PDF-1.7", Limits {})) is .Err(.NotDocx)
-    let file = packed([("word/document.xml", "<w:document $W/>")])
-    assert (try text(file[..file.len() - 9], Limits {})) is .Err(.Zip { .. })
+    assert (try text(b"PK\x03\x04 and nothing else", Limits {})) is .Err(.Zip { .. })
+}
+
+test "a part that is read again, or that can't be read, still counts as work" {
+    let big = ""
+    for _ in 0..1_000 { big.push("<w:p/>") }
+    let file = packed([("word/document.xml", big)])
+    let p = docread.opc.Package.open(file, docread.opc.Limits { part_bytes: 6_000 })?
+    let first = p.left
+    assert first == docread.opc.MAX_BARE + file.len() * docread.opc.MAX_RATIO
+    p.raw("word/document.xml")?
+    assert p.left == first - 6_000 - docread.opc.PART_COST
+    p.raw("word/document.xml")?
+    assert p.left == first - 30_000 - 2 * docread.opc.PART_COST
+    p.limits.part_bytes = 5_000
+    assert (try p.raw("word/document.xml")) is .Err(_)
+    assert p.left == first - 50_000 - 3 * docread.opc.PART_COST
 }

@@ -1,0 +1,271 @@
+/// What Word, PowerPoint and Excel draw in the same way: charts, diagrams and the descriptions of pictures.
+namespace docread.drawing
+
+const MAX_ROWS: u64 = 10_000
+/// Short rows are filled up to the longest one, so a table's size is its rows times its widest row.
+const MAX_CELLS: u64 = 80_000
+/// One label may hold for many rows. All of them together take at most this many bytes.
+const MAX_LABELS: u64 = 1_000_000
+
+/// A chart's title, and its stored numbers: a row for each category and a column for each series.
+pub struct Chart {
+    pub title: str
+    pub rows: Vec<Vec<str>>
+}
+
+/// Reads a chart part.
+pub fn chart(t: docread.opc.Tree) -> Chart {
+    let root = t.root_child(0, "chart")
+    let out = Chart { title: "", rows: [] }
+    let title = t.child(t.child(root, "title"), "tx")
+    if title != 0 {
+        let parts = points(t, t.child(title, "strRef"))
+        out.title = if parts.is_empty() { text(t, title) } else { std.text.join(parts, " ") }
+    }
+    let plot = t.child(root, "plotArea")
+    if plot == 0 { return out }
+    // The labels that the first column has.
+    let labels: Vec<str> = []
+    let rows: Vec<Vec<str>> = [[""]]
+    for ser in t.all(plot, "ser") {
+        let name = points(t, t.child(ser, "tx"))
+        let cats = points(t, t.child(ser, "cat"))
+        if cats.is_empty() { cats = points(t, t.child(ser, "xVal")) }
+        let vals = points(t, t.child(ser, "val"))
+        if vals.is_empty() { vals = points(t, t.child(ser, "yVal")) }
+        let columns = rows[0].len()
+        if std.num.max(rows.len(), std.num.max(cats.len(), vals.len()) + 1) * (columns + 2) > MAX_CELLS { break }
+        if agree(labels, cats) {
+            for i in labels.len()..cats.len() {
+                put(mut rows, i + 1, 0, cats[i])
+                labels.push(cats[i].clone())
+            }
+        } else {
+            // In a chart of points each series can have its own.
+            put(mut rows, 0, columns, "")
+            for i in 0..cats.len() { put(mut rows, i + 1, columns, cats[i]) }
+            columns += 1
+        }
+        put(mut rows, 0, columns, if name.len() > 0 { name[0] } else { "" })
+        for i in 0..vals.len() { put(mut rows, i + 1, columns, vals[i]) }
+    }
+    if rows.len() > 1 { out.rows = rows }
+    out
+}
+
+/// Whether one list goes on where the other ends.
+priv fn agree(a: Vec<str>, b: Vec<str>) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn put(mut rows: Vec<Vec<str>>, r: u64, c: u64, v: str) {
+    while rows.len() <= r { rows.push([""]) }
+    while rows[r].len() <= c { rows[r].push("") }
+    rows[r][c] = v.clone()
+}
+
+/// The rows as cells of a table at `place`. In a sheet they have the address of the chart.
+priv fn Chart.cells(c: Chart, place: docread.model.Place) -> Vec<Vec<docread.model.Cell>> {
+    let in_sheet = place.row > 0
+    let out: Vec<Vec<docread.model.Cell>> = []
+    for r in 0..c.rows.len() {
+        let row: Vec<docread.model.Cell> = []
+        for k in 0..c.rows[r].len() { row.push(docread.model.Cell { text: c.rows[r][k].clone(), place: if in_sheet { place } else { docread.model.Place { row: (r + 1).to_u32(), col: (k + 1).to_u32(), ..place } } }) }
+        out.push(row)
+    }
+    out
+}
+
+/// The stored values under `n`, by number.
+priv fn points(t: docread.opc.Tree, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if n == 0 { return out }
+    let codes = t.all(n, "formatCode")
+    let format = docread.xlsx.Format.parse("General")
+    if codes.len() > 0 { format = docread.xlsx.Format.parse(own_text(t, codes[0])) }
+    let levels = t.all(n, "lvl")
+    if levels.len() > 0 { return joined(t, levels) }
+    for p in t.all(n, "pt") {
+        let i = std.num.max(t.int(p, "idx") ?? 0, 0).to_u64()
+        if i >= MAX_ROWS { continue }
+        while out.len() <= i { out.push("") }
+        let v = own_text(t, t.child(p, "v"))
+        if codes.len() > 0 {
+            let shown: Vec<u8> = []
+            format.number(std.bytes.of_str(v.trim()), false, mut shown)
+            out[i] = std.text.from_utf8_lossy(shown)
+        } else {
+            out[i] = v
+        }
+    }
+    if out.is_empty() && t.child(n, "v") != 0 { out.push(own_text(t, t.child(n, "v"))) }
+    out
+}
+
+/// Labels in several levels, the innermost first in the file and last in the label. An outer one holds until the next.
+priv fn joined(t: docread.opc.Tree, levels: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let size: u64 = 0
+    for k in 0..std.num.min(levels.len(), 8) {
+        let own: Vec<str> = []
+        for p in t.all(levels[k], "pt") {
+            let i = std.num.max(t.int(p, "idx") ?? 0, 0).to_u64()
+            if i >= MAX_ROWS { continue }
+            while own.len() <= i { own.push("") }
+            own[i] = own_text(t, t.child(p, "v"))
+        }
+        if k == 0 {
+            out = own
+            continue
+        }
+        let last = ""
+        for i in 0..out.len() {
+            if i < own.len() && own[i] != "" { last = own[i].clone() }
+            size += last.len()
+            if last != "" && size < MAX_LABELS { out[i] = "$last, ${out[i]}" }
+        }
+    }
+    out
+}
+
+priv fn own_text(t: docread.opc.Tree, n: u64) -> str {
+    let v = std.bytes.Bytes.new()
+    if n != 0 { t.push_text(n, mut v) }
+    v.into_str_lossy()
+}
+
+/// The paragraphs of a text body in DrawingML, one on each line.
+pub fn text(t: docread.opc.Tree, body: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if body == 0 { return "" }
+    for p in t.all(body, "p") {
+        if out.len() > 0 { out.push_byte('\n') }
+        let n = t.first(p)
+        while n != 0 {
+            if t.named(n, "br") { out.push_byte('\n') } else if t.name(n) != "" { for r in t.all(n, "t") { t.push_text(r, mut out) } }
+            n = t.next(n)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Reads the data part of a diagram (SmartArt) as a list that follows its hierarchy: levels from 0, and texts.
+pub fn diagram(t: docread.opc.Tree) -> Vec<(u8, str)> {
+    let out: Vec<(u8, str)> = []
+    let by_id: Map<str, u64> = Map.new()
+    let nodes: Vec<u64> = []
+    let root = std.u64.MAX
+    let points = t.root_child(0, "ptLst")
+    let lines = t.root_child(0, "cxnLst")
+    if points == 0 { return out }
+    for n in t.all(points, "pt") {
+        let kind = t.attr(n, "type")
+        if kind != "" && kind != "node" && kind != "asst" && kind != "doc" { continue }
+        if kind == "doc" { root = nodes.len() }
+        by_id.insert(t.attr(n, "modelId"), nodes.len())
+        nodes.push(n)
+    }
+    // Parent, place among its children, child.
+    let links: Vec<(u64, i64, u64)> = []
+    if lines != 0 {
+        for n in t.all(lines, "cxn") {
+            if t.attr(n, "type") != "" && t.attr(n, "type") != "parOf" { continue }
+            if by_id.lookup(t.attr(n, "srcId")) is .Some(a) { if by_id.lookup(t.attr(n, "destId")) is .Some(c) { links.push((a, t.int(n, "srcOrd") ?? 0, c)) } }
+        }
+    }
+    std.sort.sort_by_key(mut links) { l => l.1 }
+    std.sort.sort_by_key(mut links) { l => l.0 }
+    let done: Vec<bool> = Vec.filled(nodes.len(), false)
+    let open: Vec<(u64, u8)> = []
+    if root != std.u64.MAX { open.push((root, 0)) }
+    let next: u64 = 0
+    loop {
+        if open.is_empty() {
+            // Points that hang from nothing.
+            while next < nodes.len() && done[next] { next += 1 }
+            if next == nodes.len() { break }
+            open.push((next, 1))
+        }
+        let (i, level) = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        if done[i] { continue }
+        done[i] = true
+        let own = text(t, t.child(nodes[i], "t"))
+        let blank = own.trim().is_empty()
+        if !blank { out.push((if level > 0 { level - 1 } else { 0 }, own)) }
+        let lo: u64 = 0
+        let hi = links.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if links[mid].0 < i { lo = mid + 1 } else { hi = mid }
+        }
+        let end = lo
+        while end < links.len() && links[end].0 == i { end += 1 }
+        let deeper: u8 = if blank && level > 0 { level } else { std.num.min(level + 1, 9) }
+        for k in 0..end - lo { open.push((links[end - 1 - k].2, deeper)) }
+    }
+    out
+}
+
+/// What a picture's description starts with in the text.
+pub const PICTURE: str = "Picture: "
+
+/// Adds a block, or if it is `gone`, its text to the hidden ones.
+pub fn write(mut b: docread.model.Builder, gone: bool, kind: docread.model.BlockKind, place: docread.model.Place, text: str) {
+    if !gone { b.block(kind, place, text, []) } else if text.trim() != "" { b.hidden.push(docread.model.Hidden { why: .Marked, text: text.trim().clone(), place }) }
+}
+
+/// Adds a chart's title and its numbers as a table.
+pub fn Chart.write(c: Chart, mut b: docread.model.Builder, gone: bool, place: docread.model.Place) {
+    write(mut b, gone, .Paragraph, place, c.title)
+    if c.rows.is_empty() { return }
+    let cells = c.cells(place)
+    if gone { for row in cells { for x in row { write(mut b, true, .Paragraph, x.place, x.text) } } } else { b.table(place, cells) }
+}
+
+/// Adds the texts of a diagram as a list.
+pub fn write_diagram(mut b: docread.model.Builder, gone: bool, place: docread.model.Place, items: Vec<(u8, str)>) {
+    for i in items { write(mut b, gone, .Item { level: i.0, number: 0 }, place, i.1) }
+}
+
+/// Adds the description of a picture as a paragraph, whose label is not part of its spot.
+pub fn write_picture(mut b: docread.model.Builder, gone: bool, place: docread.model.Place, description: str) {
+    if gone { write(mut b, true, .Paragraph, place, description) } else { b.block(.Paragraph, place, "$PICTURE$description", [docread.model.Spot { from: PICTURE.len(), to: PICTURE.len() + description.len(), place }]) }
+}
+
+/// The colours of a theme by their names, such as `dk1`.
+pub fn scheme(theme: docread.opc.Tree) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    let list = theme.child(theme.root_child(0, "themeElements"), "clrScheme")
+    let n = if list == 0 { 0 } else { theme.first(list) }
+    while n != 0 {
+        let c = theme.first(n)
+        while c != 0 && theme.name(c) == "" { c = theme.next(c) }
+        if c != 0 { if hex(theme.attr(c, if theme.named(c, "sysClr") { "lastClr" } else { "val" })) is .Some(rgb) { out.push((theme.name(n), rgb)) } }
+        n = theme.next(n)
+    }
+    out
+}
+
+/// A colour of six digits.
+pub fn hex(s: str) -> Option<u32> {
+    if s.len() != 6 { return .None }
+    let v: Option<u64> = try std.num.parse_u64_radix(s, 16)
+    if v is .Some(x) { .Some(x.to_u32()) } else { .None }
+}
+
+/// The description of a picture on one line, or "" if it is only the name of a file, which some programs put there.
+pub fn described(description: str) -> str {
+    let words: Vec<str> = []
+    for w in description.split_whitespace() { words.push(w.clone()) }
+    let d = std.text.join(words, " ")
+    if d.starts_with("http://") || d.starts_with("https://") || d.contains(":\\") { return "" }
+    let low = std.text.ascii_lower_str(d)
+    if low == "picture" || low == "image" { return "" }
+    // One word with a short ending.
+    let n = d.len()
+    if words.len() == 1 { for i in 3..std.num.min(n, 6) { if d.byte(n - i) == '.' { return "" } } }
+    for end in [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".wmf", ".emf"] { if low.ends_with(end) { return "" } }
+    d
+}

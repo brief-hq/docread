@@ -2,19 +2,32 @@
 
 # docread
 
-Reads PDF, Word, PowerPoint and Excel files for search and AI agents: as Markdown, with the place of every line, and with
-the text a person would not see listed apart. Written in [Blood](https://blood-lang.org), runs as WebAssembly in Node,
-browsers and workers.
+Reads documents for search and AI agents: as Markdown, with the place of every line, and with the text a person would not
+see listed apart. Written in [Blood](https://blood-lang.org), runs as WebAssembly in Node, browsers and workers.
+
+| | Reads |
+|---|---|
+| PDF | all versions, also those locked only against printing or copying |
+| Word | `.docx`, `.docm`, `.dotx`, and `.doc` from Word 6 (1993) on |
+| Excel | `.xlsx`, `.xlsm`, `.xlsb`, and `.xls` from Excel 2 (1987) on |
+| PowerPoint | `.pptx`, `.pptm`, and `.ppt` from PowerPoint 95 on |
+| OpenDocument | `.odt`, `.ods`, `.odp`, `.odg`, their templates and plain XML forms, and the files of OpenOffice 1 |
+| Mail | `.eml`, `.mbox`, Outlook's `.msg`, with a list of the attached files |
+| Others | web pages (`.html`, `.mht`), EPUB books, RTF, CSV and TSV |
+
+What a file is comes from its content, never from its name.
 
 **Alpha, not for production.** Blood is pre-alpha and makes no compatibility promise. Built and tested with 0.0.29.
 
 - **Structure.** Headings, lists, tables, code and notes come out as Markdown.
-- **Places.** Every line and table cell knows its page and box, or its sheet, row and column, so an answer can point to
-  its source.
+- **Places.** Every line and table cell knows its page and box, its sheet, row and column, or its slide, so an
+  answer can point to its source.
 - **Hidden text.** White on white, painted over, outside the page, too small to read: it is kept out of the Markdown and
-  listed with the reason. Text like this can carry instructions meant for an AI.
-- **Fast.** 6 to 13 times faster than the usual JavaScript readers (table below).
-- **Small.** 315 KB with Brotli (407 KB gzip) for all four formats, or 241 KB (294 KB) built for size.
+  listed with the reason. So are deleted text, hidden rows and slides, and letters without a shape. Text like this can carry
+  instructions meant for an AI.
+- **Fast.** 10 to 20 times faster than the usual JavaScript readers (table below).
+- **Small.** One file for everything is 529 KB with Brotli (671 KB gzip). The loader can fetch only the part a file needs:
+  165 to 220 KB.
 - **Contained.** It has no access to files, the network or the clock, and the compiler checks that.
 
 ## Use
@@ -35,14 +48,41 @@ doc.locate(start, start + 10);   // [{ page: 1, box: [72, 96, 523, 110] }]
 ```
 
 `docread.text(bytes)` gives the plain text alone, one line for each line on the page, and for PDFs is about twice as fast.
-All fields are described in `js/index.d.mts`. Errors have a `code`: `unknown-format`, `needs-password`, `legacy-office`,
-`damaged` or `too-long`.
+All fields are described in `js/index.d.mts`. Errors have a `code`: `unknown-format`, `needs-password`, `protected` (a book
+with copy protection), `legacy-office` (older than the table above), `damaged`, `too-long` or `no-attachment`.
+
+Files inside a file are listed, and read only if you ask:
+
+```js
+const mail = docread.read(bytes);
+mail.attachments;                                     // [{ name: 'offer.xlsx', type: 'application/vnd…', size: 18211 }]
+const offer = docread.read(docread.attachment(bytes, 0));
+```
 
 For PDFs, headings come from the file's own tags and bookmarks. `read(bytes, { guessHeadings: true })` adds lines that look
-like headings. **About 1 in 6 of those is wrong**, so it is off unless you ask.
+like headings. **About 1 in 8 of those is wrong**, so it is off unless you ask. A table in plain text is recognised if all its
+rows have the same number of cells; `{ csv: true }` reads the others.
 
-`docread.wasm` reads most files. `docread-cjk.wasm` adds tables for Chinese, Japanese and Korean PDFs whose fonts do not
-say what their characters are (390 KB with Brotli, 497 KB gzip): `load(new URL('./js/docread-cjk.wasm', import.meta.url))`.
+`load()` gets one file that reads everything. To fetch only what a file needs, give it the file, each time:
+
+```js
+const docread = await load({ file: bytes });
+const { markdown } = docread.read(bytes);
+```
+
+| File | Reads | gzip | Brotli |
+|---|---|---|---|
+| `docread.wasm` | everything | 671 KB | 529 KB |
+| `docread-pdf.wasm` | PDF | 209 KB | 171 KB |
+| `docread-office.wasm` | `.docx`, `.xlsx`, `.xlsb`, `.pptx` and their kin, CSV and TSV | 268 KB | 220 KB |
+| `docread-old.wasm` | `.doc`, `.xls`, `.ppt`, RTF | 205 KB | 165 KB |
+| `docread-open.wasm` | OpenDocument | 212 KB | 178 KB |
+| `docread-web.wasm` | web pages, mail, EPUB | 238 KB | 199 KB |
+| `docread-cjk.wasm` | everything, and older East Asian encodings | 775 KB | 613 KB |
+
+`docread-cjk.wasm` also knows the older encodings of Chinese, Japanese and Korean, which PDFs, mail and old Office files may
+use without saying what their characters are. `load({ file, cjk: true })` gets it. A build can use at most 1 GiB of memory; a
+file that needs more is refused as `damaged`.
 
 **Try it:** https://brief-hq.github.io/docread/demo/. Drop in a file to see what an AI would read in it, where each line came
 from, and what is hidden. The file stays in the browser: the page is not allowed to talk to any other server.
@@ -50,14 +90,14 @@ from, and what is hidden. The file stays in the browser: the page is not allowed
 From Blood:
 
 ```sh
-blood pkg add github:brief-hq/docread@v0.2.0 --path docread
+blood pkg add github:brief-hq/docread@v0.3.0 --path docread
 ```
 
-Then `docread.read(data, docread.Limits {})` and `docread.text(data, docread.Limits {})`, or `docread.pdf`, `docread.docx`,
-`docread.pptx` and `docread.xlsx` on their own.
+Then `docread.read(data, docread.Limits {})` and `docread.text(data, docread.Limits {})`, or one format on its own, such as
+`docread.pdf` or `docread.mail`.
 
-**Coming from 0.1:** `read` now returns the structured document. What it used to return is `text`, with the same output.
-The code `legacy-doc` is now `legacy-office`, and `maxTextBytes` is `maxBytes`, which counts the whole result.
+**Coming from 0.2:** nothing to change. Word comments, charts, picture descriptions, links and page headers that 0.2 left out
+are now there, deleted text has its own reason (`deleted`), and the limit on text counts what each cell costs.
 
 **Goes with** [passages](https://github.com/brief-hq/passages), which cuts the Markdown for search and says what changed between
 two versions, and [verbatim](https://github.com/brief-hq/verbatim), which checks that what an AI quotes is really there.
@@ -66,79 +106,111 @@ two versions, and [verbatim](https://github.com/brief-hq/verbatim), which checks
 
 ```sh
 blood test
-blood build docread_wasm.root -o js/docread.wasm --cdylib --target wasm32-unknown-unknown --opt 3
-blood build docread_wasm_cjk.root -o js/docread-cjk.wasm --cdylib --target wasm32-unknown-unknown --opt 3
-node tools/js.mjs
+node tools/build.mjs
 ```
 
-The builds give the same bytes as the files in `js/`. For the smaller build, use `--opt z --lto full`. The tests need no
+The builds give the same bytes as the files in `js/`. The tests need no
 files and no clock: they write their own documents, damage them from fixed seeds, and count steps and allocations where
 speed matters.
 
 ## How it compares
 
-Measured on 1 January 2027 in Node 22, on a shared machine. Total time over the files that every reader opened, each the
-median of five runs.
+Time for the same files in the same process, Node 22, one thread. Each number is the sum of the medians of five runs of each
+file, for the files that every reader in the row opens (`tools/speed.mjs`).
 
-| Files | `text` | `read` | Others |
+| Files | docread, text | docread, Markdown with places | Others |
 |---|---|---|---|
-| 41 real web PDFs, 24 MB | 145 ms | 284 ms | pdf-parse (PDF.js) 1,771 ms, PDFium WebAssembly 841 ms |
-| 95 real Word files, 15 MB | 213 ms | 326 ms | mammoth: text 2,750 ms, HTML 3,143 ms |
-| 140 Excel test files, 2 MB | 53 ms | 56 ms | read-excel-file 590 ms |
+| 41 web PDFs, 24 MB | 144 ms | 301 ms | pdf-parse 1,760 ms, PDFium as WebAssembly 847 ms |
+| 95 Word files, 15 MB | 130 ms | 256 ms | mammoth 2,714 ms for text, 3,091 ms for HTML |
+| 140 small Excel files, 2.4 MB | 56 ms | 56 ms | read-excel-file 567 ms |
 
 They do not all do the same work: the PDF readers give text only, and read-excel-file gives rows.
 
-Plain text from PDFs, higher is better:
+### What opens
 
-| Check | docread | PDF.js | PDFium |
-|---|---|---|---|
-| olmOCR: text present, of 262 | 219 | 219 | 219 |
-| olmOCR: reading order, of 841 | 595 | 596 | 593 |
-| olmOCR: table cells, of 941 | 854 | 855 | 854 |
-| 14 papers with reference text: words | 97.3% | 97.3% | 96.2% |
-| 38 Chinese, Japanese and Korean files: agreement with PDFium | 97.4% | 85.3% | |
+Mostly the test suites of other projects, with files that are broken on purpose. Those not read are locked with a password,
+damaged, older than what docread reads, or something else than their name says.
 
-The olmOCR totals leave out 302 checks on scanned pages, which no reader of this kind can pass.
+| | Read | | Read | | Read |
+|---|---|---|---|---|---|
+| `.pdf` | 1,354 of 1,361 | `.doc` | 453 of 551 | `.odt` | 1,300 of 1,313 |
+| `.docx` | 543 of 550 | `.xls` | 799 of 849 | `.ods` | 1,328 of 1,336 |
+| `.xlsx` | 1,391 of 1,408 | `.ppt` | 195 of 229 | `.odp` | 247 of 248 |
+| `.pptx` | 212 of 213 | `.rtf` | 719 of 760 | `.eml`, `.msg` | 239 of 241 |
+| `.xlsb` | 65 of 67 | `.html` | 336 of 337 | `.epub` | 14 of 15 |
+
+### How good the text is
+
+| Format | Against | Result |
+|---|---|---|
+| PDF | the words PDFium finds, 5,443 files | 97.6% found |
+| `.docx` | LibreOffice, 526 files, 447,999 words | 398 missing |
+| `.doc` | LibreOffice, 439 files, 360,279 words | 40,499 missing, of which about 39,000 are the garbage it prints for six broken files |
+| `.ppt` | LibreOffice, 184 files, 59,508 words | 764 missing |
+| `.xlsx` | the cells stored in 885 files | every one in all but 2 files |
+| `.xls`, `.xlsb` | xlrd and calamine, 813 files, 2,727,976 values | none differ, 204 zeros that the format hides |
+| RTF | LibreOffice, 746 files, 55,964 words | 96.4% found |
+| OpenDocument text | LibreOffice, 2,004 files, 380,021 words | 99.5% found, those listed as hidden included |
+| Web pages | Chromium, 180 pages, 246,061 words in view | 783 missing, 106 wrongly called hidden |
+| EPUB | the words in 160 books, 3.5 million | 99.9% found |
+
+Most of these files are the test suites of other projects, chosen because they once broke something. LibreOffice
+recalculates and prints instructions of fields, so it is not always right where the two differ.
 
 ### How good the structure is
 
 | | Check | Result |
 |---|---|---|
-| PDF | olmOCR: page headers and footers kept out of the text | 519 of 712 (73%) |
-| | olmOCR: reading order | 605 of 841 (72%) |
-| | olmOCR: a table cell comes out as a cell | 677 of 941 (72%) |
-| | olmOCR: and with the right neighbours | 583 of 941 (62%) |
-| | Bookmarked headings found, 31 files | 590 of 725 (81%) |
-| | Guessed headings that are right, one from each of 271 files, judged by hand | 227 of 271 (84%) |
-| Word | Headings, against a separate calculation, 466 files | 1,200 of 1,201, and 22 extra |
-| | List items and tables of the same shape as mammoth's | 1,709 of 1,768 and 371 of 409 |
-| PowerPoint | Words that python-pptx finds, 204 decks | all 24,329 |
-| | Slide titles | all 356 |
-| Excel | Cells shown as SheetJS shows them, 922 files | 1,230,879 of 1,266,628 (97%) |
+| PDF | olmOCR: page headers and footers kept out of the text | 538 of 712 (76%) |
+| | olmOCR: reading order | 622 of 841 (74%) |
+| | olmOCR: a table cell comes out as a cell | 724 of 941 (77%) |
+| | olmOCR: and with the right neighbours | 644 of 941 (68%) |
+| | Guessed headings that are right, one from each of 120 files, judged by hand | 104 of 120 (87%) |
+| `.docx` | Headings, against a separate calculation, 466 files | 1,200 of 1,201, and 22 extra |
+| `.doc` | Same number of headings, list items and table rows as in LibreOffice's `.docx` of the file, 444 files | 427, 435 and 424 |
+| `.ppt` | Same number of headings, list items and tables as in its `.pptx`, 184 files | 181, 179 and 182 |
 
-Most of the other Excel cells are in hidden rows and sheets, which are listed apart, or in one file made to break readers.
+On the half of the olmOCR files that was kept aside while the PDF reader was written, the results are 71%, 75%, 76% and
+66%: expect those.
 
-### Robustness
+### Hostile files
 
-More than 400,000 randomly damaged PDFs, 160,000 Word files and 245,000 PowerPoint and Excel files, with no crash in
-`read`. Of the files built to waste time or memory, the slowest PDF took 1.5 seconds, Word 2 and Excel 8 (2 million
-cells).
+These formats are a usual way to attack a program, so a file is taken to be hostile until read.
+
+- **Nothing runs and nothing is fetched.** Macros, scripts, formulas and links to outside templates or pictures are never
+  followed. The compiler checks that the library has no access to files or the network.
+- **Nothing in a file can pass for structure.** Its text is escaped, so it can't become a link, a picture or HTML. Links stay
+  links only for `http`, `https`, `mailto` and `tel`.
+- **Every size in a file is a claim.** There are limits on unpacked size, entries, nesting, cells and work, for the whole file
+  and not only for each part. A file that reaches one sets `truncated`.
+- **One file at a time.** After each file, the memory is put back to how it was before the next one is read.
+- **Tested by breaking files.** The last run before this release damaged files of every kind 3.6 million times. None crashed the
+  reader. Two reviews then attacked it on purpose, and found small files that crashed it or kept it busy for minutes, and ways to
+  hide text or to forge a link. What they found is fixed, or listed in `SECURITY.md`. Of the files made to be slow, none of up
+  to 1 MB now takes more than about 2.5 seconds; larger ones can take 5.
 
 ## What it does not do
 
 - No OCR. A scanned page is counted in `scannedPages` and gives no text.
 - It is not a security filter. It finds the usual ways to hide text, not all of them, and text in plain view can carry
-  instructions too. A few finds are harmless, such as labels that a chart draws over.
-- PDF: tables without lines are found by how their columns line up, and more than 1 cell in 4 is missed. Formulas come out as
+  instructions too. `SECURITY.md` lists what it is known to miss. A few finds are harmless, such as labels that a chart
+  draws over.
+- PDF: tables without lines are found by how their columns line up, and about 1 cell in 4 is missed. Formulas come out as
   loose characters.
-- PDF: older byte encodings for Chinese, Japanese and Korean (such as `90ms-RKSJ-H`) come out as unknown characters. So do
-  fonts that carry no character information, where other readers print wrong letters.
-- Files that need a password are refused. PDFs that only restrict printing or copying open normally.
-- Word: comments, page headers and footers, and charts are left out (`leftOut` says so for the first three). Formulas are
-  plain text. There are no page numbers, because the file does not hold them.
-- PowerPoint and Excel: link targets, comments, picture descriptions and charts are left out. Dates are written as
-  `2024-01-31`, whatever the format in the file.
-- Word, Excel and PowerPoint files from before 2007 (`.doc`, `.xls`, `.ppt`) are refused.
+- PDF: fonts that carry no character information come out as unknown characters, where other readers print wrong letters.
+- Chinese, Japanese and Korean in older encodings need `docread-cjk.wasm`.
+- Files that need a password are refused. PDFs that only restrict printing or copying open, and so do Excel files locked with
+  the password that Excel knows itself.
+- Word: no page numbers, because the file does not hold them. Word 1 and 2 are refused. In `.doc` and `.ppt`, charts and
+  descriptions of pictures are left out.
+- PowerPoint: text that stands only on the master slide is left out. PowerPoint 4 and older are refused.
+- Spreadsheets: results are those stored in the file; nothing is calculated. Dates are written as `2024-01-31`, whatever the
+  format in the file. Charts in `.xls` and `.xlsb` are left out, and so are Excel 2003 XML files.
+- Web pages: scripts do not run, so a page that builds itself comes out empty. Style sheets in other files are not
+  read.
+- Mail: when the plain text says something else than the HTML, the HTML counts, and what differs is listed as hidden.
+  `winmail.dat` and uuencode are listed or shown as they are.
+- Formulas in equations come out as plain characters.
 
 ## Test files
 
@@ -151,7 +223,7 @@ paths are those of the machine they were written on.
 | [olmOCR-bench](https://huggingface.co/datasets/allenai/olmOCR-bench) | 747 pages with human-checked tests | ODC-BY 1.0 |
 | [py-pdf benchmarks](https://github.com/py-pdf/benchmarks) | papers with reference text | BSD-3-Clause |
 | [docx-corpus](https://github.com/superdoc/docx-corpus) | 95 real Word files in 50 languages | see the site |
-| PDF.js, Apache Tika, Docling, LiteParse, veraPDF, Apache POI, Pandoc, PyDocX, mammoth | their own test files | each project's |
+| PDF.js, Apache Tika, Docling, LiteParse, veraPDF, Apache POI, LibreOffice, Pandoc, PyDocX, mammoth | their own test files | each project's |
 
 ## Credits
 

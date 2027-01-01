@@ -1,0 +1,57 @@
+/// What was drawn on a page, to tell what is behind a text and what lies over it.
+namespace docread.pptx
+
+@derive(Copy)
+struct Paint {
+    area: Area
+    /// .None if it is not one plain colour.
+    colour: Option<u32>
+    /// It hides everything under its area.
+    solid: bool
+}
+
+/// Things in the order in which they are drawn.
+struct Canvas {
+    drawn: Vec<Paint>
+    /// How many more of them may be looked at. Nothing is certain after that.
+    left: u64
+}
+
+const MAX_LOOKS: u64 = 50_000_000
+
+/// The colour behind `area` after the first `n` things, on a page of the colour `page`.
+fn Canvas.behind(mut c: Canvas, area: Area, n: u64, page: Option<u32>) -> Option<u32> {
+    let i = n
+    while i > 0 && c.left > 0 {
+        i -= 1
+        c.left -= 1
+        let p = c.drawn.view_of()[i]
+        if touch(p.area, area) { return if holds(p.area, area) { p.colour } else { .None } }
+    }
+    if i == 0 { page } else { .None }
+}
+
+/// Whether something drawn after the first `n` things lies over all of `area`.
+fn Canvas.covers(mut c: Canvas, area: Area, n: u64) -> bool {
+    for i in n..c.drawn.len() {
+        if c.left == 0 { return false }
+        c.left -= 1
+        let p = c.drawn.view_of()[i]
+        if p.solid && holds(p.area, area) { return true }
+    }
+    false
+}
+
+/// Whether one of `areas` is near `area`, or may be.
+fn Canvas.meets(mut c: Canvas, areas: Vec<Area>, area: Area) -> bool {
+    for a in areas {
+        if c.left == 0 || touch(a, area) { return true }
+        c.left -= 1
+    }
+    false
+}
+
+fn touch(a: Area, b: Area) -> bool { a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1 }
+
+/// Whether `b` is inside `a`, give or take a point.
+fn holds(a: Area, b: Area) -> bool { a.x0 <= b.x0 + 1.0 && a.y0 <= b.y0 + 1.0 && a.x1 + 1.0 >= b.x1 && a.y1 + 1.0 >= b.y1 }

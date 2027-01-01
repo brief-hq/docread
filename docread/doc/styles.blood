@@ -1,0 +1,416 @@
+/// How text and paragraphs look, from their style and their own changes, and the numbers of lists.
+namespace docread.doc
+
+/// What is known about a run of text. `.None` leaves it to the style.
+@derive(Copy)
+struct Chars {
+    look: docread.docx.Look = docread.docx.Look {}
+    bold: Option<bool> = .None
+    italic: Option<bool> = .None
+    font: Option<u32> = .None
+    deleted: bool = false
+    /// The font and the code of the symbol that the run stands for.
+    symbol: Option<(u32, u32)> = .None
+}
+
+fn Chars.over(a: Chars, b: Chars) -> Chars {
+    Chars {
+        look: a.look.over(b.look), bold: docread.docx.either(a.bold, b.bold), italic: docread.docx.either(a.italic, b.italic),
+        font: docread.docx.either(a.font, b.font), deleted: a.deleted || b.deleted, symbol: docread.docx.either(a.symbol, b.symbol),
+    }
+}
+
+/// What is known about a paragraph.
+@derive(Copy)
+struct Lines {
+    para: docread.docx.Para = docread.docx.Para {}
+    fill: Option<u32> = .None
+    in_table: bool = false
+    /// How many tables it is in, or 0 if that is not said.
+    depth: u32 = 0
+    /// Its mark ends a cell or a row of a table inside another one.
+    inner_cell: bool = false
+    inner_row: bool = false
+    /// Its mark ends a row, and its changes describe the row.
+    row_end: bool = false
+    row: Span = NOTHING
+    row_more: Span = NOTHING
+    /// The list description of Word 6 and its level, or 0.
+    old_list: Span = NOTHING
+    old_level: u8 = 0
+}
+
+struct Style {
+    /// One more than the index of the style it is based on, or 0.
+    up: u32
+    is_chars: bool
+    /// Which of Word's own styles it is.
+    id: u32
+    chars: Chars
+    lines: Lines
+}
+
+const AUTO: u32 = 0xFF00_0000
+
+/// Word's sixteen colours, by number. The first is automatic.
+priv const COLOURS: [u32; 17] = [docread.docx.UNKNOWN, 0, 0x0000FF, 0x00FFFF, 0x00FF00, 0xFF00FF, 0xFF0000, 0xFFFF00, 0xFFFFFF, 0x000080, 0x008080, 0x008000, 0x800080, 0x800000, 0x808000, 0x808080, 0xC0C0C0]
+
+fn colour_of(n: u32) -> u32 { if n < 17 { COLOURS[n.to_u64()] } else { docread.docx.UNKNOWN } }
+
+/// Red comes first in the file.
+fn rgb(c: u32) -> u32 { if c >= AUTO { docread.docx.UNKNOWN } else { (c & 0xFF) << 16 | c & 0xFF00 | c >> 16 & 0xFF } }
+
+/// A fill of two colours and a pattern. Patterns are not told apart.
+fn fill_of(front: u32, back: u32, pattern: u32) -> Option<u32> {
+    match pattern {
+        0 => if back == docread.docx.UNKNOWN { .None } else { .Some(back) },
+        1 => .Some(if front == docread.docx.UNKNOWN { 0 } else { front }),
+        0xFFFF => .None,
+        _ => .Some(docread.docx.UNKNOWN),
+    }
+}
+
+fn fill_at(d: [u8], at: u64) -> Option<u32> {
+    fill_of(rgb(docread.ole.u32_at(d, at)), rgb(docread.ole.u32_at(d, at + 4)), docread.ole.u16_at(d, at + 8))
+}
+
+fn old_fill_at(d: [u8], at: u64) -> Option<u32> {
+    let v = docread.ole.u16_at(d, at)
+    if v == 0xFFFF { return .None }
+    fill_of(colour_of(v & 31), colour_of(v >> 5 & 31), v >> 10)
+}
+
+/// A switch that can also keep to the style, or be the opposite of it.
+priv fn switched(v: u8, style: Option<bool>) -> Option<bool> {
+    match v {
+        128 => style,
+        129 => .Some(!(style ?? false)),
+        _ => .Some(v != 0),
+    }
+}
+
+/// Takes in the changes in `d`. `base` is how the text looks without them.
+fn Word.change_chars(w: Word, mut c: Chars, base: Chars, d: [u8]) {
+    let style = base
+    let at: u64 = 0
+    while next_change(d, mut at, w.old) is .Some(x) {
+        let v = d[x.at..x.at + x.len]
+        let n = docread.ole.u32_at(v, 0)
+        if x.code == CHAR_STYLE {
+            let i = (n & 0xFFFF).to_u64()
+            if i < w.styles.len() && w.styles[i].is_chars {
+                style = w.styles[i].chars.over(base)
+                c = style
+            }
+        } else { change_char(mut c, style, x.code, n, v) }
+    }
+}
+
+/// Takes in one change. `n` is its value as a number.
+fn change_char(mut c: Chars, style: Chars, code: u32, n: u32, v: [u8]) {
+    let b = (n & 0xFF).to_u8()
+    match code {
+        DELETED => { c.deleted = b != 0 }
+        PLAIN | CHAR_NEW => if code == PLAIN || b != 0 {
+            let deleted = c.deleted
+            c = style
+            c.deleted = deleted
+        }
+        BOLD => { c.bold = switched(b, style.bold) }
+        ITALIC => { c.italic = switched(b, style.italic) }
+        VANISH => { c.look.vanish = switched(b, style.look.vanish) }
+        FONT => { c.font = .Some(n & 0xFFFF) }
+        // The old form has a code of one byte.
+        SYMBOL => { c.symbol = .Some((docread.ole.u16_at(v, 0), if v.len == 3 { v[2].to_u32() } else { docread.ole.u16_at(v, 2) })) }
+        COLOUR_OLD => { c.look.color = .Some(if b == 0 { docread.docx.AUTOMATIC } else { colour_of(n & 0xFF) }) }
+        COLOUR => { c.look.color = .Some(if n >= AUTO { docread.docx.AUTOMATIC } else { rgb(n) }) }
+        SIZE => { c.look.size = .Some(n & 0xFFFF) }
+        FILL_OLD => if old_fill_at(v, 0) is .Some(f) { c.look.fill = .Some(f) },
+        FILL => if fill_at(v, 0) is .Some(f) { c.look.fill = .Some(f) },
+        MARKER => { c.look.marker = .Some(if b == 0 { docread.docx.AUTOMATIC } else { colour_of(n & 0xFF) }) }
+        OUTLINED | SHADOWED | EMBOSSED | ENGRAVED => { c.look.outlined = .Some(b != 0) }
+        _ => {}
+    }
+}
+
+/// Makes `p` look as this style says, but leaves it where it is in a table.
+fn Word.start_lines(w: Word, mut p: Lines, style: u64) {
+    if style >= w.styles.len() { return }
+    let l = w.styles[style].lines
+    p.fill = l.fill
+    p.old_list = l.old_list
+    p.old_level = l.old_level
+    // The `.docx` reader knows what the style says. What it leaves to the paragraph stays open here.
+    p.para = docread.docx.Para { style: style.to_u32() + 1 }
+}
+
+/// Takes in the changes to a paragraph that are in `s`.
+fn Word.change_lines(w: Word, mut p: Lines, s: Span) {
+    if s.from == s.to { return }
+    let d = w.bytes(s)
+    let at: u64 = 0
+    while next_change(d, mut at, w.old) is .Some(x) {
+        if x.code == PARA_ELSEWHERE || x.code == TABLE_ELSEWHERE {
+            let o = docread.ole.u32_at(d, x.at).to_u64()
+            let n = docread.ole.u16_at(w.data, o).to_u64()
+            if o + 2 + n > w.data.len() { continue }
+            let there = Span { stream: .Data, from: o + 2, to: o + 2 + n }
+            // Nothing in the data stream leads on from there.
+            if s.stream != .Data && x.code == PARA_ELSEWHERE { w.change_lines(mut p, there) }
+            p.row_more = there
+            continue
+        }
+        let n = docread.ole.u32_at(d[x.at..x.at + x.len], 0)
+        if x.code == PARA_STYLE { w.start_lines(mut p, (n & 0xFFFF).to_u64()) }
+        if x.code == PARA_NEW && n & 1 == 1 && p.para.style > 0 { w.start_lines(mut p, p.para.style.to_u64() - 1) }
+        if x.code == OLD_LIST { p.old_list = Span { stream: s.stream, from: s.from + x.at, to: s.from + x.at + x.len } } else { change_line(mut p, x.code, n) }
+        if x.code == PARA_FILL { if fill_at(d, x.at) is .Some(f) { p.fill = .Some(f) } }
+    }
+    if p.row_end || p.inner_row { if p.row.to == 0 || s.stream == .Main { p.row = s } }
+}
+
+fn change_line(mut p: Lines, code: u32, n: u32) {
+    let b = (n & 0xFF).to_u8()
+    match code {
+        IN_TABLE => { p.in_table = b != 0 }
+        ROW_END => { p.row_end = b != 0 }
+        DEPTH => { p.depth = n }
+        INNER_CELL => { p.inner_cell = b != 0 }
+        INNER_ROW => { p.inner_row = b != 0 }
+        OUTLINE => { p.para.outline = std.num.min(b, 9) }
+        // Numbers above the signed ones belong to a list that is turned off for the paragraph.
+        LIST => { p.para.num = .Some(if n & 0x8000 != 0 { 0 } else { (n & 0x7FFF).to_i64() }) }
+        LIST_LEVEL => { p.para.level = if b < 9 { b } else { docread.docx.UNSET } }
+        OLD_LIST_LEVEL => { p.old_level = b }
+        PARA_FILL_OLD => {
+            let v = [(n & 0xFF).to_u8(), (n >> 8 & 0xFF).to_u8()]
+            if old_fill_at(v, 0) is .Some(f) { p.fill = .Some(f) }
+        }
+        _ => {}
+    }
+}
+
+/// Reads the style sheet and works out what each style inherits.
+fn Word.load_styles(mut w: Word) {
+    let s = w.part(1)
+    let at = s.from + 2 + w.u16(s.from).to_u64()
+    let count = w.u16(s.from + 2).to_u64()
+    let base = w.u16(s.from + 4).to_u64()
+    // Where the changes of each style are: to the paragraph, to the text.
+    let own: Vec<(Span, Span)> = []
+    while own.len() < count && at + 2 <= s.to {
+        let from = at + 2
+        let to = from + w.u16(at).to_u64()
+        at = to
+        let st = Style { up: 0, is_chars: false, id: 0xFFF, chars: Chars {}, lines: Lines {} }
+        let spans = (NOTHING, NOTHING)
+        if to > s.to { break }
+        if to - from >= base + 2 && base >= 8 {
+            st.id = w.u16(from) & 0xFFF
+            let kind = w.u16(from + 2) & 15
+            st.is_chars = kind == 2
+            st.up = w.u16(from + 2) >> 4
+            st.up = if st.up == 0xFFF { 0 } else { st.up + 1 }
+            if st.id >= 1 && st.id <= 9 { st.lines.para.outline = (st.id - 1).to_u8() }
+            if st.id == 62 { st.lines.para.outline = 0 }
+            let name = from + base
+            let n = if w.old { (w.u16(name) & 0xFF).to_u64() } else { w.u16(name).to_u64() * 2 }
+            let p = name + n + (if w.old { 2 } else { 4 })
+            if name + 2 + n <= to {
+                let text: Vec<u8> = []
+                if w.old { text.push_bytes(w.stream(.Table)[name + 1..name + 1 + n]) } else { docread.ole.push_utf16(w.stream(.Table)[name + 2..name + 2 + n], mut text) }
+                // Other names for the style follow after commas.
+                let cut = std.bytes.find_byte(text, 0, text.len(), ',')
+                let plain = std.text.ascii_lower_str(std.text.from_utf8_lossy(text.view_of()[..cut]))
+                st.lines.para.code = plain == "html preformatted" || plain == "source code" || plain == "code"
+            }
+            for k in 0u64..3 {
+                p += (p - from) % 2
+                if p + 2 > to { break }
+                let size = w.u16(p).to_u64()
+                let part = Span { stream: .Table, from: std.num.min(p + 2, to), to: std.num.min(p + 2 + size, to) }
+                p += 2 + size
+                // The style's own number comes before the changes to the paragraph.
+                if kind == 1 && k == 0 { spans.0 = Span { from: std.num.min(part.from + 2, part.to), ..part } }
+                if kind == 1 && k == 1 || kind == 2 && k == 0 { spans.1 = part }
+            }
+        }
+        w.styles.push(st)
+        own.push(spans)
+    }
+    // A style is worked out after the one it is based on, and only once. A circle has to end too.
+    let done: Vec<bool> = Vec.filled(own.len(), false)
+    for i in 0..own.len() {
+        let chain: Vec<u64> = [i]
+        while chain.len() < 16 {
+            let k = chain[chain.len() - 1]
+            let up = w.styles[k].up.to_u64()
+            if done[k] || up == 0 || up > own.len() || w.styles[up - 1].is_chars != w.styles[i].is_chars { break }
+            chain.push(up - 1)
+        }
+        let k = chain.len()
+        while k > 0 {
+            k -= 1
+            let n = chain[k]
+            if done[n] { continue }
+            done[n] = true
+            let st = w.styles.view_of()[n]
+            let chars = Chars {}
+            let lines = Lines {}
+            if k + 1 < chain.len() {
+                chars = w.styles[chain[k + 1]].chars
+                lines = w.styles[chain[k + 1]].lines
+            }
+            if st.lines.para.outline != docread.docx.UNSET { lines.para.outline = st.lines.para.outline }
+            lines.para.code = lines.para.code || st.lines.para.code
+            lines.para.style = n.to_u32() + 1
+            w.change_lines(mut lines, own[n].0)
+            let before = chars
+            w.change_chars(mut chars, before, w.bytes(own[n].1))
+            w.styles[n].chars = chars
+            w.styles[n].lines = lines
+        }
+    }
+}
+
+/// Whether the characters in this code page can take two bytes.
+fn is_far(page: u32) -> bool { page == 932 || page == 936 || page == 949 || page == 950 }
+
+fn Word.load_fonts(mut w: Word, count_of: u64) {
+    let s = w.part(15)
+    let at = s.from + (if w.old { 2 } else { 4 })
+    while at < s.to && w.fonts.len() < count_of {
+        let to = std.num.min(at + 1 + (w.u16(at) & 0xFF).to_u64(), s.to)
+        let name: Vec<u8> = []
+        let from = at + (if w.old { 6 } else { 40 })
+        let i = from
+        while i < to {
+            let c = if w.old { w.u16(i) & 0xFF } else { w.u16(i) }
+            if c == 0 { break }
+            name.push(if c < 0x80 { c.to_u8() } else { '?' })
+            i += if w.old { 1 } else { 2 }
+        }
+        let set = w.u16(at + 4) & 0xFF
+        let page: u32 = if set < 2 { 0 } else { docread.codepage.of_charset(set) }
+        if w.far_page == 0 && is_far(page) { w.far_page = page }
+        w.fonts.push(Font { symbol: docread.symbols.symbol_font(std.text.from_utf8_lossy(name)), page })
+        at = to
+    }
+    if w.far_page == 0 { w.far_page = 932 }
+}
+
+/// The styles in the form that the `.docx` reader uses.
+fn Word.sheet(w: Word) -> docread.docx.Styles {
+    let out = docread.docx.Styles.new()
+    for s in w.styles { out.list.push(docread.docx.Style { base: "", para: s.lines.para, look: s.chars.look, up: 0 }) }
+    out
+}
+
+priv fn format_of(n: u32) -> docread.docx.Format {
+    match n {
+        1 => .BigRoman,
+        2 => .Roman,
+        3 => .BigLetter,
+        4 => .Letter,
+        10 | 33 | 35 | 37 | 39 => .Chinese,
+        22 => .Zero,
+        23 => .Bullet,
+        30 => .Stem,
+        0xFF => .None,
+        _ => .Decimal,
+    }
+}
+
+/// Reads one level of a list, and moves `at` past it.
+priv fn Word.level(w: Word, mut at: u64, end: u64) -> docread.docx.Level {
+    let d = w.stream(.Table)
+    let format = format_of(w.u16(at + 4) & 0xFF)
+    let start = w.u32(at)
+    let keeps = w.u16(at + 5) & 8 != 0
+    let sizes = w.u16(at + 24)
+    at += 28 + (sizes & 0xFF).to_u64() + (sizes >> 8).to_u64()
+    let n = w.u16(at).to_u64()
+    at += 2
+    let label: Vec<u8> = []
+    let numbers: u64 = 0
+    // A label is a few characters; a long one could fill memory when it repeats.
+    if n <= 64 && at + n * 2 <= end {
+        for i in 0..n {
+            // The number of a level stands for the number at that level.
+            if w.u16(at + i * 2) < 9 {
+                numbers += 1
+                if numbers > 9 { break }
+                label.push('%')
+                label.push('1' + d[at + i * 2])
+            } else { docread.ole.push_utf16(d[at + i * 2..at + i * 2 + 2], mut label) }
+        }
+    }
+    at = std.num.min(at + n * 2, end)
+    docread.docx.Level { format, start: std.num.min(start, 1_000_000), label: std.text.from_utf8_lossy(label), style: "", keeps }
+}
+
+/// Reads the lists, and the uses of them that paragraphs name.
+fn Word.load_lists(w: Word, mut sheet: docread.docx.Styles) -> docread.docx.Numbering {
+    let all = docread.docx.Numbering.new()
+    if w.old { return all }
+    let end = w.stream(.Table).len
+    let s = w.part(73)
+    let count = std.num.min(w.u16(s.from).to_u64(), (s.to - s.from) / 28)
+    let at = s.from + 2 + count * 28
+    let by_id: Vec<(u32, u64)> = []
+    for i in 0..count {
+        let d = s.from + 2 + i * 28
+        let list = docread.docx.List { id: i.to_i64(), levels: [], link: "", counts: [0; 9] }
+        for k in 0..(if w.u16(d + 26) & 1 == 1 { 1u64 } else { 9 }) {
+            if at + 28 > end { break }
+            let level = w.level(mut at, end)
+            let style = w.u16(d + 8 + k * 2)
+            if style != 0xFFF {
+                level.style = "${style}"
+                sheet.by_id.insert("${style}", style + 1)
+            }
+            list.levels.push(level)
+        }
+        all.lists.push(list)
+        by_id.push((w.u32(d), i))
+    }
+    std.sort.sort_by_key(mut by_id) { x => x.0 }
+    let u = w.part(74)
+    let uses = std.num.min(w.u32(u.from).to_u64(), (u.to - u.from) / 16)
+    at = u.from + 4 + uses * 16
+    for i in 0..uses {
+        let d = u.from + 4 + i * 16
+        let num = docread.docx.Num { id: i.to_i64() + 1, list: -1, starts: [0; 9] }
+        let lo: u64 = 0
+        let hi = by_id.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if by_id[mid].0 < w.u32(d) { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < by_id.len() && by_id[lo].0 == w.u32(d) { num.list = by_id[lo].1.to_i64() }
+        at += 4
+        for _ in 0..w.u16(d + 12) & 0xFF {
+            if at + 8 > end { break }
+            let flags = w.u32(at + 4)
+            let k = (flags & 15).to_u64()
+            if k < 9 && flags & 16 != 0 { num.starts[k] = std.num.min(w.u32(at), 1_000_000) + 1 }
+            at += 8
+            if flags & 32 != 0 {
+                // A level of its own makes this a list of its own.
+                let level = w.level(mut at, end)
+                if num.list >= 0 && num.list < count.to_i64() && all.lists.len() < MAX_LISTS {
+                    let list = all.lists[num.list.to_u64()].clone()
+                    num.list = all.lists.len().to_i64()
+                    list.id = num.list
+                    all.lists.push(list)
+                }
+                if num.list >= 0 && k < all.lists[num.list.to_u64()].levels.len() {
+                    level.style = all.lists[num.list.to_u64()].levels[k].style.clone()
+                    all.lists[num.list.to_u64()].levels[k] = level
+                }
+            }
+        }
+        all.nums.push(num)
+    }
+    all
+}

@@ -4,6 +4,13 @@ namespace docread.pdf
 /// Object numbers above this are refused (ISO 32000 annex C gives 8,388,607).
 const MAX_OBJECTS: u64 = 8_388_608
 const MAX_PAGES: u64 = 1_000_000
+/// What a file may ask for, in all and on top of that for each of its bytes: about three times what the
+/// most demanding of 5,400 real files takes.
+const WORK: u64 = 25_000_000
+const WORK_PER_BYTE: u64 = 8
+const ROOM: u64 = 256_000_000
+const ROOM_PER_BYTE: u64 = 16
+const MAX_ROOM: u64 = 768_000_000
 
 @derive(Copy, Eq)
 pub enum Slot {
@@ -24,13 +31,41 @@ struct ObjStream {
 
 pub struct Doc {
     pub data: Vec<u8>
+    /// How many steps may still be spent on the document. A few bytes can name a large object again and again, or unpack to
+    /// gigabytes, so everything that reads or unpacks takes from this. A step is about 50 nanoseconds. At 0 nothing more is read.
+    pub work: u64
+    /// How many bytes may still be kept of it. When they run out, so does `work`.
+    pub room: u64
+    /// A stream was longer than is read, or a damaged file took more to repair.
+    pub cut: bool
     pub slots: Vec<Slot>
     pub trailer: Dict
     streams: Map<u64, ObjStream>
     rebuilt: bool
     lock: Option<Lock>
-    /// Layers that are switched off, once they have been looked up.
-    pub layers_off: Option<Vec<u64>>
+    /// Whether each layer, or group of layers, is switched off, by object number. Once they are looked up, 0 is one of them.
+    pub layers: Map<u64, bool>
+    /// Resources written in a page itself, numbered from `MAX_OBJECTS` on, as many pages can share them.
+    own: Vec<Obj>
+    /// The dictionaries used last, by object number, and which of them goes next.
+    near: Vec<(u64, Dict)>
+    turn: u64
+}
+
+/// What it takes to look up an entry among the resources and read it, if it is small.
+const ENTRY_OPS: u64 = 10
+
+/// How many dictionaries `Doc.near` holds.
+const NEAR_BY: u64 = 8
+
+fn spend(mut work: u64, n: u64) { work = if work > n { work - n } else { 0 } }
+
+/// Takes `n` bytes from the room that is left.
+fn Doc.keep(mut doc: Doc, n: u64) {
+    if n < doc.room { doc.room -= n } else {
+        doc.room = 0
+        doc.work = 0
+    }
 }
 
 pub struct Page {
@@ -42,23 +77,36 @@ pub struct Page {
     pub crop: [f64; 4]
     /// The size of the sheet, for pages without a crop box.
     pub media: [f64; 4]
+    /// How many points one unit of the page's own measures is.
+    pub unit: f64
     /// The page's object number, or 0.
     pub num: u64
+    pub annots: Obj
 }
 
 /// Opens a PDF, falling back to a full scan when its cross-reference data is damaged.
 pub fn Doc.open(move data: Vec<u8>) -> Doc fails { Error } {
     let head = std.num.min(data.len(), 1024)
     let start = std.bytes.find(data, 0, head, "%PDF-")
-    if start >= head { fail Error.NotPdf }
+    if start >= head {
+        if !no_header(data) { fail Error.NotPdf }
+        start = 0
+    }
     // Offsets count from the header, so drop anything a mail gateway put in front of it.
     if start > 0 { data.consume(start) }
-    let doc = Doc { data: move data, slots: [], trailer: Dict.new(), streams: Map.new(), rebuilt: false, lock: .None, layers_off: .None }
+    let size = data.len()
+    let doc = Doc { data: move data, work: WORK + size * WORK_PER_BYTE, room: std.num.min(ROOM + size * ROOM_PER_BYTE, MAX_ROOM), cut: false, slots: [], trailer: Dict.new(), streams: Map.new(), rebuilt: false, lock: .None, layers: Map.new(), own: [], near: [], turn: 0 }
     let ok = (try load_xref(mut doc)).is_ok()
     find_key(mut doc)
     if !ok || !has_catalog(mut doc) { rebuild(mut doc) }
     if doc.trailer.has("Encrypt") && doc.lock is .None { fail Error.Encrypted }
     doc
+}
+
+/// Whether a file starts like a PDF but for the line that says so.
+pub fn no_header(data: [u8]) -> bool {
+    let head = std.num.min(data.len(), 64)
+    head > 0 && data[0] == '%' && std.bytes.find(data, 0, head, " 0 obj") < head
 }
 
 /// Object streams are encrypted too, so the key is needed before anything is looked up in one.
@@ -73,17 +121,21 @@ priv fn has_catalog(mut doc: Doc) -> bool {
 
 priv fn set_slot(mut doc: Doc, num: u64, slot: Slot, replace: bool) {
     if num >= MAX_OBJECTS { return }
-    if doc.slots.len() <= num { doc.slots.reserve(num + 1 - doc.slots.len()) }
+    if doc.slots.len() <= num {
+        let more = num + 1 - doc.slots.len()
+        doc.keep(more * 24)
+        doc.slots.reserve(more)
+    }
     while doc.slots.len() <= num { doc.slots.push(.Unknown) }
     if replace || doc.slots[num] is .Unknown { doc.slots[num] = slot }
 }
 
 /// Adds the entries of an older trailer without overriding newer ones.
 priv fn merge_trailer(mut doc: Doc, d: Dict) {
-    for i in 0..d.keys.len() {
-        if !doc.trailer.has(d.keys[i]) {
-            doc.trailer.keys.push(d.keys[i].clone())
-            doc.trailer.vals.push(d.vals[i].clone())
+    for key in ["Root", "Encrypt", "ID"] {
+        if !doc.trailer.has(key) && d.has(key) {
+            doc.trailer.keys.push(key.clone())
+            doc.trailer.vals.push(d.at(key))
         }
     }
 }
@@ -135,7 +187,8 @@ priv fn read_table(mut doc: Doc, from: u64) -> Dict fails { Error } {
 
 /// Reads a PDF 1.5 cross-reference stream. Returns its dictionary, which doubles as the trailer.
 priv fn read_xref_stream(mut doc: Doc, off: u64) -> Dict fails { Error } {
-    let ind = read_indirect(doc.data, off)?
+    let end = off
+    let ind = read_indirect(doc.data, mut end)?
     let .Stream { dict, at, .. } = ind.obj else { fail Error.Malformed { what: "expected a cross-reference stream", at: off } }
     if !dict.has("W") { fail Error.Malformed { what: "cross-reference stream has no /W", at: off } }
     let data = doc.stream_data(dict, at, 0)
@@ -152,6 +205,7 @@ priv fn read_xref_stream(mut doc: Doc, off: u64) -> Dict fails { Error } {
         ranges.push(0)
         ranges.push(dict.at("Size").uint() ?? 0)
     }
+    spend(mut doc.work, data.len() / 8)
     let p: u64 = 0
     let r: u64 = 0
     while r + 1 < ranges.len() {
@@ -173,6 +227,7 @@ priv fn read_xref_stream(mut doc: Doc, off: u64) -> Dict fails { Error } {
         }
         r += 2
     }
+    doc.room += data.len()
     dict
 }
 
@@ -187,12 +242,15 @@ priv fn rebuild(mut doc: Doc) {
     if doc.rebuilt { return }
     doc.rebuilt = true
     doc.slots.clear()
+    doc.near.clear()
     doc.streams = Map.new()
     let old = std.mem.replace(mut doc.trailer, Dict.new())
     let n = doc.data.len()
     let from: u64 = 0
     let packed: Vec<u64> = []
     let catalog: Option<u64> = .None
+    // A string without an end runs on to the end of the file, so that each object may hold all that follow.
+    let share = doc.work / 2
     while from < n {
         let hit = std.bytes.find(doc.data, from, n, "obj")
         if hit >= n { break }
@@ -201,7 +259,11 @@ priv fn rebuild(mut doc: Doc) {
         let p = at
         let num = read_uint(doc.data, mut p) ?? MAX_OBJECTS
         set_slot(mut doc, num, .Offset(at), true)
-        let ind = (try read_indirect(doc.data, at)).ok()
+        if share == 0 { continue }
+        let end = at
+        let ind = (try read_indirect(doc.data, mut end)).ok()
+        spend(mut share, (end - at) / PARSED)
+        spend(mut doc.work, (end - at) / PARSED)
         if ind is .Some(found) {
             let dict = found.obj.to_dict()
             if dict.is_name("Type", "Catalog") { catalog = .Some(num) }
@@ -214,16 +276,20 @@ priv fn rebuild(mut doc: Doc) {
         }
     }
     from = 0
-    while from < n {
+    while from < n && share > 0 {
         let hit = std.bytes.find(doc.data, from, n, "trailer")
         if hit >= n { break }
         from = hit + 7
         let p = from
-        if (try parse_obj(doc.data, mut p, 0)).ok() is .Some(t) {
+        let found = (try parse_obj(doc.data, mut p, 0)).ok()
+        spend(mut share, (p - from) / PARSED)
+        spend(mut doc.work, (p - from) / PARSED)
+        if found is .Some(t) {
             let older = std.mem.replace(mut doc.trailer, t.to_dict())
             merge_trailer(mut doc, older)
         }
     }
+    if share == 0 { doc.cut = true }
     if doc.trailer.keys.is_empty() { merge_trailer(mut doc, old) }
     find_key(mut doc)
     for s in packed {
@@ -269,12 +335,24 @@ priv fn header_start(d: [u8], hit: u64) -> Option<u64> {
     .Some(i)
 }
 
+/// How many bytes of an object are read in one step.
+const PARSED: u64 = 2
+
 /// The object numbered `num`, or null if it is missing or unreadable.
 pub fn Doc.object(mut doc: Doc, num: u64) -> Obj {
+    if doc.work == 0 { return .Null }
+    if num >= MAX_OBJECTS && num - MAX_OBJECTS < doc.own.len() {
+        spend(mut doc.work, weight(doc.own[num - MAX_OBJECTS]))
+        return doc.own[num - MAX_OBJECTS].clone()
+    }
     if num >= doc.slots.len() { return .Null }
     match doc.slots[num] {
         .Offset(at) => {
-            if (try read_indirect(doc.data, at)).ok() is .Some(ind) {
+            let end = at
+            let found = (try read_indirect(doc.data, mut end)).ok()
+            // To decrypt many short strings takes far longer than to read them.
+            spend(mut doc.work, (end - at) / PARSED * (if doc.lock is .Some(_) { 4 } else { 1 }))
+            if found is .Some(ind) {
                 if ind.num == num {
                     return if doc.lock is .Some(lock) { lock.open_strings(ind.obj, num << 16 | ind.gen & 0xFFFF) } else { ind.obj }
                 }
@@ -284,19 +362,25 @@ pub fn Doc.object(mut doc: Doc, num: u64) -> Obj {
             rebuild(mut doc)
             doc.object(num)
         }
-        .Packed { stream, index } => match doc.object_stream(stream) {
-            .Some(os) => {
+        .Packed { stream, index } => {
+            let found: Obj = .Null
+            let steps: u64 = 0
+            if doc.object_stream(stream) is .Some(os) {
                 let i = index
                 if i >= os.nums.len() || os.nums[i] != num {
                     i = 0
                     while i < os.nums.len() && os.nums[i] != num { i += 1 }
-                    if i == os.nums.len() { return .Null }
+                    steps = i / 16
                 }
-                let at = os.offsets[i]
-                (try parse_obj(os.data, mut at, 0)).ok() ?? .Null
+                if i < os.nums.len() {
+                    let at = os.offsets[i]
+                    found = (try parse_obj(os.data, mut at, 0)).ok() ?? .Null
+                    steps += (at - os.offsets[i]) / PARSED
+                }
             }
-            .None => .Null,
-        },
+            spend(mut doc.work, steps)
+            found
+        }
         _ => .Null,
     }
 }
@@ -307,7 +391,7 @@ priv fn Doc.object_stream(mut doc: Doc, num: u64) -> Option<view ObjStream> {
         // An object stream must itself sit at a plain offset; anything else could recurse forever.
         if num >= doc.slots.len() { return .None }
         let .Offset(at) = doc.slots[num] else { return .None }
-        let .Some(ind) = (try read_indirect(doc.data, at)).ok() else { return .None }
+        let .Some(ind) = (try read_indirect(doc.data, mut at)).ok() else { return .None }
         let .Stream { dict, at: body, id } = ind.obj else { return .None }
         let data = doc.stream_data(dict, body, id)
         let count = dict.at("N").uint() ?? 0
@@ -321,6 +405,7 @@ priv fn Doc.object_stream(mut doc: Doc, num: u64) -> Option<view ObjStream> {
             nums.push(id)
             offsets.push(std.num.min(first, data.len()) + std.num.min(off, data.len()))
         }
+        doc.keep(nums.len() * 32)
         doc.streams.insert(num, ObjStream { data, nums, offsets })
     }
     doc.streams.get_view(num)
@@ -328,7 +413,10 @@ priv fn Doc.object_stream(mut doc: Doc, num: u64) -> Option<view ObjStream> {
 
 /// Follows references until something that is not a reference.
 pub fn Doc.resolve(mut doc: Doc, o: Obj) -> Obj {
-    let .Ref { num, .. } = o else { return o.clone() }
+    let .Ref { num, .. } = o else {
+        spend(mut doc.work, weight(o))
+        return o.clone()
+    }
     for _ in 0..16 {
         let next = doc.object(num)
         if next is .Ref { num: further, .. } { num = further } else { return next }
@@ -338,10 +426,60 @@ pub fn Doc.resolve(mut doc: Doc, o: Obj) -> Obj {
 
 /// `key` of `d`, resolved.
 pub fn Doc.get(mut doc: Doc, d: Dict, key: str) -> Obj {
+    if doc.work == 0 { return .Null }
     for i in 0..d.keys.len() {
-        if d.keys[i] == key { return doc.resolve(d.vals[i]) }
+        if d.keys[i] == key {
+            spend(mut doc.work, i / 16)
+            return doc.resolve(d.vals[i])
+        }
+    }
+    spend(mut doc.work, d.keys.len() / 16)
+    .Null
+}
+
+/// What `name` stands for among the resources of one kind, such as the fonts. References are not followed.
+pub fn Doc.entry(mut doc: Doc, res: Dict, kind: str, name: str) -> Obj {
+    for i in 0..res.keys.len() {
+        if res.keys[i] != kind { continue }
+        spend(mut doc.work, ENTRY_OPS)
+        if res.vals[i] is .Dict(d) {
+            spend(mut doc.work, d.keys.len() / 16)
+            return d.at(name)
+        }
+        let .Ref { num, .. } = res.vals[i] else { return .Null }
+        let k: u64 = 0
+        while k < doc.near.len() && doc.near[k].0 != num { k += 1 }
+        if k == doc.near.len() {
+            let found = (num, doc.object(num).to_dict())
+            // Reading it may have shown that the table is wrong, and cleared the list.
+            k = doc.near.len()
+            if k < NEAR_BY { doc.near.push(found) } else {
+                k = doc.turn
+                doc.near[k] = found
+                doc.turn = (k + 1) % NEAR_BY
+            }
+        }
+        spend(mut doc.work, doc.near[k].1.keys.len() / 16)
+        return doc.near[k].1.at(name)
     }
     .Null
+}
+
+/// What it takes to copy `o`, in steps.
+priv fn weight(o: Obj) -> u64 {
+    match o {
+        .Str(b) => b.len() / 16,
+        .Arr(items) => items.len() + total(items),
+        .Dict(d) => d.vals.len() + total(d.vals),
+        .Stream { dict, .. } => dict.vals.len() + total(dict.vals),
+        _ => 0,
+    }
+}
+
+priv fn total(items: Vec<Obj>) -> u64 {
+    let sum: u64 = 0
+    for it in items { sum += weight(it) }
+    sum
 }
 
 /// The raw bytes of a stream whose data starts at `at`, trusting /Length only if `endstream` follows.
@@ -354,7 +492,8 @@ priv fn Doc.raw_range(mut doc: Doc, dict: Dict, at: u64) -> (u64, u64) {
             let direct: Option<u64> = .None
             if num < doc.slots.len() {
                 if doc.slots[num] is .Offset(off) {
-                    if (try read_indirect(doc.data, off)).ok() is .Some(ind) {
+                    let p = off
+                    if (try read_indirect(doc.data, mut p)).ok() is .Some(ind) {
                         if ind.num == num { direct = ind.obj.uint() }
                     }
                 }
@@ -376,12 +515,25 @@ priv fn Doc.raw_range(mut doc: Doc, dict: Dict, at: u64) -> (u64, u64) {
     (at, end)
 }
 
-/// The decoded bytes of a stream. Image codecs yield nothing, since there is no text in them.
+/// The decoded bytes of a stream, as far as the limits allow. Image codecs yield nothing, since there is no text in them.
+/// The bytes are taken from `doc.room`: give them back when they are not kept.
 pub fn Doc.stream_data(mut doc: Doc, dict: Dict, at: u64, id: u64) -> Vec<u8> {
     let filters = doc.filters(dict)
     let (from, to) = doc.raw_range(dict, at)
     let raw = doc.data.view_of()[from..to]
-    if doc.locked(dict, id, filters) is .Some(lock) { decode(lock.open(raw, id), filters) } else { decode(raw, filters) }
+    let work = doc.work
+    spend(mut work, raw.len() / 16)
+    let most = std.num.min(doc.room / 4, work * 16)
+    let out = if doc.locked(dict, id, filters) is .Some(lock) {
+        spend(mut work, raw.len() / 2)
+        decode(lock.open(raw, id), filters, most, mut work)
+    } else {
+        decode(raw, filters, most, mut work)
+    }
+    doc.work = work
+    doc.cut = doc.cut || out.len() >= most
+    doc.keep(out.len())
+    out
 }
 
 /// A copy of a stream's bytes that is not decoded yet.
@@ -390,6 +542,8 @@ pub fn Doc.stored(mut doc: Doc, dict: Dict, at: u64, id: u64) -> Stored {
     let (from, to) = doc.raw_range(dict, at)
     let raw = doc.data.view_of()[from..to]
     let bytes = if doc.locked(dict, id, filters) is .Some(lock) { lock.open(raw, id) } else { raw.to_vec() }
+    doc.keep(bytes.len())
+    spend(mut doc.work, bytes.len() / 16)
     Stored { bytes, filters }
 }
 
@@ -489,7 +643,18 @@ priv fn collect_pages(mut doc: Doc) -> Vec<Page> {
         }
         let d = doc.resolve(next.node).to_dict()
         if d.keys.is_empty() { continue }
-        let resources = if d.has("Resources") { d.at("Resources") } else { next.resources.clone() }
+        let resources = if d.has("Resources") { doc.share(d.at("Resources")) } else { next.resources.clone() }
+        if d.has("Resources") && !(next.resources is .Null) {
+            // Resources replace the parent's, but where they name no fonts, viewers use the parent's.
+            let own = doc.resolve(resources).to_dict()
+            let inherited = doc.resolve(next.resources).to_dict()
+            let fonts = doc.share(inherited.at("Font"))
+            if !own.has("Font") && !(fonts is .Null) {
+                own.keys.push("Font")
+                own.vals.push(fonts)
+                resources = doc.share(.Dict(own))
+            }
+        }
         let rotate = match doc.get(d, "Rotate") {
             .Int(v) => v,
             _ => next.rotate,
@@ -507,9 +672,26 @@ priv fn collect_pages(mut doc: Doc) -> Vec<Page> {
             }
         }
         let turn = ((rotate % 360 + 360) % 360).to_u64() / 90 * 90
-        out.push(Page { contents: d.at("Contents"), resources, rotate: turn, crop, media, num: id })
+        let unit = doc.get(d, "UserUnit").num() ?? 1.0
+        if !(unit > 0.0 && unit < 1.0e5) { unit = 1.0 }
+        out.push(Page { contents: d.at("Contents"), resources, rotate: turn, crop, media, unit, num: id, annots: d.at("Annots") })
     }
     out
+}
+
+/// Gives what is written in place a number, and the dictionaries in it too.
+priv fn Doc.share(mut doc: Doc, move o: Obj) -> Obj {
+    if !(o is .Dict(_)) { return o }
+    doc.keep(200 + weight(o) * 100)
+    let own = (move o).to_dict()
+    for i in 0..own.vals.len() {
+        if own.vals[i] is .Dict(_) {
+            let inner = std.mem.replace(mut own.vals[i], .Ref { num: MAX_OBJECTS + doc.own.len(), gen: 0 })
+            doc.own.push(inner)
+        }
+    }
+    doc.own.push(.Dict(own))
+    .Ref { num: MAX_OBJECTS + doc.own.len() - 1, gen: 0 }
 }
 
 /// The page's content, with an array of streams joined by newlines.
@@ -521,6 +703,10 @@ pub fn Doc.page_content(mut doc: Doc, page: Page) -> Vec<u8> {
         o => parts.push(o.clone()),
     }
     for part in parts {
+        if out.len() > doc.room / 4 {
+            doc.cut = true
+            break
+        }
         if doc.resolve(part) is .Stream { dict, at, id } {
             let data = doc.stream_data(dict, at, id)
             if out.is_empty() {

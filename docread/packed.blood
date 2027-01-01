@@ -1,0 +1,178 @@
+/// A result as the JavaScript side takes it: whole numbers of 32 bits, then all texts one after the other in UTF-8.
+/// Each text has its length among the numbers, and lengths and offsets count UTF-16 units, as JavaScript does.
+namespace docread
+
+/// Where the next number and the next text go.
+struct Cursor { number: u64, text: u64 }
+
+priv fn Cursor.int(mut c: Cursor, v: i64, mut out: [u8]) {
+    std.bytes.store_u32_le_slice(mut out, c.number, (std.num.clamp(v, -2_147_483_648, 2_147_483_647) & 0xFFFF_FFFF).to_u32())
+    c.number += 4
+}
+
+priv fn Cursor.count(mut c: Cursor, v: u64, mut out: [u8]) { c.int(std.num.min(v, 2_147_483_647).to_i64(), mut out) }
+
+priv fn Cursor.str(mut c: Cursor, s: str, mut out: [u8]) {
+    c.count(std.text.utf16_count(s), mut out)
+    std.slice.copy_bytes(mut out[c.text..c.text + s.len()], s)
+    c.text += s.len()
+}
+
+/// A length in tenths of a point.
+priv fn Cursor.length(mut c: Cursor, v: f64, mut out: [u8]) { c.int((std.f64.max(std.f64.min(v, 1.0e8), -1.0e8) * 10.0).round().to_i64(), mut out) }
+
+priv fn Cursor.place(mut c: Cursor, p: model.Place, boxes: bool, mut out: [u8]) {
+    c.count(p.part, mut out)
+    c.count(p.row.to_u64(), mut out)
+    c.count(p.col.to_u64(), mut out)
+    if boxes { for v in [p.x0, p.y0, p.x1, p.y1] { c.length(v, mut out) } }
+}
+
+priv fn has_box(p: model.Place) -> bool { p.x1 != 0.0 || p.y1 != 0.0 }
+
+/// Turns byte offsets into UTF-16 ones. They come in rising order, or nearly: going back costs a fresh start.
+struct Units { at: u64, units: u64, ascii: bool }
+
+priv fn Units.to(mut u: Units, text: str, byte: u64) -> u64 {
+    if u.ascii { return byte }
+    if byte < u.at {
+        u.at = 0
+        u.units = 0
+    }
+    u.units += std.text.utf16_count(text[u.at..byte])
+    u.at = byte
+    u.units
+}
+
+/// Numbers in front of everything: eleven, and the lengths of two texts.
+const HEAD: u64 = 13
+
+/// Writes what every result starts with, and gives how long the whole will be. If that is over `out.len`, nothing is written.
+priv fn start(kind: Kind, pages: u64, n: Notes, text: str, numbers: u64, texts: u64, boxes: bool, mut c: Cursor, mut out: [u8]) -> u64 {
+    let whole = (HEAD + numbers) * 4 + kind.name().len() + text.len() + texts
+    if whole > out.len() { return whole }
+    c.text = (HEAD + numbers) * 4
+    c.count(c.text / 4, mut out)
+    c.count(pages, mut out)
+    c.count(n.scanned_pages, mut out)
+    c.count(n.unknown_characters, mut out)
+    c.int((if n.truncated { 1 } else { 0 }) + (if n.left_out { 2 } else { 0 }) + (if boxes { 4 } else { 0 }), mut out)
+    whole
+}
+
+/// Writes the document to `out` and gives its length, which is over `out.len` if it did not fit.
+pub fn Reading.pack(r: Reading, mut out: [u8]) -> u64 {
+    let d = r.document
+    let boxes = false
+    for s in d.spots { boxes = boxes || has_box(s.place) }
+    for b in d.blocks { boxes = boxes || has_box(b.place) }
+    for h in d.hidden { boxes = boxes || has_box(h.place) }
+    for x in d.running { boxes = boxes || has_box(x.place) }
+    let place: u64 = if boxes { 7 } else { 3 }
+    let texts: u64 = 0
+    for p in d.parts { texts += p.name.len() }
+    for h in d.hidden { texts += h.why.name().len() + h.text.len() }
+    for x in d.running { texts += x.text.len() }
+    for a in r.attachments { texts += a.name.len() + a.media.len() }
+    let numbers = d.blocks.len() * (5 + place) + d.spots.len() * (2 + place) + d.parts.len() * 3 + d.hidden.len() * (2 + place) + d.running.len() * (1 + place) + r.attachments.len() * 3
+    let c = Cursor { number: 0, text: 0 }
+    let whole = start(r.kind, d.parts.len(), r.notes, d.text, numbers, texts, boxes, mut c, mut out)
+    if whole > out.len() { return whole }
+    for n in [d.blocks.len(), d.spots.len(), d.parts.len(), d.hidden.len(), d.running.len(), r.attachments.len()] { c.count(n, mut out) }
+    c.str(r.kind.name(), mut out)
+    c.str(d.text, mut out)
+    let ascii = std.text.is_ascii(d.text)
+    let u = Units { at: 0, units: 0, ascii }
+    for b in d.blocks {
+        let (kind, level, number): (i64, u8, u32) = match b.kind {
+            .Paragraph => (0, 0, 0),
+            .Heading { level } => (1, level, 0),
+            .Item { level, number } => (2, level, number),
+            .Table => (3, 0, 0),
+            .Code => (4, 0, 0),
+            .Note => (5, 0, 0),
+        }
+        c.int(kind, mut out)
+        c.int(level.to_i64(), mut out)
+        c.int(number.to_i64(), mut out)
+        c.count(u.to(d.text, b.from), mut out)
+        c.count(u.to(d.text, b.to), mut out)
+        c.place(b.place, boxes, mut out)
+    }
+    u = Units { at: 0, units: 0, ascii }
+    for s in d.spots {
+        c.count(u.to(d.text, s.from), mut out)
+        c.count(u.to(d.text, s.to), mut out)
+        c.place(s.place, boxes, mut out)
+    }
+    for p in d.parts {
+        c.str(p.name, mut out)
+        c.length(p.width, mut out)
+        c.length(p.height, mut out)
+    }
+    for h in d.hidden {
+        c.str(h.why.name(), mut out)
+        c.str(h.text, mut out)
+        c.place(h.place, boxes, mut out)
+    }
+    for x in d.running {
+        c.str(x.text, mut out)
+        c.place(x.place, boxes, mut out)
+    }
+    for a in r.attachments {
+        c.str(a.name, mut out)
+        c.str(a.media, mut out)
+        c.count(a.size, mut out)
+    }
+    whole
+}
+
+/// The same for `Text`.
+pub fn Text.pack(t: Text, mut out: [u8]) -> u64 {
+    let c = Cursor { number: 0, text: 0 }
+    let whole = start(t.kind, t.pages, t.notes, t.text, 0, 0, false, mut c, mut out)
+    if whole > out.len() { return whole }
+    for _ in 0..6 { c.count(0, mut out) }
+    c.str(t.kind.name(), mut out)
+    c.str(t.text, mut out)
+    whole
+}
+
+/// What a WebAssembly build gives back: the length of the result in `out`, -100 less that length if it did not fit, or
+/// what went wrong, as the number that the JavaScript side knows it by.
+pub fn answer(r: std.Result<Reading, Error>, mut out: [u8]) -> i32 {
+    match r {
+        .Ok(x) => length(x.pack(mut out), out.len()),
+        .Err(e) => e.number(),
+    }
+}
+
+/// The same for `Text`.
+pub fn answer_text(r: std.Result<Text, Error>, mut out: [u8]) -> i32 {
+    match r {
+        .Ok(x) => length(x.pack(mut out), out.len()),
+        .Err(e) => e.number(),
+    }
+}
+
+/// The bytes of an attached file, or -6 if there is none with this number.
+pub fn answer_attachment(r: Option<Vec<u8>>, mut out: [u8]) -> i32 {
+    let .Some(x) = r else { return -6 }
+    if x.len() <= out.len() { std.slice.copy_bytes(mut out[0..x.len()], x) }
+    length(x.len(), out.len())
+}
+
+priv fn length(n: u64, room: u64) -> i32 {
+    if n >= 2_000_000_000 { return -4 }
+    if n <= room { n.to_i32() } else { (-100 - n.to_i64()).to_i32() }
+}
+
+priv fn Error.number(e: Error) -> i32 {
+    match e {
+        .UnknownFormat => -1,
+        .NeedsPassword => -2,
+        .LegacyOffice => -3,
+        .Damaged => -4,
+        .Protected => -5,
+    }
+}

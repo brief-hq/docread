@@ -1,9 +1,9 @@
-/// The WebAssembly build of `docread` with the Chinese, Japanese and Korean tables. Not part of the library.
+/// The WebAssembly build of `docread` for everything, with the tables for Chinese, Japanese and Korean. Not part of the library.
 Package {
     name: "docread_wasm_cjk"
     src: "."
     entry: "docread_wasm_cjk.root"
     caps: []
-    ffi: Ffi { symbols: ["docread_read", "docread_text"] }
+    ffi: Ffi { symbols: ["docread_read", "docread_text", "docread_attachment"] }
     deps: [Dep { name: "docread", caps: [] }]
 }

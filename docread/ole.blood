@@ -1,0 +1,315 @@
+/// OLE compound files, the container of Office 97-2003 documents and Outlook messages.
+///
+/// A compound file holds streams (files) in storages (folders):
+///
+/// ```
+/// let f = docread.ole.File.open(data, docread.ole.Limits {})?
+/// let book = f.stream(data, "Workbook")?                  // Option<Vec<u8>>; "A/B" is stream B in storage A
+/// for i in f.entries[0].children {                        // entry 0 is the root storage
+///     let e = f.entries.view_of()[i]                      // e.name, e.size, e.is_stream, e.parent, e.children
+///     if e.name.starts_with("__attach") {
+///         if f.child(i, "__properties_version1.0") is .Some(p) { let bytes = f.read(data, p)? }
+///     }
+/// }
+/// ```
+///
+/// `path(i)` gives the whole path of an entry. Names ignore ASCII case and keep a control character in front, as in
+/// "\u{5}SummaryInformation". A stream of a damaged file can be shorter than its `size`: what is left of it is returned.
+namespace docread.ole
+
+@derive(Copy)
+pub struct Limits {
+    /// Most streams and storages. The others are left out.
+    pub entries: u64 = 65_536
+    /// Most bytes all reads together may return, because many entries can name the same bytes.
+    pub total_bytes: u64 = 1_073_741_824
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Does not start like a compound file.
+    NotOle
+    /// The header or the directory is unusable.
+    Damaged
+    /// The reads come to more than `Limits.total_bytes`.
+    TooLarge
+}
+
+pub struct Entry {
+    pub name: str
+    /// A stream, not a storage.
+    pub is_stream: bool
+    /// Bytes in the stream, as the directory says.
+    pub size: u64
+    /// The storage it is in. The root is in itself.
+    pub parent: u64
+    /// What is in this storage, in the order the entries were made.
+    pub children: Vec<u64>
+    start: u64
+}
+
+pub struct File {
+    pub entries: Vec<Entry>
+    /// Sectors are `1 << shift` bytes.
+    shift: u64
+    /// The sectors that hold the allocation table, which says for every sector which one follows.
+    table: Vec<u64>
+    /// The same for the small sectors.
+    small_table: Vec<u64>
+    /// The sectors that hold the small sectors.
+    small: Vec<u64>
+    /// Streams below this size are in small sectors.
+    cutoff: u64
+    left: u64
+}
+
+priv const SMALL: u64 = 6
+/// Storages inside one another.
+priv const MAX_DEPTH: u64 = 64
+/// Sector numbers from here on have a meaning of their own, such as the end of a chain.
+priv const LAST: u64 = 0xFFFF_FFFA
+/// An entry of the allocation table that is not in the file.
+priv const LOST: u64 = std.u64.MAX
+
+/// Two bytes as a number, low byte first. Bytes past the end count as 0.
+pub fn u16_at(d: [u8], at: u64) -> u32 {
+    if at >= d.len { return 0 }
+    if at + 1 < d.len { d[at].to_u32() | d[at + 1].to_u32() << 8 } else { d[at].to_u32() }
+}
+
+/// Four bytes as a number, low byte first. Bytes past the end count as 0.
+pub fn u32_at(d: [u8], at: u64) -> u32 {
+    if at < d.len && d.len - at >= 4 { std.bytes.load_u32_le(d, at) } else { u16_at(d, at) | u16_at(d, std.num.min(at, d.len) + 2) << 16 }
+}
+
+/// UTF-16, low byte first, as UTF-8. Halves of a surrogate pair become U+FFFD.
+pub fn push_utf16(d: [u8], mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i + 1 < d.len {
+        let u = d[i].to_u32() | d[i + 1].to_u32() << 8
+        i += 2
+        if u < 0x80 {
+            out.push(u.to_u8())
+            continue
+        }
+        if u >= 0xD800 && u < 0xE000 {
+            let low = u16_at(d, i)
+            if u < 0xDC00 && low >= 0xDC00 && low < 0xE000 {
+                u = 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00)
+                i += 2
+            } else { u = 0xFFFD }
+        }
+        let _ = out.push_scalar(u)
+    }
+}
+
+pub fn File.open(data: [u8], limits: Limits) -> File fails { Error } {
+    if !data.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") { fail .NotOle }
+    let shift = u16_at(data, 30).to_u64()
+    if shift != 9 && shift != 12 { fail .Damaged }
+    let f = File { entries: [], shift, table: [], small_table: [], small: [], cutoff: u32_at(data, 56).to_u64(), left: limits.total_bytes }
+    f.load_table(data)
+    f.load_entries(data, limits)
+    if f.entries.is_empty() { fail .Damaged }
+    f.small_table = f.chain(data, u32_at(data, 60).to_u64())
+    f.small = f.chain(data, f.entries[0].start)
+    f
+}
+
+/// How many sectors the file has room for.
+priv fn File.sectors(f: File, data: [u8]) -> u64 { data.len >> f.shift }
+
+/// Where a sector starts. The header takes the place of one.
+priv fn File.offset(f: File, sector: u64) -> u64 { (sector + 1) << f.shift }
+
+/// Finds the sectors of the allocation table: 109 are listed in the header, the others in a chain of their own.
+priv fn File.load_table(mut f: File, data: [u8]) {
+    let most = f.sectors(data)
+    let at: u64 = 76
+    let end: u64 = 512
+    let next = u32_at(data, 68).to_u64()
+    for _ in 0..=most {
+        while at < end && f.table.len() < most {
+            let s = u32_at(data, at).to_u64()
+            // A gap would move all the sectors after it, so a bad number keeps its place.
+            if s < LAST { f.table.push(s) }
+            at += 4
+        }
+        if next >= most { break }
+        at = f.offset(next)
+        end = at + (1 << f.shift) - 4
+        next = u32_at(data, end).to_u64()
+    }
+}
+
+/// The sector after `s` in a chain.
+priv fn File.after(f: File, data: [u8], table: Vec<u64>, s: u64) -> u64 {
+    let i = s >> (f.shift - 2)
+    if i >= table.len() { return LOST }
+    let at = f.offset(table[i]) + (s << 2 & ((1 << f.shift) - 1))
+    if at + 4 > data.len { LOST } else { u32_at(data, at).to_u64() }
+}
+
+/// All sectors of a chain. One that runs in a circle ends after as many as the file has.
+priv fn File.chain(f: File, data: [u8], start: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let most = f.sectors(data)
+    let s = start
+    while s < most && out.len() < most {
+        out.push(s)
+        s = f.after(data, f.table, s)
+    }
+    out
+}
+
+/// What the directory says about one entry.
+@derive(Copy)
+priv struct Row { kind: u8, left: u64, right: u64, child: u64 }
+
+priv fn File.load_entries(mut f: File, data: [u8], limits: Limits) {
+    let rows: Vec<Row> = []
+    let per = (1u64 << f.shift) / 128
+    for s in f.chain(data, u32_at(data, 48).to_u64()) {
+        for k in 0..per {
+            let at = f.offset(s) + k * 128
+            if at + 128 > data.len || rows.len() >= limits.entries { break }
+            let d = data[at..at + 128]
+            let kind = d[66]
+            let n = std.num.min(u16_at(d, 64), 64).to_u64()
+            let name: Vec<u8> = []
+            if n >= 2 { push_utf16(d[..n - 2], mut name) }
+            // Files with small sectors may have rubbish in the upper half.
+            let high = if f.shift == 9 { 0 } else { u32_at(d, 124).to_u64() << 32 }
+            f.entries.push(Entry { name: std.text.from_utf8_lossy(name), is_stream: kind == 2, size: high | u32_at(d, 120).to_u64(), parent: 0, children: [], start: u32_at(d, 116).to_u64() })
+            rows.push(Row { kind, left: u32_at(d, 68).to_u64(), right: u32_at(d, 72).to_u64(), child: u32_at(d, 76).to_u64() })
+        }
+    }
+    let n = rows.len()
+    if n == 0 { return }
+    // The entries of a storage form a search tree, whose order does not matter here.
+    let seen: Vec<bool> = Vec.filled(n, false)
+    seen[0] = true
+    let open: Vec<(u64, u64, u64)> = [(rows[0].child, 0, 1)]
+    while open.len() > 0 {
+        let (i, parent, depth) = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        if i >= n || seen[i] { continue }
+        seen[i] = true
+        f.entries[i].parent = parent
+        open.push((rows[i].left, parent, depth))
+        open.push((rows[i].right, parent, depth))
+        if rows[i].kind == 1 && depth < MAX_DEPTH { open.push((rows[i].child, i, depth + 1)) }
+    }
+    // Entries that are too deep, or that a damaged tree no longer reaches, stay with the root.
+    for i in 1..n {
+        if rows[i].kind == 1 || rows[i].kind == 2 {
+            let up = f.entries[i].parent
+            f.entries[up].children.push(i)
+        }
+    }
+}
+
+/// The entry called `name` in the storage `i`.
+pub fn File.child(f: File, i: u64, name: str) -> Option<u64> {
+    for c in f.entries[i].children { if std.text.eq_ignore_ascii_case(f.entries[c].name, name) { return .Some(c) } }
+    .None
+}
+
+/// The entry at `path`, such as "ObjectPool/_1234/Workbook".
+pub fn File.find(f: File, path: str) -> Option<u64> {
+    let at: u64 = 0
+    for name in path.split("/") {
+        let .Some(c) = f.child(at, name) else { return .None }
+        at = c
+    }
+    .Some(at)
+}
+
+/// The path of an entry, or "" for the root.
+pub fn File.path(f: File, i: u64) -> str {
+    let names: Vec<str> = []
+    let at = i
+    while at != 0 {
+        names.push(f.entries[at].name.clone())
+        at = f.entries[at].parent
+    }
+    names.reverse()
+    std.text.join(names, "/")
+}
+
+/// The stream at `path`, or `.None` if there is none.
+pub fn File.stream(mut f: File, data: [u8], path: str) -> Option<Vec<u8>> fails { Error } {
+    let .Some(i) = f.find(path) else { return .None }
+    .Some(f.read(data, i)?)
+}
+
+/// The bytes of stream `i`. `data` is the file that was opened.
+pub fn File.read(mut f: File, data: [u8], i: u64) -> Vec<u8> fails { Error } {
+    let small = f.entries[i].size < f.cutoff
+    let size = std.num.min(f.entries[i].size, data.len)
+    if !f.entries[i].is_stream { size = 0 }
+    if size > f.left { fail .TooLarge }
+    f.left -= size
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let s = f.entries[i].start
+    while out.len() < size && s < LAST {
+        // Sectors that follow each other are copied in one go.
+        let first = s
+        let end = first + 1
+        if small {
+            let per = f.shift - SMALL
+            if first >> per >= f.small.len() { break }
+            s = f.after(data, f.small_table, first)
+            while s == end && end & ((1 << per) - 1) != 0 && out.len() + ((end - first) << SMALL) < size {
+                end += 1
+                s = f.after(data, f.small_table, s)
+            }
+            let from = f.offset(f.small[first >> per]) + ((first & ((1 << per) - 1)) << SMALL)
+            if !push_range(data, from, (end - first) << SMALL, size, mut out) { break }
+        } else {
+            s = f.after(data, f.table, first)
+            while s == end && out.len() + ((end - first) << f.shift) < size {
+                end += 1
+                s = f.after(data, f.table, s)
+            }
+            if !push_range(data, f.offset(first), (end - first) << f.shift, size, mut out) { break }
+        }
+        // When the table itself is cut off, the best guess is that the stream goes on in the next sector.
+        if s == LOST { s = end }
+    }
+    out
+}
+
+/// A copy of the file with storage `i` as its root and nothing outside it, or `.None` if it is not a storage.
+pub fn File.rooted(f: File, data: [u8], i: u64) -> Option<Vec<u8>> {
+    if f.entries[i].is_stream { return .None }
+    let inside: Vec<bool> = Vec.filled(f.entries.len(), false)
+    let open = f.entries[i].children.clone()
+    while open.len() > 0 {
+        let n = open.pop() catch { _ => break }
+        inside[n] = true
+        for c in f.entries[n].children { open.push(c) }
+    }
+    let out = data.to_vec()
+    let per = (1u64 << f.shift) / 128
+    let sectors = f.chain(data, u32_at(data, 48).to_u64())
+    let child: [u8] = b"\xFF\xFF\xFF\xFF"
+    for n in 0..f.entries.len() {
+        let at = f.offset(sectors[n / per]) + n % per * 128
+        if at + 128 > data.len { return .None }
+        if n == i { child = data[at + 76..at + 80] }
+        // An entry of zeros is unused.
+        if n > 0 && !inside[n] { for k in at..at + 128 { out[k] = 0 } }
+    }
+    let root = f.offset(sectors[0]) + 76
+    for k in 0u64..4 { out[root + k] = child[k] }
+    .Some(out)
+}
+
+/// Copies up to `len` bytes from `from` on, but no more than `size` in total. False at the end of the file.
+priv fn push_range(data: [u8], from: u64, len: u64, size: u64, mut out: Vec<u8>) -> bool {
+    if from >= data.len { return false }
+    let n = std.num.min(std.num.min(len, size - out.len()), data.len - from)
+    out.push_bytes(data[from..from + n])
+    true
+}

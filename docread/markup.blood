@@ -1,0 +1,252 @@
+/// XML as documents use it: a scanner over one whole part that copies nothing and expands only the five named
+/// entities and character numbers. A document type is skipped, and nothing it declares counts.
+///
+/// It is forgiving: it checks what it needs to find its way, not everything a validator would.
+namespace docread.markup
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Start
+    /// `<a/>`
+    Empty
+    End
+    Text
+    /// Text as it is, without entities.
+    Cdata
+    /// Nothing is left.
+    Eof
+    /// The data ends inside a tag, or this is no tag at all.
+    Broken
+}
+
+/// A tag or a stretch of text: bytes `from..to`, where the attributes of a tag start at `rest`.
+/// Names are numbers made by `code`, so that comparing them is cheap.
+@derive(Copy)
+pub struct Token {
+    pub kind: Kind
+    /// Some attribute starts with an x, as `xmlns` and `xml:space` do.
+    pub has_x: bool
+    /// The name without its prefix.
+    pub name: u64
+    pub prefix: u64
+    pub from: u64
+    pub to: u64
+    pub rest: u64
+}
+
+@derive(Copy)
+pub struct Attr {
+    pub name: u64
+    pub prefix: u64
+    /// The value is bytes `from..to`, with entities.
+    pub from: u64
+    pub to: u64
+}
+
+/// A name as a number. Two names of up to 8 bytes never share one.
+@inline @overflow(wrap)
+pub fn code(name: [u8]) -> u64 {
+    let n = name.len
+    if n > 8 { return mix(std.bytes.load_u64_le(name, 0), std.bytes.load_u64_le(name, n - 8), n) }
+    let v: u64 = 0
+    for i in 0..n { v = v | name[i].to_u64() << (8 * i) }
+    v
+}
+
+@inline(always) @overflow(wrap)
+priv fn mix(head: u64, tail: u64, n: u64) -> u64 { (head ^ n) * 0x9E37_79B9_7F4A_7C15 ^ tail | 1 << 63 }
+
+/// `code` for bytes that are followed by others.
+@inline(always) @overflow(wrap)
+priv fn code_at(d: [u8], from: u64, to: u64) -> u64 {
+    let n = to - from
+    if n > 8 { return mix(std.bytes.load_u64_le(d, from), std.bytes.load_u64_le(d, to - 8), n) }
+    if n == 0 { return 0 }
+    if from + 8 <= d.len { return std.bytes.load_u64_le(d, from) & std.u64.MAX >> (64 - 8 * n) }
+    code(d[from..to])
+}
+
+const NO_TOKEN: Token = Token { kind: .Broken, has_x: false, name: 0, prefix: 0, from: 0, to: 0, rest: 0 }
+
+/// The token at `at`, which moves past it. Comments and processing instructions are skipped.
+@inline @overflow(wrap)
+pub fn next(d: [u8], mut at: u64) -> Token {
+    loop {
+        let from = at
+        if from >= d.len { return Token { kind: .Eof, from, to: from, ..NO_TOKEN } }
+        if d[from] != '<' {
+            at = std.bytes.find_byte(d, from, d.len, '<')
+            return Token { kind: .Text, from, to: at, rest: at, ..NO_TOKEN }
+        }
+        if from + 1 >= d.len { break }
+        let c = d[from + 1]
+        if c == '!' || c == '?' {
+            let t = other(d, mut at)
+            if t.kind is .Eof { continue }
+            return t
+        }
+        let end = c == '/'
+        let name = from + (if end { 2 } else { 1 })
+        let colon = name
+        let i = name
+        while i < d.len && d[i] > ' ' && d[i] != '>' && d[i] != '/' {
+            if d[i] == ':' { colon = i }
+            i += 1
+        }
+        if i >= d.len { break }
+        let has_x = false
+        let close = i
+        if d[i] != '>' { close = tag_end(d, i, mut has_x) }
+        if close >= d.len { break }
+        at = close + 1
+        let local = if colon > name { colon + 1 } else { name }
+        return Token {
+            kind: if end { .End } else if d[close - 1] == '/' { .Empty } else { .Start },
+            has_x, name: code_at(d, local, i), prefix: if colon > name { code_at(d, name, colon) } else { 0 }, from, to: at, rest: i,
+        }
+    }
+    at = d.len
+    Token { kind: .Broken, from: at, to: at, ..NO_TOKEN }
+}
+
+/// Where the `>` is that ends a tag, which a quoted value may hold too, or the end of the data.
+@inline @overflow(wrap)
+priv fn tag_end(d: [u8], from: u64, mut has_x: bool) -> u64 {
+    let i = from
+    // Inside a quoted value: all ones, or 0.
+    let quoted: u32 = 0
+    let after_space: u32 = 0
+    while i + 16 <= d.len {
+        let v = std.simd.u8x16.load(d, i)
+        let single = (v == std.simd.u8x16.splat('\'')).bitmask()
+        if single != 0 { break }
+        let quotes = (v == std.simd.u8x16.splat('"')).bitmask()
+        let ends = (v == std.simd.u8x16.splat('>')).bitmask()
+        let spaces = (v <= std.simd.u8x16.splat(' ')).bitmask()
+        let xs = (v == std.simd.u8x16.splat('x')).bitmask() & (spaces << 1 | after_space)
+        after_space = spaces >> 15 & 1
+        // Bit k tells whether an odd number of quotes is at or before k.
+        let inside = quotes
+        inside = inside ^ inside << 1
+        inside = inside ^ inside << 2
+        inside = inside ^ inside << 4
+        inside = (inside ^ inside << 8 ^ quoted) & 0xFFFF
+        let out = ends & ~inside
+        if out != 0 {
+            let k = out.trailing_zeros()
+            if xs & ((1 << k) - 1) != 0 { has_x = true }
+            return i + k.to_u64()
+        }
+        if xs != 0 { has_x = true }
+        quoted = if inside >> 15 & 1 == 1 { 0xFFFF } else { 0 }
+        i += 16
+    }
+    // The end of the data is near, or a value is in single quotes.
+    i = from
+    let quote: u8 = 0
+    while i < d.len {
+        let c = d[i]
+        if quote != 0 { if c == quote { quote = 0 } } else if c == '>' { return i } else if c == '"' || c == '\'' { quote = c } else if c == 'x' && d[i - 1] <= ' ' { has_x = true }
+        i += 1
+    }
+    d.len
+}
+
+/// What starts with `<!` or `<?`. Returns `.Eof` for what has no meaning here.
+@cold
+priv fn other(d: [u8], mut at: u64) -> Token {
+    let from = at
+    let rest = d[from..]
+    let (mark, skip): (str, u64) = if rest.starts_with(b"<!--") { ("-->", 4) } else if rest.starts_with(b"<![CDATA[") { ("]]>", 9) } else if rest[1] == '?' { ("?>", 2) } else { (">", 2) }
+    let to = std.bytes.find(d, std.num.min(from + skip, d.len), d.len, mark)
+    if mark == ">" {
+        // A document type may hold declarations of its own, in brackets.
+        let open = std.bytes.find_byte(d, from, to, '[')
+        if open < to { to = std.bytes.find(d, open, d.len, "]>") + 1 }
+    }
+    if to >= d.len {
+        at = d.len
+        return Token { kind: if mark == "]]>" { .Cdata } else { .Broken }, from: std.num.min(from + skip, d.len), to: d.len, rest: d.len, ..NO_TOKEN }
+    }
+    at = to + mark.len()
+    if mark == "]]>" { return Token { kind: .Cdata, from: from + 9, to, rest: to, ..NO_TOKEN } }
+    Token { kind: .Eof, ..NO_TOKEN }
+}
+
+/// Moves past the end tag of an element whose start tag was just read.
+pub fn skip(d: [u8], mut at: u64) {
+    let depth: u64 = 1
+    while depth > 0 {
+        match next(d, mut at).kind {
+            .Start => depth += 1,
+            .End => depth -= 1,
+            .Eof | .Broken => return,
+            _ => {}
+        }
+    }
+}
+
+/// The next element directly inside the one being read, or nothing at its end. Call `Token.skip` before the next one.
+@inline
+pub fn child(d: [u8], mut at: u64) -> Option<Token> {
+    loop {
+        let t = next(d, mut at)
+        match t.kind {
+            .Start | .Empty => return .Some(t),
+            .Text | .Cdata => {}
+            _ => return .None,
+        }
+    }
+}
+
+/// Moves past what is in `t`, which was just read.
+@inline
+pub fn Token.skip(t: Token, d: [u8], mut at: u64) { if t.kind is .Start { skip(d, mut at) } }
+
+/// The next attribute of `t`. `at` starts as `t.rest`.
+@inline @overflow(wrap)
+pub fn Token.next_attr(t: Token, d: [u8], mut at: u64) -> Option<Attr> {
+    let i = at
+    let end = t.to - 1
+    while i < end && (d[i] <= ' ' || d[i] == '/') { i += 1 }
+    let name = i
+    let colon = i
+    while i < end && d[i] != '=' && d[i] > ' ' {
+        if d[i] == ':' { colon = i }
+        i += 1
+    }
+    let name_end = i
+    while i < end && d[i] != '"' && d[i] != '\'' { i += 1 }
+    if i >= end { return .None }
+    let to = std.bytes.find_byte(d, i + 1, end, d[i])
+    at = to + 1
+    let local = if colon > name { colon + 1 } else { name }
+    .Some(Attr { name: code_at(d, local, name_end), prefix: if colon > name { code_at(d, name, colon) } else { 0 }, from: i + 1, to })
+}
+
+/// The raw value of the attribute called `name`, whatever its prefix, or nothing.
+@inline
+pub fn Token.raw(t: Token, d: [u8], name: u64) -> [u8] {
+    let at = t.rest
+    while t.next_attr(d, mut at) is .Some(a) {
+        if a.name == name { return d[a.from..a.to] }
+    }
+    []
+}
+
+/// The value of the attribute called `name`, or "".
+pub fn Token.value(t: Token, d: [u8], name: u64) -> str { xml.decode(t.raw(d, name)) }
+
+/// A whole number, or nothing if it is anything else.
+pub fn Token.int(t: Token, d: [u8], name: u64) -> Option<i64> { number(t.value(d, name)) }
+
+/// Reads a whole number, and keeps it in a range that no format leaves and in which callers can add and multiply.
+pub fn number(s: str) -> Option<i64> { .Some(std.num.clamp((try std.num.parse_i64(s)).ok()?, -MAX_INT, MAX_INT)) }
+
+priv const MAX_INT: i64 = 1_000_000_000_000
+
+/// Adds the text of a `.Text` or `.Cdata` token.
+@inline
+pub fn Token.text(t: Token, d: [u8], mut out: std.bytes.Bytes) {
+    if t.kind is .Cdata { out.push_bytes(d[t.from..t.to]) } else { xml.decode_into(d[t.from..t.to], mut out) }
+}

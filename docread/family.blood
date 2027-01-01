@@ -1,0 +1,86 @@
+/// Which family of readers a file is for. `js/index.mjs` decides in the same way which build to fetch, in `partOf`: change both together,
+/// so that a file is never read in two ways. `tools/js.mjs` compares them.
+namespace docread
+
+@derive(Copy, Eq, Show)
+pub enum Family { Pdf, Office, Old, Open, Web }
+
+pub fn family(data: [u8]) -> Family {
+    if data.starts_with(b"PK") { return zip_family(data) }
+    if data.starts_with(b"\xD0\xCF\x11\xE0") { return ole_family(data) }
+    // The first record of an Excel sheet without a container, and Word 1 and 2.
+    if data.len > 3 && data[0] == 9 && data[1] < 9 && data[3] == 0 || doc.is_ancient(data) { return .Old }
+    let text = text_head(data)
+    let head = text.view_of()
+    if head.starts_with(b"{\\rtf") { return .Open }
+    // A mail may hold a PDF.
+    if mail.is_mail(data) { return .Web }
+    if is_pdf(data) { return .Pdf }
+    if head.starts_with(b"<") { return if std.bytes.find(head, 0, head.len, "<office:document") < head.len { .Open } else { .Web } }
+    .Office
+}
+
+/// The start of a text without its byte order mark, the empty halves of UTF-16 and blanks.
+priv fn text_head(data: [u8]) -> Vec<u8> {
+    let wide = data.starts_with(b"\xFF\xFE") || data.starts_with(b"\xFE\xFF")
+    let i: u64 = if wide { 2 } else if data.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    let out: Vec<u8> = []
+    while i < std.num.min(data.len, 65_536) {
+        if !(wide && data[i] == 0) && (out.len() > 0 || data[i] > ' ') { out.push(data[i]) }
+        i += 1
+    }
+    out
+}
+
+/// Parts that only one family has, and which family counts if there are several.
+priv const SIGNS: [(str, Family, u8); 4] = [("meta-inf/container.xml", .Web, 3), ("[content_types].xml", .Office, 2), ("meta-inf/manifest.xml", .Open, 1), ("mimetype", .Open, 1)]
+
+priv struct Best { family: Family, rank: u8 }
+
+priv fn Best.see(mut b: Best, d: [u8], from: u64, size: u64) {
+    if from + size > d.len || size > 64 { return }
+    let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(d[from..from + size]))
+    for s in SIGNS { if name == s.0 && s.2 > b.rank { b = Best { family: s.1, rank: s.2 } } }
+}
+
+/// By the names in the list at the end, or if that says nothing, those in front of the entries.
+priv fn zip_family(d: [u8]) -> Family {
+    let b = Best { family: .Office, rank: 0 }
+    let end = d.len - std.num.min(d.len, 22)
+    let stop = end - std.num.min(end, 65_536)
+    while end > stop && !d[end..].starts_with(b"PK\x05\x06") { end -= 1 }
+    if d[end..].starts_with(b"PK\x05\x06") && end + 20 <= d.len {
+        let at = std.bytes.load_u32_le(d, end + 16).to_u64()
+        while at + 46 <= d.len && d[at..].starts_with(b"PK\x01\x02") {
+            let size = ole.u16_at(d, at + 28).to_u64()
+            b.see(d, at + 46, size)
+            at += 46 + size + ole.u16_at(d, at + 30).to_u64() + ole.u16_at(d, at + 32).to_u64()
+        }
+    }
+    let at: u64 = 0
+    while b.rank == 0 {
+        at = std.bytes.find(d, at, d.len, b"PK\x03\x04")
+        if at + 30 > d.len { break }
+        b.see(d, at + 30, ole.u16_at(d, at + 26).to_u64())
+        at += 4
+    }
+    b.family
+}
+
+/// The entries of an OLE file start at multiples of 128, with their name in UTF-16. The first that only one family has decides.
+priv fn ole_family(d: [u8]) -> Family {
+    let at: u64 = 512
+    while at + 128 <= d.len {
+        if is_entry(d, at, "EncryptedPackage") { return .Office }
+        if is_entry(d, at, "__properties_version1.0") { return .Web }
+        for name in ["WordDocument", "Workbook", "Book", "PowerPoint Document", "PP97_DUALSTORAGE", "PP40"] { if is_entry(d, at, name) { return .Old } }
+        at += 128
+    }
+    .Old
+}
+
+/// Names compare without regard to case.
+priv fn is_entry(d: [u8], at: u64, name: str) -> bool {
+    for k in 0..name.len() { if (d[at + 2 * k] | 32) != (name.byte(k) | 32) || d[at + 2 * k + 1] != 0 { return false } }
+    d[at + 2 * name.len()] == 0
+}

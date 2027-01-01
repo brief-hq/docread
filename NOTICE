@@ -52,7 +52,7 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
-Adobe mapping-resources-pdf: the tables in docread/cjk/tables.blood
+Adobe mapping-resources-pdf and cmap-resources: the tables in docread/cjk/tables.blood and docread/cjk/pages.blood
 
 Copyright 1990-2023 Adobe. All rights reserved.
 
@@ -111,6 +111,9 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+================================================================================
+HTML Standard: the names of characters in docread/html/entities.blood (html.spec.whatwg.org, CC BY 4.0)
 
 ================================================================================
 Adobe Glyph List: the glyph names in docread/pdf/encoding.blood (github.com/adobe-type-tools/agl-aglfn)

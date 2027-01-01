@@ -1,0 +1,489 @@
+/// Excel workbooks from before 2007 (`.xls`) as Markdown, like those of `docread.xlsx`. Reads the formats of Excel 2 to 2003.
+namespace docread.xls
+
+// Record types. Some were renumbered from one version to the next.
+const EOF: u32 = 0x0A
+const HEADER: u32 = 0x14
+const FOOTER: u32 = 0x15
+const NOTE: u32 = 0x1C
+const DATE_1904: u32 = 0x22
+const FILEPASS: u32 = 0x2F
+const CODEPAGE: u32 = 0x42
+const OBJ: u32 = 0x5D
+const COLINFO: u32 = 0x7D
+const BOUNDSHEET: u32 = 0x85
+const PALETTE: u32 = 0x92
+const MULRK: u32 = 0xBD
+const MERGED: u32 = 0xE5
+const DRAWING: u32 = 0xEC
+const SST: u32 = 0xFC
+const LABELSST: u32 = 0xFD
+const CONDFMT: u32 = 0x1B0
+const TXO: u32 = 0x1B6
+const HLINK: u32 = 0x1B8
+const RK: u32 = 0x27E
+const TABLE: u32 = 0x872
+/// The same two as Excel 2007 and later write them, for what older versions cannot do.
+const CONDFMT_12: u32 = 0x879
+const TABLE_12: u32 = 0x878
+
+/// What a part of the stream holds.
+const GLOBALS: u32 = 5
+const CHART: u32 = 0x20
+
+/// Number formats are numbered by their order before Excel 5. They start here to stay clear of the numbers used since.
+const OLD_FORMATS: u64 = 1_000
+/// Sheets may claim to start at the same place. All of them together are read over at most this many times the file.
+const MAX_PASSES: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NotXls
+    /// Needs a password.
+    Encrypted
+    Damaged
+}
+
+struct Tab { at: u64, name: str, hidden: bool }
+
+/// What the records before the sheets say.
+struct Globals {
+    /// 2, 3, 4, 5 (also for Excel 95) or 8 (Excel 97 to 2003).
+    version: u32
+    /// How strings are written, or `.None` for Unicode.
+    page: Option<docread.codepage.Page>
+    book: docread.xlsx.Book
+    tabs: Vec<Tab>
+}
+
+/// True for an Excel workbook that is not inside an OLE file, as up to Excel 4.
+pub fn is_bare(d: [u8]) -> bool {
+    // A record that starts a sheet. Its length depends on the version.
+    if d.len < 8 || d[0] != 9 || d[3] != 0 { return false }
+    let kind = docread.ole.u16_at(d, 6)
+    (kind == 0x10 || kind == 0x20 || kind == 0x40 || kind == 0x100 || kind == 5 && d[1] == 8) && match d[1] { 0 => d[2] == 4, 2 | 4 => d[2] == 6, 8 => d[2] == 8 || d[2] == 16, _ => false }
+}
+
+/// Reads every sheet, in the order of the tabs. Formulas show their last result, whatever they refer to.
+///
+/// `cjk` is needed for Chinese, Japanese and Korean files from before Excel 97.
+pub fn read(data: [u8], limits: docread.opc.Limits, cjk: Option<docread.cjk.Pages>) -> docread.opc.Reading fails { Error } {
+    let d = workbook(data, limits)?
+    let first: u64 = 0
+    let .Some(start) = record(d, mut first) else { fail .Damaged }
+    if !start.opens() { fail .Damaged }
+    unlock(mut d)?
+    let g = globals(d, cjk)
+    if g.tabs.is_empty() { fail .Damaged }
+    let b = docread.model.Builder.new()
+    let warnings: Vec<docread.opc.Warning> = []
+    let room = limits.text_bytes
+    let steps = d.len() * MAX_PASSES
+    for t in g.tabs {
+        b.parts.push(docread.model.Part { name: t.name.clone(), width: 0.0, height: 0.0 })
+        if room == 0 || docread.opc.is_full(b, limits.text_bytes) {
+            docread.opc.warn(mut warnings, .Truncated)
+            continue
+        }
+        let sheet = docread.xlsx.Sheet.new()
+        if start_of(d, t.at) is .Some(from) {
+            // A chart with a tab of its own keeps a copy of its numbers, in cells that are not cells.
+            if docread.ole.u16_at(d, from + 6) == CHART { continue }
+            if !read_sheet(d, from, g, room, mut steps, mut sheet) { docread.opc.warn(mut warnings, .Truncated) }
+        } else {
+            docread.opc.warn(mut warnings, .DamagedPart)
+        }
+        let part = b.parts.len()
+        room -= std.num.min(room, docread.xlsx.write_sheet(mut b, mut sheet, t.name, part, t.hidden))
+    }
+    docread.opc.Reading { document: b.finish(), warnings }
+}
+
+/// Where the sheet starts that should be at `from`. A few records may come before it.
+priv fn start_of(d: [u8], from: u64) -> Option<u64> {
+    let at = from
+    for _ in 0..8 {
+        let here = at
+        let .Some(r) = record(d, mut at) else { break }
+        if r.opens() { return .Some(here) }
+    }
+    .None
+}
+
+/// The stream with the records. Files for both Excel 95 and 97 hold two, and the newer one says more.
+priv fn workbook(data: [u8], limits: docread.opc.Limits) -> Vec<u8> fails { Error } {
+    if is_bare(data) { return data.to_vec() }
+    let f = docread.ole.File.open(data, docread.ole.Limits { total_bytes: limits.total_bytes }) catch {
+        docread.ole.Error.NotOle => fail Error.NotXls
+        _ => fail Error.Damaged
+    }
+    let found = false
+    for name in ["Workbook", "Book"] {
+        let s = f.stream(data, name) catch { _ => fail Error.Damaged }
+        if s is .Some(d) {
+            found = true
+            if d.len() > 4 && d[0] == 9 { return d.clone() }
+        }
+    }
+    if found { fail .Damaged }
+    fail .NotXls
+}
+
+priv fn globals(d: [u8], cjk: Option<docread.cjk.Pages>) -> Globals {
+    let g = Globals { version: 8, page: .None, book: docread.xlsx.Book.new(), tabs: [] }
+    let at: u64 = 0
+    let .Some(start) = record(d, mut at) else { return g }
+    let high = start.kind >> 8
+    g.version = match high { 0 => 2, 2 => 3, 4 => 4, _ => if docread.ole.u16_at(d, start.from) >= 0x600 { 8 } else { 5 } }
+    let page: u32 = 1252
+    let codes: Map<u64, str> = Map.new()
+    // Sizes in twentieths of a point, and colours.
+    let fonts: Vec<(u32, u32)> = []
+    let xfs: Vec<Record> = []
+    let colours: Vec<u32> = []
+    let tabs: Vec<Record> = []
+    let format_records: Vec<Record> = []
+    let depth: u64 = 1
+    while record(d, mut at) is .Some(r) {
+        if r.opens() { depth += 1 }
+        if r.kind == EOF {
+            depth -= 1
+            if depth == 0 { break }
+        }
+        if depth > 1 { continue }
+        match r.kind {
+            CODEPAGE => { page = docread.ole.u16_at(d, r.from) }
+            DATE_1904 => { g.book.from_1904 = docread.ole.u16_at(d, r.from) == 1 }
+            0x31 | 0x231 => fonts.push((docread.ole.u16_at(d, r.from), docread.ole.u16_at(d, r.from + 4))),
+            0x1E | 0x41E => format_records.push(r),
+            0xE0 | 0x243 | 0x443 => xfs.push(r),
+            PALETTE => { for i in 2..std.num.min((r.to - r.from) / 4 + 2, 58) { colours.push(docread.ole.u32_at(d, r.from + i * 4 - 6)) } }
+            BOUNDSHEET => tabs.push(r),
+            SST => read_strings(d, r, mut g.book.strings),
+            _ => {}
+        }
+    }
+    if g.version < 8 { g.page = .Some(docread.codepage.Page.new(match page { 32_768 => 10_000, 32_769 | 367 => 1252, _ => page }, cjk)) }
+    for r in format_records {
+        let run = r.run()
+        // Excel 2 and 3 count their formats, and Excel 4 has an empty field for the number.
+        let id = if g.version >= 4 { run.number(d, 2) } else { 0 }
+        if g.version < 5 { id = OLD_FORMATS + codes.len() }
+        let code: Vec<u8> = []
+        run.string(d, if g.version == 8 { 2 } else { 1 }, g.page, mut code)
+        codes.insert(id, std.text.from_utf8_lossy(code))
+    }
+    if g.version == 2 { for i in 0..codes.len() { g.book.styles.add(OLD_FORMATS + i, codes, .None, .None) } } else {
+        for r in xfs {
+            let x = d[r.from..r.to]
+            if g.version < 5 {
+                g.book.styles.add(OLD_FORMATS + (docread.ole.u16_at(x, 0) >> 8).to_u64(), codes, .None, .None)
+            } else {
+                let (ink, paper) = look_of(x, g.version, fonts, colours)
+                g.book.styles.add(docread.ole.u16_at(x, 2).to_u64(), codes, ink, paper)
+            }
+        }
+    }
+    for r in tabs {
+        let run = r.run()
+        let from = run.number(d, 4)
+        let state = run.number(d, 2)
+        let name: Vec<u8> = []
+        run.string(d, 1, g.page, mut name)
+        // A module of macros is no sheet.
+        if state >> 8 != 6 { g.tabs.push(Tab { at: from, name: std.text.from_utf8_lossy(name), hidden: state & 3 != 0 }) }
+    }
+    if tabs.is_empty() {
+        // One sheet and nothing around it. Otherwise the list of sheets is lost, but not the sheets.
+        if g.version < 5 || docread.ole.u16_at(d, start.from + 2) != GLOBALS { at = 0 }
+        while record(d, mut at) is .Some(r) {
+            if !r.opens() { continue }
+            let from = r.from - 4
+            g.tabs.push(Tab { at: from, name: "", hidden: false })
+            at = end_of(d, from)
+        }
+    }
+    g
+}
+
+/// Where the part of the stream ends that starts at `from`.
+priv fn end_of(d: [u8], from: u64) -> u64 {
+    let at = from
+    let depth: u64 = 0
+    while record(d, mut at) is .Some(r) {
+        if r.opens() { depth += 1 } else if r.kind == EOF {
+            depth -= std.num.min(depth, 1)
+            if depth == 0 { break }
+        }
+    }
+    at
+}
+
+/// The colours of the cell format `x` and of its background, as far as they are known.
+priv fn look_of(x: [u8], version: u32, fonts: Vec<(u32, u32)>, colours: Vec<u32>) -> (Option<u32>, Option<u32>) {
+    let (pattern, paper) = if version == 8 { (docread.ole.u32_at(x, 14) >> 26, docread.ole.u16_at(x, 18) & 127) } else { (docread.ole.u32_at(x, 8) >> 16 & 63, docread.ole.u32_at(x, 8) & 127) }
+    let font = docread.ole.u16_at(x, 0).to_u64()
+    // There is no font number 4.
+    if font > 4 { font -= 1 }
+    if font >= fonts.len() { return (.None, .None) }
+    let ink: Option<u32> = if fonts[font].0 <= 40 { .Some(docread.xlsx.TOO_SMALL) } else if fonts[font].1 > 63 { .Some(0) } else { colour(fonts[font].1, colours) }
+    (ink, if pattern == 0 { .Some(0xFFFFFF) } else if pattern == 1 { colour(paper, colours) } else { .None })
+}
+
+priv fn colour(i: u32, own: Vec<u32>) -> Option<u32> {
+    if i >= 8 && (i - 8).to_u64() < own.len() {
+        let c = own[(i - 8).to_u64()]
+        return .Some((c & 255) << 16 | c & 0xFF00 | c >> 16 & 255)
+    }
+    docread.xlsx.palette(i)
+}
+
+priv fn read_strings(d: [u8], r: Record, mut out: docread.xlsx.Strings) {
+    let run = r.run()
+    // Two counts, which not every program gets right.
+    run.skip(d, 8)
+    let text: Vec<u8> = []
+    while run.more(d) {
+        text.clear()
+        run.string(d, 2, .None, mut text)
+        out.bytes.push_bytes(text)
+        out.ends.push(out.bytes.len())
+    }
+}
+
+/// What is known about the drawings of a sheet so far.
+struct Drawn {
+    /// Where the last shape is.
+    row: u32
+    col: u32
+    /// Whether the last shape is hidden, by itself or with its group.
+    gone: bool = false
+    /// How many bytes of drawings came before the piece at hand, and where the last group ends, and the last hidden one.
+    base: u64 = 0
+    group: u64 = 0
+    until: u64 = 0
+    /// The kind and number of the last object.
+    kind: u32
+    id: u32
+    /// Text of comments, by the number of their object.
+    texts: Map<u32, str>
+    /// The cells with comments, and the number of the object that holds the text.
+    notes: Vec<(u32, u32, u32)>
+}
+
+/// Reads the sheet that starts at `from`. Returns false when it stopped after `room` bytes of text, or `steps` of work.
+priv fn read_sheet(d: [u8], from: u64, g: Globals, room: u64, mut steps: u64, mut out: docread.xlsx.Sheet) -> bool {
+    let at = from
+    let depth: u64 = 0
+    let drawn = Drawn { row: 0, col: 0, kind: 0, id: 0, texts: Map.new(), notes: [] }
+    let whole = true
+    // The cell whose formula gave the text in the next STRING record.
+    let waiting: Option<(u32, u32, u64)> = .None
+    while record(d, mut at) is .Some(r) {
+        let size = r.to - r.from + 4
+        if size > steps || out.size() > room {
+            whole = false
+            break
+        }
+        steps -= size
+        if r.opens() { depth += 1 } else if r.kind == EOF {
+            depth -= 1
+            if depth == 0 { break }
+        }
+        // A chart inside the sheet.
+        if depth > 1 { continue }
+        let x = d[r.from..r.to]
+        match r.kind {
+            0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x203 | 0x204 | 0x205 | 0x206 | 0x406 | RK | 0xD6 | LABELSST => {
+                if cell(d, r, g, mut out) { waiting = .Some((docread.ole.u16_at(x, 0) + 1, docread.ole.u16_at(x, 2) + 1, style_of(x, g.version == 2, g.version))) }
+            }
+            0x07 | 0x207 => if waiting is .Some(w) {
+                let text: Vec<u8> = []
+                let run = r.run()
+                run.string(d, if g.version == 2 { 1 } else { 2 }, g.page, mut text)
+                out.put_text(g.book, w.0, w.1, w.2, text)
+                waiting = .None
+            },
+            MULRK => {
+                let col = docread.ole.u16_at(x, 2)
+                let i: u64 = 4
+                while i + 6 <= x.len && col < 0x4000 {
+                    col += 1
+                    out.put_number(g.book, docread.ole.u16_at(x, 0) + 1, col, docread.ole.u16_at(x, i).to_u64(), docread.xlsx.Decimal.of_rk(docread.ole.u32_at(x, i + 2)))
+                    i += 6
+                }
+            }
+            0x208 => if docread.ole.u16_at(x, 12) & 0x20 != 0 || docread.xlsx.is_flat(docread.ole.u16_at(x, 6)) { out.hidden_rows.push(docread.ole.u16_at(x, 0) + 1) },
+            COLINFO => if x.len >= 9 && (x[8] & 1 == 1 || docread.ole.u16_at(x, 4) == 0) { out.hide_columns(docread.ole.u16_at(x, 0).to_u64() + 1, docread.ole.u16_at(x, 2).to_u64() + 1) },
+            MERGED => areas(x, 2, mut out.merges),
+            HLINK => if corners(x, 0) is .Some(a) { out.link(a, address(x)) },
+            HEADER | FOOTER => if x.len > 0 {
+                let text: Vec<u8> = []
+                let run = r.run()
+                run.string(d, if g.version == 8 { 2 } else { 1 }, g.page, mut text)
+                out.add_margin(std.text.from_utf8_lossy(text))
+            },
+            NOTE => note(d, r, g, mut drawn, mut out),
+            DRAWING => anchor(x, mut drawn),
+            OBJ => if docread.ole.u16_at(x, 0) == 0x15 {
+                drawn.kind = docread.ole.u16_at(x, 4)
+                drawn.id = docread.ole.u16_at(x, 6)
+            },
+            TXO => if g.version == 8 {
+                let text: Vec<u8> = []
+                let run = Run { at: r.to, end: r.to }
+                run.characters(d, docread.ole.u16_at(x, 10).to_u64(), false, mut text)
+                let own = std.text.from_utf8_lossy(text)
+                if drawn.kind == 0x19 { drawn.texts.insert(drawn.id, own) } else { out.boxes.push(docread.xlsx.Remark { row: drawn.row, col: drawn.col, text: own, gone: drawn.gone }) }
+            },
+            CONDFMT => areas(x, 14, mut out.painted),
+            CONDFMT_12 => areas(x, 26, mut out.painted),
+            TABLE | TABLE_12 => if corners(x, 4) is .Some(a) { out.painted.push(a) },
+            _ => {}
+        }
+    }
+    for n in drawn.notes {
+        // Each text is for one cell, whatever the file says.
+        let t = drawn.texts.take_or(n.2, "")
+        out.comment(n.0.to_u64(), n.1.to_u64(), std.bytes.Bytes.from_vec(std.bytes.of_str(t)), false)
+    }
+    whole
+}
+
+/// The number of a cell's format. In the cells of Excel 2, which some later programs write too, it is a number format.
+priv fn style_of(x: [u8], old: bool, version: u32) -> u64 {
+    if !old { docread.ole.u16_at(x, 4).to_u64() } else if version == 2 { (docread.ole.u16_at(x, 5) & 63).to_u64() } else { std.u64.MAX }
+}
+
+/// Adds a cell. True if it is a formula whose text is in a record that follows.
+priv fn cell(d: [u8], r: Record, g: Globals, mut out: docread.xlsx.Sheet) -> bool {
+    let x = d[r.from..r.to]
+    let row = docread.ole.u16_at(x, 0) + 1
+    let col = docread.ole.u16_at(x, 2) + 1
+    let old = g.version == 2 || r.kind < 6
+    let style = style_of(x, old, g.version)
+    // After the row, the column and the format.
+    let at: u64 = if old { 7 } else { 6 }
+    if x.len < at + 2 || col > 0x4000 { return false }
+    match r.kind {
+        0x02 => out.put_number(g.book, row, col, style, docread.xlsx.Decimal.whole(docread.ole.u16_at(x, at).to_u64(), false)),
+        0x03 | 0x203 => out.put_number(g.book, row, col, style, docread.xlsx.Decimal.of(docread.xlsx.f64_at(x, at))),
+        RK => out.put_number(g.book, row, col, style, docread.xlsx.Decimal.of_rk(docread.ole.u32_at(x, at))),
+        LABELSST => out.put_shared(g.book, row, col, style, docread.ole.u32_at(x, at).to_u64()),
+        0x04 | 0x204 | 0xD6 => {
+            let text: Vec<u8> = []
+            let run = Run { at: r.from + at, end: r.to }
+            run.string(d, if old { 1 } else { 2 }, g.page, mut text)
+            out.put_text(g.book, row, col, style, text)
+        }
+        0x05 | 0x205 => truth(x[at], x[at + 1] != 0, row, col, style, g, mut out),
+        _ => {
+            // A formula. Its result is a number, or one of these in the place of a number that is none.
+            if x.len < at + 8 { return false }
+            if docread.ole.u16_at(x, at + 6) != 0xFFFF {
+                out.put_number(g.book, row, col, style, docread.xlsx.Decimal.of(docread.xlsx.f64_at(x, at)))
+            } else if x[at] == 1 || x[at] == 2 {
+                truth(x[at + 2], x[at] == 2, row, col, style, g, mut out)
+            } else {
+                return x[at] == 0
+            }
+        }
+    }
+    false
+}
+
+priv fn truth(v: u8, is_error: bool, row: u32, col: u32, style: u64, g: Globals, mut out: docread.xlsx.Sheet) {
+    let text = if is_error { docread.xlsx.error_name(v) } else if v == 0 { "FALSE" } else { "TRUE" }
+    out.put_plain(g.book, row, col, style, std.bytes.of_str(text))
+}
+
+/// The first and last row, then the first and last column, counted from 0.
+priv fn corners(x: [u8], at: u64) -> Option<docread.xlsx.Area> {
+    let a = docread.xlsx.Area {
+        row0: docread.ole.u16_at(x, at) + 1, row1: docread.ole.u16_at(x, at + 2) + 1,
+        col0: docread.ole.u16_at(x, at + 4) + 1, col1: docread.ole.u16_at(x, at + 6) + 1,
+    }
+    if a.row1 < a.row0 || a.col1 < a.col0 || a.col1 > 0x4000 { .None } else { .Some(a) }
+}
+
+/// Adds the areas from `at` to the end of the record.
+priv fn areas(x: [u8], from: u64, mut out: Vec<docread.xlsx.Area>) {
+    let at = from
+    while at + 8 <= x.len {
+        if corners(x, at) is .Some(a) { out.push(a) }
+        at += 8
+    }
+}
+
+/// The web address of a link, or "".
+priv fn address(x: [u8]) -> str {
+    let flags = docread.ole.u32_at(x, 28)
+    let at: u64 = 32
+    // The text to show and the name of a window.
+    for bit in [0x10u32, 0x80] { if flags & bit != 0 { at += 4 + docread.ole.u32_at(x, at).to_u64() * 2 } }
+    let out: Vec<u8> = []
+    if flags & 1 == 0 || at > x.len { return "" }
+    let size: u64 = 0
+    if flags & 0x100 != 0 {
+        size = docread.ole.u32_at(x, at).to_u64() * 2
+        at += 4
+    } else {
+        // The class of an internet address. Another one stands for files.
+        if !x[at..].starts_with(b"\xE0\xC9\xEA\x79\xF9\xBA\xCE\x11\x8C\x82\x00\xAA\x00\x4B\xA9\x0B") { return "" }
+        size = docread.ole.u32_at(x, at + 16).to_u64()
+        at += 20
+    }
+    if at > x.len { return "" }
+    docread.ole.push_utf16(x[at..std.num.min(at + size, x.len)], mut out)
+    let end = std.bytes.find_byte(out, 0, out.len(), 0)
+    std.text.from_utf8_lossy(out.view_of()[..end])
+}
+
+priv fn note(d: [u8], r: Record, g: Globals, mut drawn: Drawn, mut out: docread.xlsx.Sheet) {
+    let x = d[r.from..r.to]
+    let (row, col) = (docread.ole.u16_at(x, 0) + 1, docread.ole.u16_at(x, 2) + 1)
+    if g.version == 8 {
+        drawn.notes.push((row, col, docread.ole.u16_at(x, 6)))
+        return
+    }
+    let .Some(p) = g.page else { return }
+    let text: Vec<u8> = []
+    if x.len > 6 { p.decode(x[6..], mut text) }
+    // More than 2048 bytes take several records, and the others have no row.
+    let n = out.comments.len()
+    if row == 0x10000 && n > 0 { out.comments[n - 1].text.push(std.text.from_utf8_lossy(text)) } else { out.comment(row.to_u64(), col.to_u64(), std.bytes.Bytes.from_vec(text), false) }
+}
+
+/// Finds the cell under the top left corner of the last shape in a piece of a drawing, and whether it is hidden.
+priv fn anchor(x: [u8], mut drawn: Drawn) {
+    let at: u64 = 0
+    let heads = false
+    while at + 8 <= x.len {
+        let kind = docread.ole.u16_at(x, at + 2)
+        let size = docread.ole.u32_at(x, at + 4).to_u64()
+        if kind == 0xF010 {
+            drawn.col = std.num.min(docread.ole.u16_at(x, at + 10), 0x3FFF) + 1
+            drawn.row = docread.ole.u16_at(x, at + 14) + 1
+        } else if kind == 0xF003 {
+            drawn.group = drawn.base + at + 8 + size
+        } else if kind == 0xF004 {
+            drawn.gone = drawn.base + at < drawn.until
+            heads = false
+        } else if kind == 0xF009 {
+            heads = true
+        } else if kind == 0xF00B {
+            // Properties have a number and a value. The one for being hidden also says whether that counts.
+            let i = at + 8
+            while i + 6 <= std.num.min(at + 8 + size, x.len) {
+                if docread.ole.u16_at(x, i) & 0x3FFF == 0x3BF && docread.ole.u32_at(x, i + 2) & 0x2_0002 == 0x2_0002 {
+                    drawn.gone = true
+                    if heads { drawn.until = std.num.max(drawn.until, drawn.group) }
+                }
+                i += 6
+            }
+        }
+        // Groups have the version 15, and their content comes right after the header.
+        at += if x[at] & 15 == 15 && kind != 0xF00B { 8 } else { 8 + size }
+    }
+    drawn.base += x.len
+}

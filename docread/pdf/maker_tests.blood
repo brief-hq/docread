@@ -173,9 +173,9 @@ struct Secret {
     dict: str
 }
 
-const LOCKS: u64 = 5
+const LOCKS: u64 = 7
 /// Needs a password.
-const LOCKED: u64 = 6
+const LOCKED: u64 = 8
 
 fn secret(which: u64) -> Secret {
     match which {
@@ -204,7 +204,19 @@ fn secret(which: u64) -> Secret {
             cipher: .Aes256,
             dict: "/V 5/R 6/Length 256/P -44/U<936af0029db0e0a9d1c4382fd0c4a3ac26e9e12c15a9d8f3fcdeeea0d2c335fa76616c69646174656b65792073616c74>/UE<7f54023b7a1311630c743a86ecd87581be5a44ab309e1e23d33444f10d5f1c3d>/CF<</StdCF<</CFM/AESV3/Length 32>>>>/StmF/StdCF/StrF/StdCF",
         },
+        // The key is made from 40 bits and filled up with zeros.
         6 => Secret {
+            key: hex("e8f0311c180000000000000000000000"),
+            cipher: .Aes128,
+            dict: "/V 4/R 4/Length 40/P -44/O<030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc>/U<96c530b74251ef33f080c5f49db33dbf00000000000000000000000000000000>/CF<</StdCF<</CFM/AESV2/Length 16>>>>/StmF/StdCF/StrF/StdCF",
+        },
+        // The user's password is "open", the owner's is empty.
+        7 => Secret {
+            key: hex("05101b26313c47525d68737e89949faab5c0cbd6e1ecf7020d18232e39444f5a"),
+            cipher: .Aes256,
+            dict: "/V 5/R 6/Length 256/P -44/U<08ac4d428ce59db871f398a2340c6e4f483f6e79e0cb3bb0b5b8508e1822669976616c69646174656b65792073616c74>/UE<00000000000000000000000000000000000000000000000000000000000000000>/O<47e6ebdd2302cf421e3665abb734fbc7d5860722b38370726373fd234a13d4ff6f776e657276616c6f776e65726b6579>/OE<3406fd79067f0143af1565530c403deed6270049f6064bd4f2834717daef4e07>/CF<</StdCF<</CFM/AESV3/Length 32>>>>/StmF/StdCF/StrF/StdCF",
+        },
+        8 => Secret {
             key: hex("e35f2d95f927dcb9347c8854fb73d7de"),
             cipher: .Rc4,
             dict: "/V 2/R 3/Length 128/P -44/O<030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc>/U<0000000000000000000000000000000000000000000000000000000000000000>",

@@ -34,17 +34,17 @@ export interface Span {
  * Why a person would not see the text: the colour of its background, too small, outside the page, drawn with no ink,
  * painted over, marked as hidden, or made of characters that have no shape.
  */
-export type HiddenReason = 'faint' | 'tiny' | 'off-page' | 'invisible' | 'covered' | 'marked' | 'shapeless';
+export type HiddenReason = 'faint' | 'tiny' | 'off-page' | 'invisible' | 'covered' | 'marked' | 'deleted' | 'shapeless';
 
 export interface Notes {
-  kind: 'pdf' | 'docx' | 'pptx' | 'xlsx';
+  kind: 'pdf' | 'docx' | 'pptx' | 'xlsx' | 'xlsb' | 'xls' | 'csv' | 'doc' | 'ppt' | 'rtf' | 'odt' | 'ods' | 'odp' | 'odg' | 'epub' | 'html' | 'mail';
   /** PDF pages that are only an image: most likely scans, which need OCR. */
   scannedPages: number;
   /** Characters the file does not identify. They are U+FFFD in the text, or missing. */
   unknownCharacters: number;
   /** Reading stopped at a limit, so the end is missing. */
   truncated: boolean;
-  /** Something readable was left out: comments, page headers or an embedded document. */
+  /** Something readable was left out: a damaged part or an embedded file, and for `text` of Word files also charts. */
   leftOut: boolean;
 }
 
@@ -58,6 +58,11 @@ export interface Document extends Notes {
   hidden: { reason: HiddenReason; text: string; at: Place }[];
   /** Page headers, page footers and page numbers. They are not part of `markdown` either. */
   running: { text: string; at: Place }[];
+  /**
+   * The files in a mail, and those inside a Word, PowerPoint or Excel file. Names, types and sizes are what the file says.
+   * A name is a label, not a path to write to.
+   */
+  attachments: { name: string; type: string; size: number }[];
   /** The places that `markdown.slice(start, end)` came from. */
   locate(start: number, end?: number): Place[];
 }
@@ -69,31 +74,52 @@ export interface PlainText extends Notes {
 }
 
 export interface Options {
-  /** The longest result to accept, in bytes of JSON. 128 MB unless set. */
+  /** The longest result to accept, in bytes. 128 MB unless set. */
   maxBytes?: number;
+  /**
+   * The file is known to be a table in plain text, such as `.csv` or `.tsv`, so it is read as one even if it does not
+   * look like it. Without this, every row must have the same number of cells.
+   */
+  csv?: boolean;
 }
 
 export interface ReadOptions extends Options {
   /**
    * PDF only. Headings come from the file's own tags and bookmarks. This adds the lines that look like headings; about
-   * 1 in 6 of those is wrong.
+   * 1 in 8 of those is wrong.
    */
   guessHeadings?: boolean;
 }
 
 export interface Docread {
   read(bytes: Uint8Array | ArrayBuffer, options?: ReadOptions): Document;
-  /** The text alone. Faster than `read`. */
+  /**
+   * The text alone. Faster than `read`. For PDF and Word files, text that a person would not see is part of it: only `read`
+   * tells it apart.
+   */
   text(bytes: Uint8Array | ArrayBuffer, options?: Options): PlainText;
+  /** The bytes of an attached file, by its place in `attachments`. `read` takes them like any other file. */
+  attachment(bytes: Uint8Array | ArrayBuffer, index: number, options?: Options): Uint8Array;
 }
 
 export declare class DocreadError extends Error {
   constructor(code: DocreadError['code'], message: string);
-  code: 'unknown-format' | 'needs-password' | 'legacy-office' | 'damaged' | 'too-long';
+  code: 'unknown-format' | 'needs-password' | 'protected' | 'legacy-office' | 'damaged' | 'no-attachment' | 'too-long' | 'other-part';
+}
+
+export interface For {
+  /** The file to read. Its first bytes tell which part of the library it needs; its name and what it says do not count. */
+  file: Uint8Array | ArrayBuffer;
+  /** Use the tables for Chinese, Japanese and Korean: for PDFs whose fonts do not say what their characters are, and for old files that are not in Unicode. This gets the build that reads everything. */
+  cjk?: boolean;
 }
 
 /**
- * Loads `docread.wasm` from next to this file, or the build you pass: its URL, its bytes or the compiled module.
- * `docread-cjk.wasm` adds tables for Chinese, Japanese and Korean PDFs whose fonts do not say what their characters are.
+ * Loads the part of the library that one file needs, from next to this file: `load({ file })`. Call it for every file:
+ * each part is fetched once. The result reads other files of the same family, and throws `other-part` for the rest.
+ *
+ * Without `file` it loads everything at once: `docread.wasm`, or the build you pass, as its URL, its bytes or the
+ * compiled module. `docread-cjk.wasm` has the same and the Chinese, Japanese and Korean tables. Never pass a file that
+ * someone gave you in this way: use `{ file }`.
  */
-export declare function load(source?: URL | BufferSource | WebAssembly.Module): Promise<Docread>;
+export declare function load(source?: For | URL | BufferSource | WebAssembly.Module): Promise<Docread>;

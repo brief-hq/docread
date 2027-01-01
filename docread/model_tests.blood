@@ -14,3 +14,154 @@ test "marks, escapes and spots" {
     assert d.text[d.spots[6].from..d.spots[6].to].clone() == "c d"
     assert d.blocks.len() == 5
 }
+
+priv fn written(text: str, styles: Vec<Styled>) -> str {
+    let b = Builder.new()
+    b.styled(.Paragraph, Place {}, text, [], styles)
+    b.finish().text.trim().clone()
+}
+
+test "text from a file cannot become a link, an image, HTML or a mark" {
+    assert written("see ![x](https://a.example/?q=1) [b](c)", []) == "see \\![x]\\(https://a.example/?q=1) [b]\\(c)"
+    assert written("<img src=x> </a> <!-- 1 < 2 <3", []) == "\\<img src=x> \\</a> \\<!-- 1 < 2 <3"
+    assert written("[a]: https://a.example\n  # b\n~~~", []) == "\\[a]: https://a.example\n  \\# b\n\\~~~"
+    // Otherwise a backslash of the file would undo one of ours.
+    assert written("\\<b> C:\\new", []) == "\\\\\\<b> C:\\new"
+    assert written("a\u{1}\u{1B}b", []) == "ab"
+    let b = Builder.new()
+    b.block(.Code, Place {}, "a\n```\n<b>", [])
+    b.table(Place {}, [[Cell { text: "![x](y)|", place: Place {} }]])
+    assert b.finish().text == "````\na\n```\n<b>\n````\n\n| \\![x]\\(y)\\| |\n| --- |\n"
+}
+
+test "styles become marks around the words, and only safe addresses become links" {
+    assert written("a bold  b", [Styled { from: 1, to: 7, style: .Bold }]) == "a **bold**  b"
+    assert written("one two", [Styled { from: 0, to: 4, style: .Bold }, Styled { from: 4, to: 7, style: .Bold }]) == "**one** **two**"
+    assert written("onetwo", [Styled { from: 0, to: 3, style: .Bold }, Styled { from: 3, to: 6, style: .Bold }]) == "**onetwo**"
+    assert written("abcdef", [Styled { from: 0, to: 4, style: .Bold }, Styled { from: 2, to: 6, style: .Italic }]) == "**ab*cd***ef"
+    assert written("a]b", [Styled { from: 0, to: 3, style: .Link { to: "HTTPS://a.example/(x) y|\n" } }]) == "[a\\]b](HTTPS://a.example/%28x%29%20y%7C)"
+    assert written("go\\", [Styled { from: 0, to: 3, style: .Link { to: "tel:1" } }]) == "[go\\\\](tel:1)"
+    for bad in ["javascript:x()", " \tjavascript:x", "data:text/html,x", "file:///etc", "vbscript:x", "//a.example", "\\\\server\\x", ""] { assert written("go", [Styled { from: 0, to: 2, style: .Link { to: bad.clone() } }]) == "go" }
+    assert written("https://a.example", [Styled { from: 0, to: 17, style: .Link { to: "https://a.example" } }]) == "https://a.example"
+}
+
+test "characters without a shape that spell something are taken out and listed" {
+    let b = Builder.new()
+    b.block(.Paragraph, Place { part: 2 }, "a\u{E0068}\u{E0069}b \u{200B}\u{200C}\u{200B}\u{200C}c", [Spot { from: 0, to: 10, place: Place { part: 2 } }])
+    // An emoji with a joiner and a selector, a flag, and a joiner in a Persian word stay.
+    let fine = "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308} \u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F} \u{645}\u{6CC}\u{200C}\u{62E}"
+    b.block(.Paragraph, Place {}, fine, [])
+    let d = b.finish()
+    assert d.text == "ab c\n\n$fine\n"
+    assert d.hidden.len() == 1
+    assert d.hidden[0].text == "hi" && d.hidden[0].why == .Shapeless && d.hidden[0].place.part == 2
+    assert d.text[d.spots[0].from..d.spots[0].to].clone() == "ab"
+}
+
+test "plain text has the file's characters and none of the marks" {
+    let b = Builder.new()
+    b.styled(.Paragraph, Place { part: 1 }, "x <b> bold [y](z)", [], [Styled { from: 6, to: 10, style: .Bold }])
+    b.table(Place { part: 1 }, [[Cell { text: "a|b", place: Place { part: 1, row: 1, col: 1 }, styles: [Styled { from: 0, to: 1, style: .Link { to: "https://a.example" } }] }, Cell { text: "c", place: Place { part: 1, row: 1, col: 2 } }]])
+    b.block(.Paragraph, Place { part: 1 }, "- a\n  # b", [])
+    assert b.finish().plain() == "x <b> bold [y](z)\na|b\tc\n- a\n  # b"
+}
+
+test "characters that are taken out cannot hide a mark" {
+    let cases = [
+        ("[a]\u{1}(http://e.test)", "[a]\\(http://e.test)"), ("[a]\u{200B}\u{200B}\u{200B}\u{200B}(http://e.test)", "[a]\\(http://e.test)"), ("<\u{1}img src=x>", "\\<img src=x>"),
+        ("<\u{E0041}img src=x>", "\\<img src=x>"), ("x \\\u{7F}<b>", "x \\\\\\<b>"), ("\u{1}# h", "\\# h"), ("-\u{1} i", "\\- i"), ("`\u{1}``", "\\```"), ("[a]\r(http://e.test)", "[a]\n(http://e.test)"),
+    ]
+    for (text, out) in cases { assert written(text, []) == out }
+    let b = Builder.new()
+    b.table(Place {}, [[Cell { text: "\u{1}a\u{1}b c", place: Place { row: 1 }, styles: [Styled { from: 2, to: 4, style: .Bold }] }, Cell { text: "[x]\u{1}(http://e.test)", place: Place { row: 1, col: 2 } }]])
+    b.styled(.Paragraph, Place {}, "\u{1}ab\u{1}cd", [Spot { from: 1, to: 3, place: Place { part: 1 } }, Spot { from: 4, to: 6, place: Place { part: 2 } }], [])
+    let d = b.finish()
+    assert d.text == "| a**b** c | [x]\\(http://e.test) |\n| --- | --- |\n\nabcd\n"
+    assert d.text[d.spots[2].from..d.spots[2].to] == "ab" && d.text[d.spots[3].from..d.spots[3].to] == "cd"
+}
+
+test "nothing at the start of a line, or next to a real link, becomes something else" {
+    let link: Vec<Styled> = [Styled { from: 1, to: 2, style: .Link { to: "https://a.test/\u{E9}\u{202E}" } }]
+    assert written("!a", link) == "\\![a](https://a.test/\u{E9}%E2%80%AE)"
+    assert written("\\a", link) == "\\\\[a](https://a.test/\u{E9}%E2%80%AE)"
+    let cases = [("a\n===", "a\n\\==="), ("a\n--", "a\n\\--"), ("a|b\n-|:-", "a|b\n\\-|:-"), ("1. # a", "1. \\# a"), ("2) 1. > a", "2) 1. \\> a"), ("[a\nb]: u", "\\[a\nb]: u"), ("-\na", "\\-\na"), ("-5 to =5", "-5 to =5"), ("1.5 a", "1.5 a")]
+    for (text, out) in cases { assert written(text, []) == out }
+    let b = Builder.new()
+    b.block(.Note, Place {}, "[^1]: a", [Spot { from: 6, to: 7, place: Place {} }])
+    b.block(.Note, Place {}, "[b]: https://a.test", [])
+    assert b.finish().text == "[^1]: a\n\n\\[b]: https://a.test\n"
+}
+
+test "one variant of a letter stays, two are a message, and only real flags are flags" {
+    assert written("\u{845B}\u{E0100}x", []) == "\u{845B}\u{E0100}x"
+    assert written("a\u{FE01}\u{FE02}b", []) == "ab"
+    assert written("\u{261D}\u{FE0F}\u{FE0F}", []) == "\u{261D}\u{FE0F}\u{FE0F}"
+    assert written("\u{1F3F4}\u{E0068}\u{E0069}b", []) == "\u{1F3F4}b"
+    assert written("one\rtwo\r\nthree\u{B}four", []) == "one\ntwo\nthree\nfour"
+    let b = Builder.new()
+    b.table(Place {}, [[Cell { text: "a\rb\r\n\u{1}c", place: Place {} }]])
+    assert b.finish().text == "| a b c |\n| --- |\n"
+}
+
+test "text cannot pair up with the marks around it, or start a block of its own" {
+    let link: Vec<Styled> = [Styled { from: 3, to: 4, style: .Link { to: "https://a.test" } }]
+    assert written("![`a`", link) == "\\!\\[\\`[a](https://a.test)\\`"
+    assert written("x\n-a", link) == "x\n-[a](https://a.test)"
+    assert written("x\n\n    a\n  b", []) == "x\n\na\n  b"
+    assert written("1.     - a", []) == "1. \\- a"
+    // A style of a damaged file may end after the text.
+    assert written("a\u{1}b", [Styled { from: 2, to: 9, style: .Bold }]) == "a**b**"
+    // Half of a letter cannot have a style.
+    assert written("\u{E9}a", [Styled { from: 1, to: 3, style: .Bold }]) == "\u{E9}**a**" && written("a\u{E9}", [Styled { from: 0, to: 2, style: .Bold }]) == "**a**\u{E9}"
+    let b = Builder.new()
+    b.block(.Item { level: 0, number: 0 }, Place {}, "\n\n  a", [Spot { from: 4, to: 5, place: Place { part: 3 } }])
+    b.block(.Item { level: 0, number: 12 }, Place {}, "b\nc", [])
+    b.block(.Note, Place {}, "[^1]: # a", [Spot { from: 6, to: 7, place: Place {} }])
+    b.block(.Note, Place {}, "[^2]: javascript:a", [Spot { from: 6, to: 7, place: Place {} }])
+    b.block(.Note, Place {}, "[^3]: https://a.test", [Spot { from: 6, to: 7, place: Place {} }])
+    b.block(.Note, Place {}, "[^4]: Ann: yes", [Spot { from: 6, to: 7, place: Place {} }])
+    let d = b.finish()
+    assert d.text == "- a\n12. b\n    c\n\n[^1]: \\# a\n\n[^2]: javascript: a\n\n[^3]: https://a.test\n\n[^4]: Ann: yes\n"
+    assert d.text[d.spots[0].from..d.spots[0].to] == "a"
+}
+
+// What a review made to break out.
+test "no label is too long, no note writes its own label, and no name of a character turns into one" {
+    let long = "[${"\u{4E2D}".repeat(900)}]: javascript:alert(1)"
+    assert written(long, []) == "\\$long"
+    let b = Builder.new()
+    b.block(.Note, Place {}, "[^1]: javascript:x", [])
+    b.block(.Note, Place {}, "[^2]:  \njavascript:x", [Spot { from: 6, to: 20, place: Place {} }])
+    b.block(.Note, Place {}, "[^3]: javascript&#58;x", [Spot { from: 6, to: 22, place: Place {} }])
+    assert b.finish().text == "\\[^1]: javascript:x\n\n[^2]:  \njavascript: x\n\n[^3]: javascript\\&#58; x\n"
+    assert written("a &lt;b&gt; & c &d", []) == "a \\&lt;b\\&gt; & c &d"
+    assert written("go", [Styled { from: 0, to: 2, style: .Link { to: "https://a.test&#47;.b.test/?x=1&y=2" } }]) == "[go](https://a.test&#47%3B.b.test/?x=1&y=2)"
+    assert written("[x] paid\n[ ] not", []) == "\\[x] paid\n\\[ ] not"
+    assert written("<1@a.test> <5 and <a@b", []) == "\\<1@a.test> <5 and \\<a@b"
+}
+
+test "typed marks stay what was typed, and get a backslash only if they could pair up" {
+    let cases = [
+        ("*a* b", "\\*a\\* b"), ("~~not~~ paid", "\\~\\~not\\~\\~ paid"), ("_a_", "\\_a\\_"), ("`a`", "\\`a\\`"), ("5 * 3 * 2", "5 * 3 * 2"), ("snake_case_name", "snake_case_name"),
+        ("Name ______ Date ______", "Name ______ Date ______"), ("Signed ,_____de/d'_____", "Signed ,_____de/d'_____"), ("a ~~~b~~~", "a ~~~b~~~"), ("Price* in euros", "Price* in euros"), ("~5 to ~6", "~5 to ~6"), ("* *a*", "\\* \\*a\\*"),
+    ]
+    for (text, out) in cases { assert written(text, []) == out }
+    // A backslash at the start of a line is enough.
+    assert written("[a]: x b", [Styled { from: 7, to: 8, style: .Bold }]) == "\\[a\\]: x **b**"
+    let b = Builder.new()
+    b.table(Place {}, [[Cell { text: "**a**", place: Place {} }, Cell { text: "2 ** 3", place: Place {} }]])
+    assert b.finish().text == "| \\*\\*a\\*\\* | 2 ** 3 |\n| --- | --- |\n"
+}
+
+test "a message spread over the letters of a text is one find, and other blanks and breaks count too" {
+    let b = Builder.new()
+    b.block(.Paragraph, Place { part: 1 }, "T\u{E0158}h\u{E0155}a\u{E015E}n\u{E0154}ks 1\u{FE0F}\u{20E3} \u{A9}\u{FE0F}", [])
+    b.parts.push(Part { name: "S\u{E0068}\u{E0069}", width: 0.0, height: 0.0 })
+    b.running.push(Cell { text: "r\u{E0068}\u{E006F}", place: Place { part: 1 } })
+    b.hidden.push(Hidden { why: .Faint, text: "w\u{E0068}\u{E0061}", place: Place { part: 1 } })
+    let d = b.finish()
+    assert d.text == "Thanks 1\u{FE0F}\u{20E3} \u{A9}\u{FE0F}\n" && d.parts[0].name == "S" && d.running[0].text == "r" && d.hidden[1].text == "w"
+    assert [h.text.clone() for h in d.hidden] == ["hend", "w", "hi", "ho", "ha"]
+    for c in ["\u{34F}", "\u{61C}", "\u{115F}", "\u{180B}", "\u{2800}", "\u{3164}", "\u{FFA0}", "\u{FFF9}", "\u{FFFE}", "\u{1D173}", "\u{1BCA0}", "\u{E0080}"] { assert written("a${c.repeat(4)}b", []) == "ab" }
+    assert written("hy\u{AD}phen", []) == "hy\u{AD}phen" && written("a\u{2028}b\u{85}c\u{9F}d", []) == "a\nb\ncd"
+}

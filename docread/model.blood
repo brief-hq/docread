@@ -60,6 +60,8 @@ pub enum Why {
     Covered
     /// The file marks it as hidden: hidden text, rows, columns, slides or sheets.
     Marked
+    /// Deleted, but still in the file as a tracked change.
+    Deleted
     /// Characters that have no shape, such as Unicode tags, which can spell out a message.
     Shapeless
 }
@@ -88,12 +90,33 @@ pub struct Document {
     pub hidden: Vec<Hidden>
     /// Page headers, footers and page numbers, which are in view but would interrupt `text`.
     pub running: Vec<Cell>
+    /// The parts of `text` inside its spots that are Markdown and not the file's own text.
+    priv marks: Vec<(u64, u64)>
+}
+
+pub enum Style {
+    Bold
+    Italic
+    Struck
+    /// Only web, mail and telephone addresses become links. The text of any other stays as it is.
+    Link { to: str }
+}
+
+/// Bytes `from..to` of a text have a style.
+///
+/// This is how a reader gives styles. It never writes Markdown itself, so that nothing in a file can pass for it.
+pub struct Styled {
+    pub from: u64
+    pub to: u64
+    pub style: Style
 }
 
 /// A piece of text and where it is. As a table cell, its line breaks become spaces.
 pub struct Cell {
     pub text: str
     pub place: Place
+    /// As for `Builder.styled`.
+    pub styles: Vec<Styled> = []
 }
 
 /// Collects blocks in reading order and writes the Markdown.
@@ -104,18 +127,38 @@ pub struct Builder {
     pub parts: Vec<Part>
     pub hidden: Vec<Hidden>
     pub running: Vec<Cell>
+    marks: Vec<(u64, u64)>
 }
 
-pub fn Builder.new() -> Builder { Builder { out: [], blocks: [], spots: [], parts: [], hidden: [], running: [] } }
+pub fn Builder.new() -> Builder { Builder { out: [], blocks: [], spots: [], parts: [], hidden: [], running: [], marks: [] } }
 
 /// Bytes of Markdown so far.
 pub fn Builder.size(b: Builder) -> u64 { b.out.len() }
 
 /// Adds a block. `spots` are offsets into `text`, in order. Without any, the whole text is one spot at `place`.
-pub fn Builder.block(mut b: Builder, kind: BlockKind, place: Place, text: str, spots: Vec<Spot>) {
+pub fn Builder.block(mut b: Builder, kind: BlockKind, place: Place, text: str, spots: Vec<Spot>) { b.styled(kind, place, text, spots, []) }
+
+/// The same with `styles`, in order of `from`. Code has none.
+pub fn Builder.styled(mut b: Builder, kind: BlockKind, place: Place, text: str, spots: Vec<Spot>, styles: Vec<Styled>) {
+    if needs_cleaning(text) {
+        let c = b.cleaned(place, text)
+        let moved = spots.clone()
+        for i in 0..moved.len() {
+            moved[i].from = moved_to(c.1, moved[i].from)
+            moved[i].to = moved_to(c.1, moved[i].to)
+        }
+        b.write(kind, place, c.0, moved, moved_styles(styles, c.1))
+    } else {
+        b.write(kind, place, text, spots, styles)
+    }
+}
+
+priv fn Builder.write(mut b: Builder, kind: BlockKind, place: Place, text: str, spots: Vec<Spot>, styles: Vec<Styled>) {
     if text.trim().is_empty() { return }
     b.gap(kind)
+    let d = std.bytes.of_str(text)
     let indent: u64 = 0
+    let fence: u64 = 0
     match kind {
         .Heading { level } => {
             for _ in 0..level { b.out.push('#') }
@@ -123,49 +166,450 @@ pub fn Builder.block(mut b: Builder, kind: BlockKind, place: Place, text: str, s
         }
         .Item { level, number } => {
             for _ in 0..level { b.out.push_str("   ") }
-            if number == 0 { b.out.push_str("- ") } else { b.out.push_str("${number}. ") }
-            indent = level.to_u64() * 3 + (if number == 0 { 2 } else { 3 })
+            let mark = if number == 0 { "- " } else { "${number}. " }
+            b.out.push_str(mark)
+            indent = level.to_u64() * 3 + mark.len()
         }
-        .Code => b.out.push_str("```\n"),
+        .Code => {
+            // Longer than any row of them in the code, which could end it.
+            fence = std.num.max(3, longest_fence(d) + 1)
+            for _ in 0..fence { b.out.push('`') }
+            b.out.push('\n')
+        }
         _ => {}
     }
+    let pen = Pen { code: fence > 0, place, pairs: if fence > 0 { 0 } else { pairs_of(d) }, marks: if fence > 0 { [] } else { marks_of(d, 0, d.len(), styles) }, next: 0, open: [] }
+    // A `[` at the start of a line names the address of a link only if this comes after it.
+    let named = std.bytes.rfind(d, b"]:") ?? 0
     let from = b.out.len()
-    let d = std.bytes.of_str(text)
-    let next: u64 = 0
     let first = b.spots.len()
+    let next: u64 = 0
     let start = true
-    for i in 0..d.len() {
-        if start && !(kind is .Code) {
-            if is_item(kind) && i > 0 { for _ in 0..indent { b.out.push(' ') } }
-            if needs_escape(d, i, kind) { b.out.push('\\') }
-            start = false
-        }
+    // Nothing but blank lines since the last text. Space here could make the rest something else, such as code.
+    let fresh = true
+    // Where the label of a note or the number of a list ends. What comes after it is at the start of a line too.
+    // Only a reader that wrote a label itself has a place that starts after it.
+    let label_end: u64 = if kind is .Note && spots.len() > 0 && spots[0].from == note_label(d) { spots[0].from } else { 0 }
+    let colon = if kind is .Note { script_colon(d, label_end) } else { d.len() }
+    let i: u64 = 0
+    while i < d.len() {
+        let escape = start && !pen.code && i >= label_end && needs_escape(d, i, named)
+        let opens = pen.opens_at(i)
+        if escape && !opens { b.mark("\\") }
         while next < spots.len() && spots[next].from <= i {
-            b.spots.push(Spot { from: b.out.len(), ..spots[next] })
+            b.spots.push(Spot { from: b.out.len(), to: b.out.len(), ..spots[next] })
             next += 1
         }
-        // A heading is one line.
-        let c = if d[i] == '\n' && kind is .Heading(_) { 32u8 } else { d[i] }
-        b.out.push(c)
-        if c == '\n' { start = true }
+        b.open(mut pen, i)
+        if escape && opens { b.mark("\\") }
+        let at = i
+        if fresh && !pen.code && (d[i] == ' ' || d[i] == '\t' || d[i] == '\n' && b.out.len() == from) {
+            i += 1
+        } else if d[i] == '\n' {
+            fresh = start && i > 0
+            // A heading is one line.
+            let goes_on = !(kind is .Heading(_))
+            b.out.push(if goes_on { '\n' } else { 32u8 })
+            i += 1
+            start = goes_on
+            if goes_on && i < d.len() { for _ in 0..indent { b.out.push(' ') } }
+        } else {
+            // More than one space after the number of a list would make the rest code.
+            fresh = start && label_end > 0 && i == label_end && d[i] == ' '
+            if start && i >= label_end { label_end = list_number(d, i) }
+            start = start && (d[i] == ' ' || d[i] == '\t' || i < label_end)
+            i = b.char(pen, d, i, escape)
+            if i == colon + 1 { b.mark(" ") }
+        }
+        b.close(mut pen, i)
         // Spots do not overlap, so only the last one can end here.
         let n = b.spots.len()
-        if n > first && spots[next - 1].to == i + 1 { b.spots[n - 1].to = b.out.len() }
+        if n > first && spots[next - 1].to > at && spots[next - 1].to <= i { b.spots[n - 1].to = b.out.len() }
     }
     let to = b.out.len()
     if spots.is_empty() { b.spots.push(Spot { from, to, place }) }
     b.blocks.push(Block { kind, from, to, place })
-    if kind is .Code {
+    if pen.code {
         if b.out[to - 1] != '\n' { b.out.push('\n') }
-        b.out.push_str("```")
+        for _ in 0..fence { b.out.push('`') }
     }
 }
+
+/// Where a style starts and ends, and the Markdown for both.
+struct Mark { from: u64, to: u64, before: str, after: str }
+
+/// What is open while a text is written.
+struct Pen {
+    code: bool
+    place: Place
+    /// Which of `PAIRS` could pair up in the text, as bits.
+    pairs: u8
+    marks: Vec<Mark>
+    /// The first of `marks` that has not started.
+    next: u64
+    /// Those that have started and not ended, the innermost last.
+    open: Vec<u64>
+}
+
+/// The characters that do something to the text between two of them.
+const PAIRS: [u8; 4] = ['*', '_', '~', '`']
+
+/// Which of `PAIRS` could pair up in `d`, as bits. Parsers ask for more, so this finds too many rather than too few.
+priv fn pairs_of(d: [u8]) -> u8 {
+    let open: u8 = 0
+    let out: u8 = 0
+    let i: u64 = 0
+    while i < d.len {
+        let c = d[i]
+        let bit: u8 = match c { '*' => 1, '_' => 2, '~' => 4, '`' => 8, _ => 0 }
+        let from = i
+        i += 1
+        if bit == 0 { continue }
+        while i < d.len && d[i] == c { i += 1 }
+        // A line to write on, as in a form. Backslashes would double it, and the worst it can do is make text bold. More than two `~` do nothing.
+        if c == '_' && i - from > 3 || c == '~' && i - from > 2 { continue }
+        let before = if from > 0 { d[from - 1] } else { 32u8 }
+        let after = if i < d.len { d[i] } else { 32u8 }
+        // Inside a word `_` is only a letter.
+        let inner = c == '_'
+        if c == '`' || before > ' ' && !(inner && std.text.is_ascii_alnum(after)) { out |= bit & open }
+        if c == '`' || after > ' ' && !(inner && std.text.is_ascii_alnum(before)) { open |= bit }
+    }
+    out
+}
+
+/// Whether the `&` at `i` starts the name or number of a character, such as `&lt;` or `&#60;`.
+priv fn is_entity(d: [u8], i: u64) -> bool {
+    let j = i + 1
+    if j < d.len && d[j] == '#' { j += 1 }
+    let from = j
+    while j < d.len && j < from + 32 && std.text.is_ascii_alnum(d[j]) { j += 1 }
+    j > from && j < d.len && d[j] == ';'
+}
+
+/// Whether what follows the `<` at `i` is the address of a mail, which becomes a link.
+priv fn is_address(d: [u8], i: u64) -> bool {
+    for j in i + 1..std.num.min(i + 320, d.len) {
+        if d[j] == '@' { return j > i + 1 }
+        if d[j] <= ' ' || d[j] == '<' || d[j] == '>' { return false }
+    }
+    false
+}
+
+/// Whether `i` is inside a character of several bytes.
+priv fn is_inside(d: [u8], i: u64) -> bool { d[i] & 0xC0 == 0x80 }
+
+/// The marks for `styles` in `d[from..to]`. Styles that would have no effect or cross another are left out or cut short.
+priv fn marks_of(d: [u8], from: u64, to: u64, styles: Vec<Styled>) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let around: Vec<u64> = []
+    for s in styles {
+        let a = std.num.max(s.from, from)
+        let z = std.num.min(s.to, to)
+        while a < z && (d[a] <= ' ' || is_inside(d, a)) { a += 1 }
+        while around.len() > 0 && out[around[around.len() - 1]].to <= a { around.truncate(around.len() - 1) }
+        if around.len() > 0 { z = std.num.min(z, out[around[around.len() - 1]].to) }
+        while z > a && (d[z - 1] <= ' ' || z < to && is_inside(d, z)) { z -= 1 }
+        if a >= z || out.len() > 0 && a < out[out.len() - 1].from { continue }
+        let (before, after): (str, str) = match s.style {
+            .Bold => ("**", "**"),
+            .Italic => ("*", "*"),
+            .Struck => ("~~", "~~"),
+            .Link { to: address } => match link_target(address, d[a..z]) {
+                .Some(t) => ("[", "](${t})"),
+                .None => continue,
+            },
+        }
+        let twice = false
+        for n in around { if out[n].before == before { twice = true } }
+        if twice { continue }
+        // Files cut a text into many pieces with the same style.
+        if out.len() > 0 && before != "[" {
+            let n = out.len() - 1
+            if out[n].before == before && out[n].to == a {
+                out[n].to = z
+                around.push(n)
+                continue
+            }
+        }
+        around.push(out.len())
+        out.push(Mark { from: a, to: z, before, after })
+    }
+    out
+}
+
+/// `address` as it can stand in a Markdown link, or `.None` if it should not be one or is the same as the text.
+priv fn link_target(address: str, text: [u8]) -> Option<str> {
+    let a = address.trim()
+    if a.len() > 2_000 { return .None }
+    let low = std.text.ascii_lower_str(a)
+    if !(low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:") || low.starts_with("tel:")) { return .None }
+    let own = std.text.from_utf8_lossy(text)
+    if own == a || "mailto:$own" == a { return .None }
+    let out: Vec<u8> = []
+    let d = std.bytes.of_str(a)
+    let unseen: u64 = 0
+    // Where the name of a character ends, which not every parser leaves alone after a backslash.
+    let ends = d.len()
+    for i in 0..d.len() {
+        let c = d[i]
+        if c >= 0xC2 { unseen = std.num.max(unseen, i + std.num.max(shapeless_at(d, i).0, other_control(d, i))) }
+        if c == '&' && is_entity(d, i) { ends = std.bytes.find_byte(d, i, d.len(), ';') }
+        match c {
+            '(' | ')' | '<' | '>' | '"' | '\\' | '|' | '`' | 127 => push_percent(c, mut out),
+            _ => if c <= ' ' || i < unseen || i == ends { push_percent(c, mut out) } else { out.push(c) },
+        }
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+priv fn push_percent(c: u8, mut out: Vec<u8>) {
+    out.push('%')
+    for h in [c >> 4, c & 15] { out.push(if h < 10 { '0' + h } else { '7' + h }) }
+}
+
+priv fn Builder.mark(mut b: Builder, s: str) {
+    b.marks.push((b.out.len(), b.out.len() + s.len()))
+    b.out.push_str(s)
+}
+
+/// Whether a mark comes right before the character at `i`.
+priv fn Pen.opens_at(p: Pen, i: u64) -> bool { p.next < p.marks.len() && p.marks[p.next].from == i }
+
+priv fn Builder.open(mut b: Builder, mut p: Pen, i: u64) {
+    while p.next < p.marks.len() && p.marks[p.next].from <= i {
+        b.mark(p.marks[p.next].before)
+        p.open.push(p.next)
+        p.next += 1
+    }
+}
+
+priv fn Builder.close(mut b: Builder, mut p: Pen, i: u64) {
+    while p.open.len() > 0 && p.marks[p.open[p.open.len() - 1]].to <= i {
+        b.mark(p.marks[p.open[p.open.len() - 1]].after)
+        p.open.truncate(p.open.len() - 1)
+    }
+}
+
+/// Writes the character at `i`, so that it cannot be read as Markdown or HTML that does something. Gives where the next one is.
+/// `escaped`: it has its backslash.
+priv fn Builder.char(mut b: Builder, p: Pen, d: [u8], i: u64, escaped: bool) -> u64 {
+    let c = d[i]
+    if !p.code && !escaped {
+        let after = if i + 1 < d.len() { d[i + 1] } else { 0u8 }
+        let active = match c {
+            '<' => std.text.is_ascii_alpha(after) || after == '/' || after == '!' || after == '?' || after > ' ' && is_address(d, i),
+            '(' => i > 0 && d[i - 1] == ']',
+            // These could pair up with our marks, or hide one from them.
+            '[' | ']' => p.marks.len() > 0,
+            '*' => p.marks.len() > 0 || p.pairs & 1 != 0,
+            '_' => p.pairs & 2 != 0,
+            '~' => p.marks.len() > 0 || p.pairs & 4 != 0,
+            '`' => p.marks.len() > 0 || p.pairs & 8 != 0,
+            '&' => is_entity(d, i),
+            '\\' => after > ' ' && after < 127 && !std.text.is_ascii_alnum(after) || p.marks.len() > 0,
+            // An image loads without a click.
+            '!' => after == '[' || p.opens_at(i + 1),
+            _ => false,
+        }
+        if active { b.mark("\\") }
+    }
+    b.out.push(c)
+    i + 1
+}
+
+/// The text without the characters that are not written, and where each of its bytes went.
+///
+/// This comes before anything else, since they could stand between two characters that are a Markdown mark without them.
+/// Control characters go first, as they could also split a row of characters without a shape.
+priv fn Builder.cleaned(mut b: Builder, place: Place, text: str) -> (str, Vec<u64>) {
+    let d = std.bytes.of_str(text)
+    let plain: Vec<u8> = []
+    let map: Vec<u64> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let other = other_control(d, i)
+        let size = std.num.max(other, 1)
+        for _ in 0..size { map.push(plain.len()) }
+        if is_line_end(d, i) { plain.push('\n') } else if other == 0 && !is_control(d[i]) { plain.push(d[i]) }
+        i += size
+    }
+    map.push(plain.len())
+    let out: Vec<u8> = []
+    let then: Vec<u64> = []
+    let gone = Unseen { said: [], count: 0 }
+    i = 0
+    while i < plain.len() {
+        let from = out.len()
+        let end = i + 1
+        if shapeless_at(plain, i).0 > 0 { end = shapeless(plain, i, mut out, mut gone) } else { out.push(plain[i]) }
+        for k in 0..end - i { then.push(std.num.min(from + k, out.len())) }
+        i = end
+    }
+    then.push(out.len())
+    for k in 0..map.len() { map[k] = then[map[k]] }
+    if gone.count > 0 {
+        let said = std.text.from_utf8_lossy(gone.said).trim().clone()
+        b.hidden.push(Hidden { why: .Shapeless, text: if said == "" { "${gone.count} characters without a shape" } else { said }, place })
+    }
+    (std.text.from_utf8_lossy(out), map)
+}
+
+/// Characters without a shape that were taken out of a text, and what they say together.
+priv struct Unseen { said: Vec<u8>, count: u64 }
+
+priv fn needs_cleaning(text: str) -> bool {
+    let d = std.bytes.of_str(text)
+    for i in 0..d.len() { if is_control(d[i]) || d[i] >= 0xC2 && (shapeless_at(d, i).0 > 0 || other_control(d, i) > 0) { return true } }
+    false
+}
+
+priv fn moved_styles(styles: Vec<Styled>, map: Vec<u64>) -> Vec<Styled> {
+    let out = styles.clone()
+    for i in 0..out.len() {
+        out[i].from = moved_to(map, out[i].from)
+        out[i].to = moved_to(map, out[i].to)
+    }
+    out
+}
+
+priv fn moved_to(map: Vec<u64>, at: u64) -> u64 { map[std.num.min(at, map.len() - 1)] }
+
+/// A carriage return on its own, a line break inside a paragraph, a page break, and the three that only Unicode has.
+priv fn is_line_end(d: [u8], i: u64) -> bool {
+    match d[i] {
+        '\r' => !(i + 1 < d.len() && d[i + 1] == '\n'),
+        11 | 12 => true,
+        0xC2 => i + 1 < d.len() && d[i + 1] == 0x85,
+        0xE2 => other_control(d, i) > 0,
+        _ => false,
+    }
+}
+
+/// The size of the character at `i` if it is a control character of more than one byte, or 0.
+priv fn other_control(d: [u8], i: u64) -> u64 {
+    if d[i] == 0xC2 && i + 1 < d.len() && d[i + 1] < 0xA0 { return 2 }
+    if d[i] == 0xE2 && i + 2 < d.len() && d[i + 1] == 0x80 && (d[i + 2] == 0xA8 || d[i + 2] == 0xA9) { 3 } else { 0 }
+}
+
+priv fn is_control(c: u8) -> bool { c < ' ' && c != '\t' && c != '\n' || c == 127 }
+
+/// Rows of characters without a shape that are longer than this are not there for the letter before them.
+priv const MAX_JOINERS: u64 = 3
+
+/// Takes out a row of characters that have no shape but can spell a message, which goes to `gone`.
+/// It stays if it has a use: a flag, a variant of a letter, a joined emoji. Gives the end of the row.
+priv fn shapeless(d: [u8], i: u64, mut out: Vec<u8>, mut gone: Unseen) -> u64 {
+    let end = i
+    let count: u64 = 0
+    let tags: u64 = 0
+    let variants: u64 = 0
+    let said: Vec<u8> = []
+    while end < d.len() {
+        let (size, shape) = shapeless_at(d, end)
+        match shape {
+            .None => break,
+            .Joiner => {}
+            .Variant(n) => {
+                // The same one twice says no more than once. Some programs write emoji that way.
+                if variants == 0 || n != said[said.len() - 1] { variants += 1 }
+                said.push(n)
+            }
+            .Tag(c) => {
+                tags += 1
+                if c >= ' ' && c < 127 { said.push(c) }
+            }
+        }
+        end += size
+        count += 1
+    }
+    if is_flag(d, i, said, tags, count) || tags == 0 && count <= MAX_JOINERS && (variants == 0 || variants == 1 && can_vary(d, i, said[0])) {
+        for k in i..end { out.push(d[k]) }
+        return end
+    }
+    gone.said.push_bytes(said)
+    gone.count += count
+    end
+}
+
+/// Whether the character before `i` has a variant `n`: emoji, signs and digits have 14 and 15, and Chinese characters many.
+/// After a plain letter it can only be there to say something.
+priv fn can_vary(d: [u8], i: u64, n: u8) -> bool {
+    if i == 0 { return false }
+    let at = i - 1
+    if d[at] < 128 { return n >= 14 && n < 16 && (std.text.is_ascii_digit(d[at]) || d[at] == '#' || d[at] == '*') }
+    while at > 0 && is_inside(d, at) { at -= 1 }
+    let c = d[at]
+    if c < 0xE0 { c == 0xC2 && n >= 14 && n < 16 } else { n < 16 || c >= 0xE3 && c <= 0xE9 || c == 0xF0 }
+}
+
+/// The flags of England, Scotland and Wales are a black flag, the name of the place in tags, and a tag that ends it.
+priv fn is_flag(d: [u8], i: u64, said: Vec<u8>, tags: u64, count: u64) -> bool {
+    if i < 4 || tags != 6 || count != 6 || !(d[i - 4] == 0xF0 && d[i - 3] == 0x9F && d[i - 2] == 0x8F && d[i - 1] == 0xB4) { return false }
+    match std.text.from_utf8_lossy(said) { "gbeng" | "gbsct" | "gbwls" => true, _ => false }
+}
+
+priv enum Shapeless {
+    None
+    Joiner
+    /// Picks one of many forms of the character before it. A row of them can hold one byte each.
+    Variant(u8)
+    Tag(u8)
+}
+
+/// The size of the character at `i` if it has no shape, and what it is.
+priv fn shapeless_at(d: [u8], i: u64) -> (u64, Shapeless) {
+    if d[i] < 0xC2 || i + 1 >= d.len() { return (0, .None) }
+    // The soft hyphen, the grapheme joiner and the Arabic letter mark.
+    if d[i] < 0xE1 {
+        let joins = match d[i] { 0xC2 => d[i + 1] == 0xAD, 0xCD => d[i + 1] == 0x8F, 0xD8 => d[i + 1] == 0x9C, _ => false }
+        return if joins { (2, .Joiner) } else { (0, .None) }
+    }
+    if i + 2 >= d.len() { return (0, .None) }
+    let x = (d[i].to_u32() << 16) | (d[i + 1].to_u32() << 8) | d[i + 2].to_u32()
+    if x >= 0xEFB880 && x <= 0xEFB88F { return (3, .Variant((x & 15).to_u8())) }
+    if d[i] < 0xE4 || d[i] == 0xEF { for r in BLANKS { if x >= r.0 && x <= r.1 { return (3, .Joiner) } } }
+    if x < 0xF00000 || i + 3 >= d.len() { return (0, .None) }
+    // Marks of musical notation and of shorthand.
+    if x == 0xF09D85 && d[i + 3] >= 0xB3 && d[i + 3] <= 0xBA || x == 0xF09BB2 && d[i + 3] >= 0xA0 && d[i + 3] <= 0xA3 { return (4, .Joiner) }
+    if x >> 8 != 0xF3A0 { return (0, .None) }
+    let low = (x & 0x3F) << 6 | (d[i + 3] & 0x3F).to_u32()
+    if low < 128 { return (4, .Tag(low.to_u8())) }
+    if low >= 0x100 && low < 0x1F0 { (4, .Variant((low - 0x100 + 16).to_u8())) } else { (4, .Joiner) }
+}
+
+/// Other characters without a shape, as the three bytes of the first and the last of each row: fillers of Korean, Khmer and Mongolian,
+/// zero-width spaces and joiners, direction marks, invisible operators, the empty Braille cell, the byte order mark and what
+/// is no character.
+priv const BLANKS: [(u32, u32); 12] = [
+    (0xE1859F, 0xE185A0), (0xE19EB4, 0xE19EB5), (0xE1A08B, 0xE1A08F), (0xE2808B, 0xE2808F), (0xE280AA, 0xE280AE), (0xE281A0, 0xE281AF),
+    (0xE2A080, 0xE2A080), (0xE385A4, 0xE385A4), (0xEFBBBF, 0xEFBBBF), (0xEFBEA0, 0xEFBEA0), (0xEFBFB0, 0xEFBFBB), (0xEFBFBE, 0xEFBFBF),
+]
 
 /// Tables with more cells than this, counting the empty ones at the end of short rows, leave those out.
 const MAX_CELLS: u64 = 1_000_000
 
 /// Adds a table. The first row becomes the Markdown header row.
 pub fn Builder.table(mut b: Builder, place: Place, rows: Vec<Vec<Cell>>) {
+    for r in 0..rows.len() {
+        for c in 0..rows[r].len() {
+            if !needs_cleaning(rows[r][c].text) { continue }
+            let clean = rows.clone()
+            for i in r..rows.len() {
+                for k in 0..rows[i].len() {
+                    if !needs_cleaning(rows[i][k].text) { continue }
+                    let x = b.cleaned(rows[i][k].place, rows[i][k].text)
+                    clean[i][k] = Cell { text: x.0, place: rows[i][k].place, styles: moved_styles(rows[i][k].styles, x.1) }
+                }
+            }
+            b.write_table(place, clean)
+            return
+        }
+    }
+    b.write_table(place, rows)
+}
+
+priv fn Builder.write_table(mut b: Builder, place: Place, rows: Vec<Vec<Cell>>) {
     let columns: u64 = 0
     for r in rows { columns = std.num.max(columns, r.len()) }
     if columns == 0 { return }
@@ -180,9 +624,22 @@ pub fn Builder.table(mut b: Builder, place: Place, rows: Vec<Vec<Cell>>) {
             b.out.push(' ')
             if c < rows[r].len() {
                 let at = b.out.len()
-                for x in std.bytes.of_str(rows[r][c].text.trim()) {
-                    if x == '|' { b.out.push('\\') }
-                    b.out.push(if x == '\n' || x == '\t' || x == '\r' { 32u8 } else { x })
+                let d = std.bytes.of_str(rows[r][c].text)
+                let i: u64 = 0
+                let end = d.len()
+                while i < end && d[i] <= ' ' { i += 1 }
+                while end > i && d[end - 1] <= ' ' { end -= 1 }
+                let pen = Pen { code: false, place: rows[r][c].place, pairs: pairs_of(d[i..end]), marks: marks_of(d, i, end, rows[r][c].styles), next: 0, open: [] }
+                while i < end {
+                    b.open(mut pen, i)
+                    if d[i] == '\n' || d[i] == '\t' {
+                        b.out.push(' ')
+                        i += 1
+                    } else {
+                        if d[i] == '|' { b.mark("\\") }
+                        i = b.char(pen, d, i, false)
+                    }
+                    b.close(mut pen, i)
                 }
                 if b.out.len() > at {
                     b.spots.push(Spot { from: at, to: b.out.len(), place: rows[r][c].place })
@@ -215,22 +672,93 @@ priv fn Builder.gap(mut b: Builder, kind: BlockKind) {
 }
 
 /// Text that would read as a Markdown mark at the start of a line.
-priv fn needs_escape(d: [u8], i: u64, kind: BlockKind) -> bool {
+priv fn needs_escape(d: [u8], i: u64, named: u64) -> bool {
     let c = d[i]
     let after = if i + 1 < d.len() { d[i + 1] } else { 32u8 }
     if c == '#' {
         let j = i
         while j < d.len() && d[j] == '#' { j += 1 }
-        return j - i <= 6 && (j == d.len() || d[j] == ' ')
+        return j - i <= 6 && (j == d.len() || d[j] <= ' ')
     }
     if c == '>' || c == '|' { return true }
-    if c == '-' || c == '+' || c == '*' { return after == ' ' }
-    c == '`' && i + 2 < d.len() && d[i + 1] == '`' && d[i + 2] == '`'
+    // The address of a link that is elsewhere, and the box of a task.
+    if c == '[' { return i < named || i + 2 < d.len() && d[i + 2] == ']' && (after == ' ' || (after | 32) == 'x') }
+    if (c == '-' || c == '+' || c == '*') && after <= ' ' { return true }
+    if (c == '`' || c == '~') && i + 2 < d.len() && d[i + 1] == c && d[i + 2] == c { return true }
+    is_rule(d, i)
+}
+
+/// Whether the line from `i` on is a rule, the underline of a heading or of a table's first row.
+priv fn is_rule(d: [u8], i: u64) -> bool {
+    let c = d[i]
+    if !(c == '-' || c == '=' || c == ':' || c == '*' || c == '_') { return false }
+    let table = c == '-' || c == ':'
+    let j = i
+    while j < d.len() && d[j] != '\n' {
+        if !(d[j] == c || d[j] == ' ' || d[j] == '\t' || table && (d[j] == '-' || d[j] == ':' || d[j] == '|')) { return false }
+        j += 1
+    }
+    true
+}
+
+/// Where the label ends that a note starts with, such as `[^1]: `, or 0.
+priv fn note_label(d: [u8]) -> u64 {
+    if d.len() < 2 || d[0] != '[' || d[1] != '^' { return 0 }
+    let j: u64 = 2
+    while j < d.len() && std.text.is_ascii_alnum(d[j]) { j += 1 }
+    if j > 2 && j + 2 < d.len() && d[j] == ']' && d[j + 1] == ':' && d[j + 2] == ' ' { j + 3 } else { 0 }
+}
+
+/// To a parser that knows no notes, a note of one word is the address of a link. If that is not a web address, this is the place of
+/// its colon, which gets a space after it, or else the length of `d`. The name of a character in it may be a colon.
+priv fn script_colon(d: [u8], from: u64) -> u64 {
+    if from == 0 { return d.len() }
+    let j = from
+    while j < d.len() && d[j] <= ' ' { j += 1 }
+    let start = j
+    while j < d.len() && d[j] != ':' && d[j] > ' ' && !(d[j] == '&' && is_entity(d, j)) { j += 1 }
+    if j < d.len() && d[j] == '&' { return std.bytes.find_byte(d, j, d.len(), ';') }
+    if j + 1 >= d.len() || d[j] != ':' || d[j + 1] <= ' ' { return d.len() }
+    match std.text.ascii_lower_str(std.text.from_utf8_lossy(d[start..j])) { "http" | "https" | "mailto" | "tel" => d.len(), _ => j }
+}
+
+/// Where the number of a list item that starts at `i` ends, such as `12.` or `3)`, or 0.
+priv fn list_number(d: [u8], i: u64) -> u64 {
+    let j = i
+    while j < d.len() && j < i + 9 && std.text.is_ascii_digit(d[j]) { j += 1 }
+    if j > i && j < d.len() && (d[j] == '.' || d[j] == ')') { j + 1 } else { 0 }
+}
+
+/// The length of the longest row of backquotes.
+priv fn longest_fence(d: [u8]) -> u64 {
+    let most: u64 = 0
+    let n: u64 = 0
+    for c in d {
+        n = if c == '`' { n + 1 } else { 0 }
+        most = std.num.max(most, n)
+    }
+    most
 }
 
 pub fn Builder.finish(move b: Builder) -> Document {
     if b.out.len() > 0 { b.out.push('\n') }
-    Document { text: std.text.from_utf8_lossy(b.out), blocks: b.blocks, spots: b.spots, parts: b.parts, hidden: b.hidden, running: b.running }
+    // Names and texts that are not in the Markdown hold no more unseen characters than it does.
+    for i in 0..b.parts.len() {
+        let name = b.parts[i].name.clone()
+        if needs_cleaning(name) { b.parts[i].name = b.cleaned(Place { part: i + 1 }, name).0 }
+    }
+    for i in 0..b.running.len() {
+        let r = b.running[i].clone()
+        if !needs_cleaning(r.text) { continue }
+        let x = b.cleaned(r.place, r.text)
+        b.running[i].styles = moved_styles(r.styles, x.1)
+        b.running[i].text = x.0
+    }
+    for i in 0..b.hidden.len() {
+        let h = b.hidden[i].clone()
+        if needs_cleaning(h.text) { b.hidden[i].text = b.cleaned(h.place, h.text).0 }
+    }
+    Document { text: std.text.from_utf8_lossy(b.out), blocks: b.blocks, spots: b.spots, parts: b.parts, hidden: b.hidden, running: b.running, marks: b.marks }
 }
 
 /// The text without Markdown: a line for each piece with a place, tabs between the cells of a row, and a form feed
@@ -238,13 +766,23 @@ pub fn Builder.finish(move b: Builder) -> Document {
 pub fn Document.plain(d: Document) -> str {
     let out: Vec<u8> = []
     let last = Place {}
+    let next: u64 = 0
     for s in d.spots {
         if out.len() > 0 {
             let p = s.place
             if p.part != last.part { out.push_str("\n\x0c") } else if p.row != 0 && p.row == last.row && p.col > last.col { out.push('\t') } else { out.push('\n') }
         }
         last = s.place
-        out.push_str(d.text[s.from..s.to])
+        let from = s.from
+        while next < d.marks.len() && d.marks[next].0 < s.to {
+            let (a, z) = d.marks[next]
+            if a >= from {
+                out.push_str(d.text[from..a])
+                from = z
+            }
+            next += 1
+        }
+        if from < s.to { out.push_str(d.text[from..s.to]) }
     }
     std.text.from_utf8_lossy(out)
 }

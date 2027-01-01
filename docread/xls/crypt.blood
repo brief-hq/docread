@@ -1,0 +1,176 @@
+namespace docread.xls
+
+/// Excel locks a workbook with this password by itself, and tries it before it asks. In UTF-16.
+const PASSWORD: [u8] = b"V\0e\0l\0v\0e\0t\0S\0w\0e\0a\0t\0s\0h\0o\0p\0"
+
+/// A key for RC4 counts for this many bytes of the stream.
+const BLOCK: u64 = 1024
+
+const RC4: u32 = 0x6801
+const AES_128: u32 = 0x660E
+const AES_192: u32 = 0x660F
+const AES_256: u32 = 0x6610
+
+/// Decrypts a workbook that opens without asking for a password. Fails for others.
+fn unlock(mut d: Vec<u8>) fails { Error } {
+    let at: u64 = 0
+    for _ in 0..8 {
+        let .Some(r) = record(d, mut at) else { return }
+        if r.kind == FILEPASS {
+            let .Some(k) = stream_key(d[r.from..r.to]) else { fail .Encrypted }
+            decrypt_records(mut d, k)
+            return
+        }
+    }
+}
+
+/// What the keys of all blocks are made from.
+enum Seed {
+    Md5([u8; 16])
+    Sha1 { hash: [u8; 20], size: u64 }
+}
+
+fn Seed.key(s: Seed, block: u32) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let m: Vec<u8> = []
+    match s {
+        .Md5(h) => {
+            m.push_bytes(h[0..5])
+            push_u32(block, mut m)
+            out = std.crypto.md5(m)
+        }
+        .Sha1 { hash, size } => {
+            m.push_bytes(hash[0..])
+            push_u32(block, mut m)
+            let h = std.crypto.sha1(m)
+            for i in 0..size { out[i] = h[i] }
+        }
+    }
+    out
+}
+
+priv fn push_u32(v: u32, mut out: Vec<u8>) {
+    for i in 0u32..4 { out.push((v >> (i * 8) & 255).to_u8()) }
+}
+
+/// The keys of a stream that opens with Excel's own password. `x` is a FILEPASS record.
+priv fn stream_key(x: [u8]) -> Option<Seed> {
+    if docread.ole.u16_at(x, 0) != 1 { return .None }
+    let major = docread.ole.u16_at(x, 2)
+    if docread.ole.u16_at(x, 4) == 1 {
+        if major != 1 || x.len < 54 { return .None }
+        let once = std.crypto.md5(PASSWORD)
+        let m: Vec<u8> = []
+        for _ in 0..16 {
+            m.push_bytes(once[0..5])
+            m.push_bytes(x[6..22])
+        }
+        let s = Seed.Md5(std.crypto.md5(m))
+        let open = docread.pdf.rc4(s.key(0)[0..], x[22..54])
+        if std.crypto.md5(open[0..16])[0..] != open[16..32] { return .None }
+        return .Some(s)
+    }
+    if docread.ole.u16_at(x, 4) != 2 { return .None }
+    let c = Check.read(x[std.num.min(6, x.len)..])?
+    if c.cipher != RC4 || c.size > 16 { return .None }
+    let s = Seed.Sha1 { hash: salted(c.salt), size: c.size }
+    let open = docread.pdf.rc4(s.key(0)[0..], c.proof[0..36])
+    if std.crypto.sha1(open[0..16])[0..] != open[16..36] { return .None }
+    .Some(s)
+}
+
+/// The lengths and types of records are not encrypted, and neither are some records, but they use up the key too.
+priv fn decrypt_records(mut d: Vec<u8>, s: Seed) {
+    let zeros: [u8; 1024] = [0; 1024]
+    let pad: Vec<u8> = []
+    let block = std.u64.MAX
+    let at: u64 = 0
+    while record(d, mut at) is .Some(r) {
+        let from = match r.kind {
+            // The start of a part, FILEPASS, and who has the file open.
+            0x809 | FILEPASS | 0xE1 | 0x194 | 0x195 | 0x138 | 0x196 => r.to,
+            // Where the sheet starts.
+            BOUNDSHEET => std.num.min(r.from + 4, r.to),
+            _ => r.from,
+        }
+        for i in from..r.to {
+            if i / BLOCK != block {
+                block = i / BLOCK
+                pad = docread.pdf.rc4(s.key((block & 0xFFFF_FFFF).to_u32())[0..], zeros[0..])
+            }
+            d[i] = d[i] ^ pad[i % BLOCK]
+        }
+    }
+}
+
+/// How a file says which password opens it.
+struct Check {
+    cipher: u32
+    /// Of the key, in bytes.
+    size: u64
+    salt: [u8]
+    /// An encrypted number of 16 bytes and its encrypted hash.
+    proof: Vec<u8>
+}
+
+/// Reads it from just after the version.
+fn Check.read(x: [u8]) -> Option<Check> {
+    let header = docread.ole.u32_at(x, 4).to_u64()
+    if header < 32 || header > x.len || x.len - header < 68 { return .None }
+    let v = x[8 + header..]
+    let bits = docread.ole.u32_at(x, 24).to_u64()
+    if docread.ole.u32_at(v, 0) != 16 || v.len < 60 { return .None }
+    let proof = v[20..36].to_vec()
+    proof.push_bytes(v[40..])
+    .Some(Check { cipher: docread.ole.u32_at(x, 16), size: if bits == 0 { 5 } else { bits / 8 }, salt: v[4..20], proof })
+}
+
+priv fn salted(salt: [u8]) -> [u8; 20] {
+    let m = salt.to_vec()
+    m.push_bytes(PASSWORD)
+    std.crypto.sha1(m)
+}
+
+/// The workbook in an OLE file that holds an encrypted one, if Excel opens it without asking for a password.
+/// Files of Excel 2010 and later with another kind of encryption are not opened.
+pub fn unlocked_package(data: [u8], max: u64) -> Option<Vec<u8>> {
+    let f = (try docread.ole.File.open(data, docread.ole.Limits { total_bytes: max })).ok()?
+    let info = ((try f.stream(data, "EncryptionInfo")).ok()?)?
+    if info.len() < 4 || docread.ole.u16_at(info, 2) != 2 { return .None }
+    let c = Check.read(info[4..])?
+    if c.proof.len() < 48 || c.size != (match c.cipher { AES_128 => 16, AES_192 => 24, AES_256 => 32, _ => 0 }) { return .None }
+    let h = salted(c.salt)
+    let m: Vec<u8> = []
+    for i in 0u32..50_001 {
+        m.clear()
+        // The last round is for the key of block 0.
+        if i < 50_000 { push_u32(i, mut m) }
+        m.push_bytes(h[0..])
+        if i == 50_000 { m.push_bytes([0, 0, 0, 0]) }
+        h = std.crypto.sha1(m)
+    }
+    let key: Vec<u8> = []
+    for fill in [0x36u8, 0x5C] {
+        let b: [u8; 64] = [fill; 64]
+        for i in 0..20 { b[i] = b[i] ^ h[i] }
+        key.push_bytes(std.crypto.sha1(b[0..])[0..])
+    }
+    let aes = docread.pdf.Aes.new(key[0..c.size])
+    let open = blocks(aes, c.proof[0..48])
+    if std.crypto.sha1(open[0..16])[0..] != open[16..36] { return .None }
+    let sealed = ((try f.stream(data, "EncryptedPackage")).ok()?)?
+    if sealed.len() < 8 { return .None }
+    let out = blocks(aes, sealed[8..])
+    // Only as long as the file says: the rest of the last block is filler.
+    let size = std.bytes.load_u64_le(sealed, 0)
+    if size < out.len() { out.truncate(size) }
+    .Some(out)
+}
+
+/// Each block on its own, where `decrypt` mixes in the one before it.
+priv fn blocks(aes: docread.pdf.Aes, d: [u8]) -> Vec<u8> {
+    let zero: [u8; 16] = [0; 16]
+    let out = aes.decrypt(d, zero[0..])
+    for i in 16..out.len() { out[i] = out[i] ^ d[i - 16] }
+    out
+}
