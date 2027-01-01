@@ -1,7 +1,7 @@
 /// `docread`: plain text from PDF and Word files, for search and AI agents. No capabilities, no unsafe code, no FFI.
 Package {
     name: "docread"
-    version: "0.1.0-beta.1"
+    version: "0.1.0"
     src: "."
     caps: []
     deps: [Dep { name: "zip", source: .Blood }, Dep { name: "xml", source: .Blood }]
