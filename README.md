@@ -3,7 +3,7 @@
 Plain text from PDF and Word files, for search and AI agents. Written in [Blood](https://blood-lang.org), runs as
 WebAssembly in Node, browsers and workers.
 
-**Beta, not for production.** Blood is pre-alpha and makes no compatibility promise. Built and tested with 0.0.29.
+**Alpha, not for production.** Blood is pre-alpha and makes no compatibility promise. Built and tested with 0.0.29.
 
 - **Fast.** About 5 to 14 times faster than the usual JavaScript and WebAssembly readers (table below).
 - **Small.** 234 KB compressed for both formats, or 185 KB built for size. PDFium's WebAssembly build is 2.4 MB, for PDF alone.
@@ -29,7 +29,7 @@ not say what their characters are (423 KB compressed, or 375 KB built for size).
 From Blood:
 
 ```sh
-blood pkg add github:brief-hq/docread@v0.1.0-beta.1 --path docread
+blood pkg add github:brief-hq/docread@v0.1.0 --path docread
 ```
 
 Then `docread.text(data, docread.Limits {})`, or `docread.pdf.text` and `docread.docx.text` on their own.
