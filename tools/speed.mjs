@@ -1,17 +1,34 @@
-import{load as L2}from'/work/repo/js/index.mjs';
-import fs from 'fs';import {createRequire} from 'module';const r=createRequire('/opt/js/');
-const {PDFParse}=r('/opt/js/node_modules/pdf-parse');const mammoth=r('/opt/js/node_modules/mammoth');
-const {PDFiumLibrary}=await import('/work/pdfium-pkg/pdfium/dist/index.esm.js').catch(async()=>await import('/work/pdfium-pkg/pdfium/dist/index.js'));
-const lib=await PDFiumLibrary.init();
-const load=f=>new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(f)),{}).exports;
-const call=(fn,name)=>{let w=load(fn);return d=>{try{const p=w.blood_alloc(d.length,1)>>>0,o=w.blood_alloc(1<<25,1)>>>0;new Uint8Array(w.memory.buffer,p,d.length).set(d);let n;if(name==='doc_text')n=w.doc_text(p,d.length,o,1<<25);else{const nm=new TextEncoder().encode('a.docx'),q=w.blood_alloc(6,1)>>>0,z=w.blood_alloc(8,8)>>>0;new Uint8Array(w.memory.buffer,q,6).set(nm);n=w.bloodread_parse_md(p,d.length,q,6,o,1<<25,z);w.blood_free(q,6);w.blood_free(z,8)}const t=n>=0?Buffer.from(w.memory.buffer,o,n).toString():null;w.blood_free(p,d.length);w.blood_free(o,1<<25);return t}catch(e){w=load(fn);return null}}}
-const A=await L2(fs.readFileSync('/work/repo/js/docread-cjk.wasm')),B=await L2(fs.readFileSync('/work/small-cjk.wasm'));
-const med=a=>a.sort((x,y)=>x-y)[a.length>>1];
-async function t(f,k){const a=[];let o;for(let i=0;i<k;i++){const s=performance.now();try{o=await f()}catch{o=null}a.push(performance.now()-s)}return[med(a),o]}
-const log=console.log;for(const k of['warn','log','error'])console[k]=()=>{};
-const C='/corpus/';
-async function set(files,fs_,k){const tot={},ratio={};let used=0;for(const f of files){const d=fs.readFileSync(f);const row={};let ok=true;for(const n in fs_){const[ms,o]=await t(()=>fs_[n](d),k);row[n]=ms;if(o==null||(o.length<50))ok=false}if(!ok)continue;used++;for(const n in row){tot[n]=(tot[n]??0)+row[n];(ratio[n]??=[]).push(row[n]/row[Object.keys(row)[0]])}}log(files.length,'files, used',used);for(const n in tot)log(' ',n.padEnd(14),'total',tot[n].toFixed(0),'ms  median ratio to first',med(ratio[n]).toFixed(3))}
-const sd=fs.readdirSync(C+'safedocs').sort().filter((_,i)=>i%7==0).slice(0,45).map(f=>C+'safedocs/'+f);
-await set(sd,{pdfparse:async d=>{const p=new PDFParse({data:new Uint8Array(d)});try{return(await p.getText({pageJoiner:''})).text}finally{await p.destroy()}},pdfium:async d=>{const doc=await lib.loadDocument(d);let s='';for(const p of doc.pages())s+=p.getText();doc.destroy();return s},docread:async d=>A.read(d).text,docreadSmall:async d=>B.read(d).text},3);
-const wd=fs.readdirSync(C+'webdocx').filter(f=>/docx$/.test(f)).sort().map(f=>C+'webdocx/'+f);
-await set(wd,{mammoth:async d=>(await mammoth.extractRawText({buffer:d})).value,docread:async d=>A.read(d).text,docreadSmall:async d=>B.read(d).text},3);
+// speed.mjs: docread next to other readers, on the same files in the same process. Medians of five runs of each file.
+import fs from 'fs'; import { createRequire } from 'module'; import { load } from '../js/index.mjs';
+const r = createRequire('/opt/js/'), { PDFParse } = r('/opt/js/node_modules/pdf-parse'), mammoth = r('/opt/js/node_modules/mammoth'), excel = r('/opt/js/node_modules/read-excel-file/node');
+const { PDFiumLibrary } = await import('/work/pdfium-pkg/pdfium/dist/index.esm.js'), pdfium = await PDFiumLibrary.init();
+const big = await load(), small = await load(fs.readFileSync(process.argv[2])), old = process.argv[3] && await (await import(process.argv[3] + '/index.mjs')).load(fs.readFileSync(process.argv[3] + '/docread.wasm'));
+const log = console.log; for (const k of ['log', 'warn', 'error']) console[k] = () => {};
+const median = a => a.sort((x, y) => x - y)[a.length >> 1];
+async function compare(name, files, readers) {
+  const total = {}; let used = 0, size = 0;
+  for (const file of files) {
+    const data = fs.readFileSync(file), row = {}; let ok = true;
+    for (const k in readers) {
+      const times = [];
+      for (let i = 0; i < 5 && ok; i++) { const t = performance.now(); try { if (!(await readers[k](data))) ok = false } catch { ok = false } times.push(performance.now() - t) }
+      row[k] = median(times);
+    }
+    if (!ok) continue; // Only files that every reader opens count.
+    used++; size += data.length; for (const k in row) total[k] = (total[k] ?? 0) + row[k];
+  }
+  log(name, used, 'of', files.length, 'files', (size / 1e6).toFixed(1), 'MB', Object.entries(total).map(([k, v]) => `${k} ${v.toFixed(0)} ms`).join(', '));
+}
+const C = '/corpus/', walk = p => fs.readdirSync(p, { withFileTypes: true }).flatMap(e => e.isDirectory() ? walk(p + '/' + e.name) : [p + '/' + e.name]);
+const own = (t) => ({ 'docread.text': d => t(big.text(d)), 'docread.read': d => t(big.read(d)), 'small.text': d => t(small.text(d)), 'small.read': d => t(small.read(d)) });
+const pdfs = fs.readdirSync(C + 'safedocs').sort().filter((_, i) => i % 7 == 0).slice(0, 45).map(f => C + 'safedocs/' + f);
+await compare('PDF', pdfs, {
+  'pdf-parse': async d => { const p = new PDFParse({ data: new Uint8Array(d) }); try { return (await p.getText({ pageJoiner: '' })).text.length > 49 } finally { await p.destroy() } },
+  pdfium: async d => { const doc = await pdfium.loadDocument(d); let s = ''; for (const p of doc.pages()) s += p.getText(); doc.destroy(); return s.length > 49 },
+  ...(old ? { 'docread 0.1': d => old.read(d).text.length > 49 } : {}), ...own(x => (x.text ?? x.markdown).length > 49) });
+await compare('Word', walk(C + 'webdocx').filter(f => /docx$/.test(f)).sort(), {
+  'mammoth text': async d => (await mammoth.extractRawText({ buffer: d })).value.length > 49,
+  'mammoth HTML': async d => (await mammoth.convertToHtml({ buffer: d })).value.length > 49,
+  ...(old ? { 'docread 0.1': d => old.read(d).text.length > 49 } : {}), ...own(x => (x.text ?? x.markdown).length > 49) });
+const sheets = walk(C + 'office2').concat(walk(C + 'poi')).filter(f => /\.xlsx$/.test(f)).sort().filter((_, i) => i % 6 == 0);
+await compare('Excel', sheets, { 'read-excel-file': async d => !!(await (excel.default ?? excel)(d)), ...own(x => true) });

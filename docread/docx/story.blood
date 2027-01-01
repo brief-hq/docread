@@ -22,6 +22,15 @@ enum Kind {
     RunProps
     /// `w:t` or `m:t`, whose character data is text.
     Chars
+    /// `w:tbl`, told apart from `Plain` only when marking, like the four kinds after it.
+    Table
+    TableProps
+    CellProps
+    NumProps
+    /// `w:hyperlink`
+    Link
+    /// `w:instrText`
+    Code
     Row
     RowProps
     Cell
@@ -55,6 +64,16 @@ struct Frame {
     row: bool
     /// Deleted paragraph mark, dropped capital, deleted row, hidden run, or a finished `mc:AlternateContent`.
     done: bool
+    /// What the next six say is only known when marking. Why text in here cannot be seen: 0, or one of `SEEN_BUT` on.
+    why: u8
+    /// The colour behind the text, or `UNKNOWN`.
+    fill: u32
+    /// Index of the paragraph, cell, row or character style this element stands for.
+    item: u32
+    /// One more than the index of the table around this element, or 0.
+    table: u32
+    /// A row that is hidden, not deleted.
+    unseen: bool
 }
 
 @derive(Copy)
@@ -62,10 +81,14 @@ struct Field {
     at: u64
     /// Before the separator, where the field's instruction is.
     code: bool
+    /// Where the instruction starts in `Story.code`.
+    from: u64
+    /// The result is the text of a link.
+    link: bool
 }
 
 @derive(Copy)
-struct NoteSpan { id: i64, from: u64, to: u64 }
+struct NoteSpan { id: i64, from: u64, to: u64, number: u32 }
 
 /// Reads parts of a document and collects their text.
 struct Story {
@@ -84,16 +107,21 @@ struct Story {
     /// Text boxes that wait for the end of their paragraph.
     boxes: std.bytes.Bytes
     chars: std.bytes.Bytes
+    /// The instructions of the open fields, when marking.
+    code: std.bytes.Bytes
     hidden: u64
     /// How much text has been written, including text that moved or was removed since.
     written: u64
     spans: Vec<NoteSpan>
+    /// Marks up the text for `read`.
+    marking: bool
+    m: Marks
 }
 
 fn Story.new() -> Story {
     Story {
         out: std.bytes.Bytes.new(), warnings: [], foot: [], end: [], frames: [], names: std.bytes.Bytes.new(), bindings: [], recent: 0, fields: [],
-        boxes: std.bytes.Bytes.new(), chars: std.bytes.Bytes.new(), hidden: 0, written: 0, spans: [],
+        boxes: std.bytes.Bytes.new(), chars: std.bytes.Bytes.new(), code: std.bytes.Bytes.new(), hidden: 0, written: 0, spans: [], marking: false, m: Marks.new(Styles.new(), Map.new()),
     }
 }
 
@@ -139,6 +167,7 @@ fn Story.read(mut s: Story, move data: Vec<u8>, root: str, limits: Limits) fails
     s.bindings.clear()
     s.recent = 0
     s.fields.clear()
+    s.code.clear()
     s.hidden = 0
 }
 
@@ -151,7 +180,9 @@ fn Story.notes(mut s: Story, move data: Vec<u8>, root: str, limits: Limits) fail
     let all = std.mem.take(mut s.out)
     s.out = body
     std.sort.sort_by_key(mut s.spans) { n => n.id }
-    let cited = if root == "footnotes" { s.foot.clone() } else { s.end.clone() }
+    let foot = root == "footnotes"
+    let cited = if foot { s.foot.clone() } else { s.end.clone() }
+    let count: u32 = 0
     for id in cited {
         let lo: u64 = 0
         let hi = s.spans.len()
@@ -159,16 +190,24 @@ fn Story.notes(mut s: Story, move data: Vec<u8>, root: str, limits: Limits) fail
             let mid = (lo + hi) / 2
             if s.spans[mid].id < id { lo = mid + 1 } else { hi = mid }
         }
+        let number: u32 = 0
         if lo < s.spans.len() && s.spans[lo].id == id {
+            if s.spans[lo].number == 0 {
+                count += 1
+                s.spans[lo].number = count
+                if s.marking { s.mark(if foot { FOOT } else { END }, count) }
+            }
+            number = s.spans[lo].number
             s.out.push_bytes(all.view_range(s.spans[lo].from, s.spans[lo].to))
             // A note that is cited twice is listed once.
             s.spans[lo].to = s.spans[lo].from
         }
+        if s.marking { if foot { s.m.foot.push(number) } else { s.m.end.push(number) } }
     }
 }
 
 priv fn Story.in_chars(s: Story) -> bool {
-    s.frames.len() > 0 && s.frames[s.frames.len() - 1].kind is .Chars
+    s.frames.len() > 0 && (s.frames[s.frames.len() - 1].kind is .Chars || s.frames[s.frames.len() - 1].kind is .Code)
 }
 
 priv fn Story.space(mut s: Story, prefix: [u8]) -> Space {
@@ -197,7 +236,7 @@ priv fn Story.open(mut s: Story, t: xml.Token, buf: [u8]) {
     let n = s.frames.len()
     let f = Frame {
         kind: .Skip, name: s.names.len(), at: s.out.len(), boxes: s.boxes.len(), bindings: s.bindings.len(),
-        preserve: false, font: 0, row: false, done: false,
+        preserve: false, font: 0, row: false, done: false, why: 0, fill: WHITE, item: 0, table: 0, unseen: false,
     }
     s.names.push_bytes(t.qualified(buf))
     let parent: Kind = .Plain
@@ -207,8 +246,12 @@ priv fn Story.open(mut s: Story, t: xml.Token, buf: [u8]) {
         f.preserve = up.preserve
         f.font = up.font
         f.row = up.row
+        f.why = up.why
+        f.fill = up.fill
+        f.item = up.item
+        f.table = up.table
     }
-    if parent is .Skip || parent is .Chars {
+    if parent is .Skip || parent is .Chars || parent is .Code {
         s.frames.push(f)
         return
     }
@@ -243,7 +286,8 @@ priv fn Story.open(mut s: Story, t: xml.Token, buf: [u8]) {
     if f.kind is .Branch { f.boxes = s.written }
     if f.kind is .Row { f.row = true }
     if f.kind is .Cell || f.kind is .Box { f.row = false }
-    if f.kind is .Chars { s.chars.clear() }
+    if f.kind is .Chars || f.kind is .Code { s.chars.clear() }
+    if s.marking { s.opened(mut f, t, buf) }
     s.frames.push(f)
 }
 
@@ -254,6 +298,9 @@ priv fn is_on(t: xml.Token, buf: [u8]) -> bool {
 
 priv fn Story.word(mut s: Story, t: xml.Token, buf: [u8], local: str, parent: Kind) -> Kind {
     // Inside properties only a few flags matter.
+    if s.marking {
+        if s.marked_word(t, buf, local, parent) is .Some(k) { return k }
+    }
     let flag = match parent {
         // A dropped capital is a paragraph of its own, but reads as part of the next one.
         .ParaProps => if local == "rPr" { return .ParaMark } else {
@@ -285,8 +332,14 @@ priv fn Story.word(mut s: Story, t: xml.Token, buf: [u8], local: str, parent: Ki
                 "noBreakHyphen" => s.put(0x2011),
                 "sym" => s.symbol(value(t, buf, "font"), value(t, buf, "char")),
                 "fldChar" => s.field(value(t, buf, "fldCharType")),
-                "footnoteReference" => s.foot.push(id_of(t, buf)),
-                "endnoteReference" => s.end.push(id_of(t, buf)),
+                "footnoteReference" => {
+                    s.cite(FOOT, s.foot.len())
+                    s.foot.push(id_of(t, buf))
+                }
+                "endnoteReference" => {
+                    s.cite(END, s.end.len())
+                    s.end.push(id_of(t, buf))
+                }
                 "altChunk" => warn(mut s.warnings, .EmbeddedDocument),
                 "footnote" | "endnote" => {
                     let kind = value(t, buf, "type")
@@ -350,6 +403,17 @@ priv fn first_char(v: str) -> u32 {
 
 /// Writes one character, unless it is 0 or hidden.
 priv fn Story.put(mut s: Story, c: u32) {
+    if s.marking {
+        // Control characters are marks here, and a formula can name any character.
+        if c < ' ' && c != '\t' && c != '\n' || s.frames.is_empty() { return }
+        let why = s.frames[s.frames.len() - 1].why
+        if why > 0 {
+            let one = std.bytes.Bytes.new()
+            let _ = one.push_scalar(c)
+            s.hide(why, one)
+            return
+        }
+    }
     if s.hidden == 0 && c != 0 { let _ = s.out.push_scalar(c) }
 }
 
@@ -364,29 +428,35 @@ priv fn Story.symbol(mut s: Story, font: str, hex: str) {
 
 /// A field is an instruction, a separator and a result. Only the result is shown.
 priv fn Story.field(mut s: Story, kind: str) {
-    if kind == "begin" { s.fields.push(Field { at: s.out.len(), code: true }) }
+    if kind == "begin" { s.fields.push(Field { at: s.out.len(), code: true, from: s.code.len(), link: false }) }
     if s.fields.len() == 0 { return }
     let top = s.fields.len() - 1
     if kind == "separate" || kind == "end" {
         // Results of fields inside the instruction are in `out` and have to go.
         if s.fields[top].code { s.cut(s.fields[top].at) }
+        if s.fields[top].code && kind == "separate" { s.fields[top].link = s.field_link(s.fields[top].from) }
         s.fields[top].code = false
     }
-    if kind == "end" { s.fields.truncate(top) }
+    if kind == "end" {
+        if s.fields[top].link { s.mark(LINK_END, 0) }
+        s.code.truncate(s.fields[top].from)
+        s.fields.truncate(top)
+    }
 }
 
-priv fn Story.cut(mut s: Story, at: u64) {
+fn Story.cut(mut s: Story, at: u64) {
     if at < s.out.len() { s.out.truncate(at) }
 }
 
 priv fn Story.close(mut s: Story) {
     let .Ok(f) = try s.frames.pop() else { return }
     let top = s.frames.len()
+    if s.marking { s.closing(f) }
     match f.kind {
         .Para => {
             let waiting = s.boxes.len() > f.boxes
             // Without its mark a paragraph runs on into the next one.
-            if !f.done || waiting { s.out.push_byte('\n') }
+            if !f.done || waiting { s.out.push_byte(if s.marking { PARA_END } else { '\n' }) }
             if waiting {
                 s.out.push_bytes(s.boxes.view_range(f.boxes, s.boxes.len()))
                 s.boxes.truncate(f.boxes)
@@ -404,25 +474,26 @@ priv fn Story.close(mut s: Story) {
         .ParaProps => if f.done && s.frames[top - 1].kind is .Para { s.frames[top - 1].done = true },
         .RowProps => if f.done && s.frames[top - 1].kind is .Row { s.frames[top - 1].done = true },
         .Chars => s.characters(f.preserve, f.font),
-        .Cell => {
+        .Code => s.code.push_bytes(s.chars),
+        .Cell => if s.marking { s.out.push_byte(CELL_END) } else {
             if s.out.len() > f.at && s.out.byte(s.out.len() - 1) == '\n' { s.cut(s.out.len() - 1) }
             s.out.push_byte('\t')
         }
-        .Row => if f.done { s.cut(f.at) } else {
+        .Row => if f.unseen {} else if f.done { s.cut(f.at) } else if !s.marking {
             // The tab after the last cell.
             if s.out.len() > f.at && s.out.byte(s.out.len() - 1) == '\t' { s.cut(s.out.len() - 1) }
             s.out.push_byte('\n')
         },
         .Box => if f.at < s.out.len() {
             let inside = s.out.view_range(f.at, s.out.len())
-            if !is_blank(inside) { s.boxes.push_bytes(inside) }
+            if !(if s.marking { is_bare(inside) } else { is_blank(inside) }) { s.boxes.push_bytes(inside) }
             s.cut(f.at)
         },
         .Branch => if s.written > f.boxes { s.frames[top - 1].done = true },
         .Brackets { close, used, .. } => if used { s.put(close) },
         .Operator { sign } => s.put(sign),
         .Note { id, separator } => if !separator && f.at < s.out.len() {
-            s.spans.push(NoteSpan { id: id, from: f.at, to: s.out.len() })
+            s.spans.push(NoteSpan { id: id, from: f.at, to: s.out.len(), number: 0 })
         },
         _ => {}
     }
@@ -450,7 +521,8 @@ priv fn Story.characters(mut s: Story, preserve: bool, font: u8) {
         if !is_blank(s.chars) { warn(mut s.warnings, .HiddenText) }
         return
     }
-    s.written += to - from
+    let why: u8 = if s.marking { s.frames[s.frames.len() - 1].why } else { 0 }
+    if why == 0 { s.written += to - from }
     if font > 0 {
         let typed = s.chars.to_str_range(from, to) ?? ""
         for ch in typed.chars() {
@@ -461,6 +533,10 @@ priv fn Story.characters(mut s: Story, preserve: bool, font: u8) {
             if of_font && c == 0xFFFD { warn(mut s.warnings, .UnknownSymbol) }
             s.put(c)
         }
+        return
+    }
+    if s.marking {
+        s.marked_text(s.chars.view_range(from, to).to_vec(), why)
         return
     }
     let at = s.out.len()

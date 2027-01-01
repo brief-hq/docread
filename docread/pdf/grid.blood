@@ -1,0 +1,365 @@
+/// Finds tables from ruled lines and from text that lines up.
+namespace docread.pdf
+
+/// A table: the lines in each cell, by row and column.
+struct Grid {
+    /// The first of its lines in reading order, which is where the table goes.
+    first: u64
+    cells: Vec<Vec<Vec<u64>>>
+    area: [f64; 4]
+}
+
+/// Ruled lines above this number on one page are a drawing.
+priv const MAX_RULES: u64 = 3_000
+priv const NEAR: f64 = 3.0
+/// Without ruled lines, one in this many cells must hold text.
+priv const SPARSE: u64 = 2
+
+/// Sorted distinct positions, joining those closer than `NEAR`.
+priv fn stops(move v: Vec<f64>) -> Vec<f64> {
+    v.sort_by { a, b => order(a, b) }
+    let out: Vec<f64> = []
+    for x in v { if out.is_empty() || x - out[out.len() - 1] > NEAR { out.push(x) } }
+    out
+}
+
+/// The gap between stops that holds `x`.
+priv fn slot_of(at: Vec<f64>, x: f64) -> Option<u64> {
+    for i in 1..at.len() { if x >= at[i - 1] - 0.5 && x < at[i] + 0.5 { return .Some(i - 1) } }
+    .None
+}
+
+/// Tables drawn with lines on all sides of their cells, then tables with lines between some of their rows, then
+/// tables that only line up. `free[i]` says whether line `i` is still unused.
+fn find_grids(page: PageText, lines: Vec<Line>, from: u64, mut free: Vec<bool>) -> Vec<Grid> {
+    let out: Vec<Grid> = []
+    if page.rules.len() > 0 && page.rules.len() <= MAX_RULES {
+        boxed(page, lines, from, mut free, mut out)
+        ruled(page, lines, from, mut free, mut out)
+    }
+    lined_up(lines, from, mut free, mut out)
+    out
+}
+
+priv fn boxed(page: PageText, lines: Vec<Line>, from: u64, mut free: Vec<bool>, mut out: Vec<Grid>) {
+    let rules = page.rules
+    let n = rules.len()
+    // Lines that touch belong to the same table.
+    let group: Vec<u64> = []
+    for i in 0..n { group.push(i) }
+    for i in 0..n {
+        for j in i + 1..n {
+            let a = rules[i]
+            let b = rules[j]
+            if a[0] > b[2] + NEAR || b[0] > a[2] + NEAR || a[1] > b[3] + NEAR || b[1] > a[3] + NEAR { continue }
+            let x = root_of(mut group, i)
+            let y = root_of(mut group, j)
+            if x != y { group[std.num.max(x, y)] = std.num.min(x, y) }
+        }
+    }
+    let members: Vec<Vec<u64>> = []
+    for _ in 0..n { members.push([]) }
+    for i in 0..n {
+        let r = root_of(mut group, i)
+        members[r].push(i)
+    }
+    for m in members {
+        if m.len() < 6 { continue }
+        let xs: Vec<f64> = []
+        let ys: Vec<f64> = []
+        for i in m {
+            let r = rules[i]
+            if r[2] - r[0] > r[3] - r[1] {
+                ys.push(r[1])
+                xs.push(r[0])
+                xs.push(r[2])
+            } else {
+                xs.push(r[0])
+                ys.push(r[1])
+                ys.push(r[3])
+            }
+        }
+        let xs = stops(move xs)
+        let ys = stops(move ys)
+        if xs.len() < 3 || ys.len() < 3 || xs.len() > 200 || ys.len() > 2000 { continue }
+        let cells = empty_cells(ys.len() - 1, xs.len() - 1)
+        let used: Vec<u64> = []
+        for i in from..lines.len() {
+            if !free[i - from] || lines[i].turn != 0 { continue }
+            let l = lines[i]
+            let x = std.f64.min((l.x0 + l.x1) / 2.0, l.x0 + (l.x1 - l.x0) * 0.5)
+            let .Some(c) = slot_of(xs, x) else { continue }
+            let .Some(r) = slot_of(ys, l.y + l.size * 0.3) else { continue }
+            // Rows run down the page.
+            cells[ys.len() - 2 - r][c].push(i)
+            used.push(i)
+        }
+        let cells = split_rows(lines, cells)
+        keep(lines, move cells, 4, used, from, [xs[0], ys[0], xs[xs.len() - 1], ys[ys.len() - 1]], mut free, mut out)
+    }
+}
+
+/// Where the lines between rows were left out, one ruled row holds many. Each height at which most of its columns
+/// have text becomes a row of its own.
+priv fn split_rows(lines: Vec<Line>, cells: Vec<Vec<Vec<u64>>>) -> Vec<Vec<Vec<u64>>> {
+    let out: Vec<Vec<Vec<u64>>> = []
+    for r in cells {
+        let all: Vec<u64> = []
+        let filled: u64 = 0
+        for c in r {
+            if c.len() > 0 { filled += 1 }
+            all.append_copy(c)
+        }
+        let rows = rows_of(lines, move all)
+        // Wrapped text in one column leaves the others empty at most heights.
+        let even: u64 = 0
+        for row in rows { if row.len() >= 2 && row.len() * 3 >= filled * 2 { even += 1 } }
+        if filled < 2 || rows.len() < 3 || even * 5 < rows.len() * 4 {
+            out.push(r.clone())
+            continue
+        }
+        for row in rows {
+            let cut: Vec<Vec<u64>> = []
+            for c in r {
+                let part: Vec<u64> = []
+                for i in c { if row.contains(i) { part.push(i) } }
+                cut.push(part)
+            }
+            out.push(cut)
+        }
+    }
+    out
+}
+
+priv fn root_of(mut group: Vec<u64>, i: u64) -> u64 {
+    let r = i
+    while group[r] != r { r = group[r] }
+    let j = i
+    while group[j] != r {
+        let next = group[j]
+        group[j] = r
+        j = next
+    }
+    r
+}
+
+priv fn empty_cells(rows: u64, cols: u64) -> Vec<Vec<Vec<u64>>> {
+    let out: Vec<Vec<Vec<u64>>> = []
+    for _ in 0..rows {
+        let r: Vec<Vec<u64>> = []
+        for _ in 0..cols { r.push([]) }
+        out.push(r)
+    }
+    out
+}
+
+/// Accepts cells as a table if they look like one, without their empty rows and columns.
+priv fn keep(lines: Vec<Line>, move cells: Vec<Vec<Vec<u64>>>, sparse: u64, used: Vec<u64>, from: u64, area: [f64; 4], mut free: Vec<bool>, mut out: Vec<Grid>) {
+    if used.is_empty() || cells.is_empty() { return }
+    let cols = cells[0].len()
+    let col_used: Vec<bool> = Vec.filled(cols, false)
+    let full: u64 = 0
+    let rows: Vec<Vec<Vec<u64>>> = []
+    let wide: u64 = 0
+    for r in cells {
+        let count: u64 = 0
+        for c in 0..r.len() {
+            if r[c].len() > 0 {
+                count += 1
+                col_used[c] = true
+            }
+        }
+        full += count
+        if count > 1 { wide += 1 }
+        if count > 0 { rows.push(r.clone()) }
+    }
+    let kept: u64 = 0
+    for c in col_used { if c { kept += 1 } }
+    if kept < 2 || rows.len() < 2 || wide == 0 || full * sparse < kept * rows.len() { return }
+    // Columns of running text, next to each other.
+    let prose: u64 = 0
+    for c in 0..cols {
+        let column: Vec<u64> = []
+        for r in rows { column.append_copy(r[c]) }
+        if flows_on(lines, column) { prose += 1 }
+    }
+    if prose * 2 >= kept && full * 2 > kept * rows.len() { return }
+    let slim: Vec<Vec<Vec<u64>>> = []
+    for r in rows {
+        let s: Vec<Vec<u64>> = []
+        for c in 0..r.len() { if col_used[c] { s.push(r[c].clone()) } }
+        slim.push(s)
+    }
+    let first = used[0]
+    for i in used {
+        free[i - from] = false
+        first = std.num.min(first, i)
+    }
+    out.push(Grid { first, cells: slim, area })
+}
+
+/// Tables with full-width lines above, below and between some rows, and none between columns.
+priv fn ruled(page: PageText, lines: Vec<Line>, from: u64, mut free: Vec<bool>, mut out: Vec<Grid>) {
+    let flat: Vec<[f64; 4]> = []
+    for r in page.rules { if r[2] - r[0] >= 60.0 && r[3] - r[1] < 1.0 { flat.push(r) } }
+    flat.sort_by { a, b => order(b[1], a[1]) }
+    let done: Vec<bool> = Vec.filled(flat.len(), false)
+    let tries: u64 = 0
+    for i in 0..flat.len() {
+        if done[i] { continue }
+        // The lines of one table share both ends.
+        let stack: Vec<u64> = [i]
+        for j in i + 1..flat.len() {
+            if !done[j] && (flat[j][0] - flat[i][0]).abs() <= NEAR * 2.0 && (flat[j][2] - flat[i][2]).abs() <= NEAR * 2.0 {
+                if flat[stack[stack.len() - 1]][1] - flat[j][1] > NEAR { stack.push(j) }
+                done[j] = true
+            }
+        }
+        if stack.len() < 2 { continue }
+        let run: Vec<u64> = []
+        for k in 1..stack.len() {
+            tries += 1
+            if tries > 500 { return }
+            let found = inside(lines, from, free, flat[i], flat[stack[k]][1], flat[stack[k - 1]][1])
+            if looks_tabular(lines, found) {
+                run.append_copy(found)
+            } else {
+                grid_of(lines, run, from, true, mut free, mut out)
+                run.clear()
+            }
+        }
+        grid_of(lines, run, from, true, mut free, mut out)
+    }
+}
+
+priv fn inside(lines: Vec<Line>, from: u64, free: Vec<bool>, r: [f64; 4], low: f64, high: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in from..lines.len() {
+        let l = lines[i]
+        let y = l.y + l.size * 0.3
+        if free[i - from] && l.turn == 0 && y > low && y < high && l.x0 >= r[0] - 8.0 && l.x1 <= r[2] + 8.0 { out.push(i) }
+    }
+    out
+}
+
+/// Lines by height: indexes into `lines`, grouped into rows from the top, each from left to right.
+fn rows_of(lines: Vec<Line>, move set: Vec<u64>) -> Vec<Vec<u64>> {
+    set.sort_by { a, b => order(lines[b].y, lines[a].y) }
+    let out: Vec<Vec<u64>> = []
+    let y: f64 = 0.0
+    for i in set {
+        if out.is_empty() || y - lines[i].y > lines[i].size * 0.45 {
+            out.push([])
+            y = lines[i].y
+        }
+        let n = out.len()
+        out[n - 1].push(i)
+    }
+    for k in 0..out.len() { out[k].sort_by { a, b => order(lines[a].x0, lines[b].x0) } }
+    out
+}
+
+/// Short pieces, mostly several to a row.
+priv fn looks_tabular(lines: Vec<Line>, set: Vec<u64>) -> bool {
+    if set.len() < 2 { return false }
+    let rows = rows_of(lines, set.clone())
+    let size: u64 = 0
+    for i in set { size += lines[i].text.len() }
+    set.len() * 10 >= rows.len() * 15 && size <= set.len() * 45
+}
+
+/// Builds a table from loose lines by finding the empty strips between its columns.
+priv fn grid_of(lines: Vec<Line>, set: Vec<u64>, from: u64, sure: bool, mut free: Vec<bool>, mut out: Vec<Grid>) {
+    if set.len() < 4 { return }
+    let rows = rows_of(lines, set.clone())
+    let most: u64 = 0
+    for r in rows { most = std.num.max(most, r.len()) }
+    if most < 2 { return }
+    // Rows with few pieces may have some that span columns, so the full ones decide.
+    let spans: Vec<(f64, f64)> = []
+    for r in rows {
+        if r.len() * 3 < most * 2 { continue }
+        for i in r { spans.push((lines[i].x0, lines[i].x1)) }
+    }
+    spans.sort_by { a, b => order(a.0, b.0) }
+    let cols: Vec<(f64, f64)> = []
+    for s in spans {
+        let n = cols.len()
+        if n > 0 && s.0 < cols[n - 1].1 + 1.0 {
+            cols[n - 1].1 = std.f64.max(cols[n - 1].1, s.1)
+        } else {
+            cols.push(s)
+        }
+    }
+    if cols.len() < 2 || cols.len() * 2 < most || cols.len() > 100 { return }
+    if !sure && cols.len() > most + 2 { return }
+    let cells = empty_cells(rows.len(), cols.len())
+    let area: [f64; 4] = [1.0e9, 1.0e9, -1.0e9, -1.0e9]
+    for r in 0..rows.len() {
+        for i in rows[r] {
+            let l = lines[i]
+            let best: u64 = 0
+            let gain: f64 = -1.0e9
+            for c in 0..cols.len() {
+                let shared = std.f64.min(l.x1, cols[c].1) - std.f64.max(l.x0, cols[c].0)
+                // A heading over several columns goes to the first it covers well.
+                if shared > gain + 0.5 {
+                    gain = shared
+                    best = c
+                }
+            }
+            cells[r][best].push(i)
+            area = [std.f64.min(area[0], l.x0), std.f64.min(area[1], l.y), std.f64.max(area[2], l.x1), std.f64.max(area[3], l.y + l.size)]
+        }
+    }
+    keep(lines, move cells, if sure { 4 } else { SPARSE }, set, from, area, mut free, mut out)
+}
+
+/// Runs of at least three rows, drawn row by row, whose pieces line up.
+priv fn lined_up(lines: Vec<Line>, from: u64, mut free: Vec<bool>, mut out: Vec<Grid>) {
+    let i = from
+    while i < lines.len() {
+        let run: Vec<u64> = []
+        let wide: u64 = 0
+        let single: u64 = 0
+        let y = 1.0e12
+        let size = lines[i].size
+        let j = i
+        while j < lines.len() && free[j - from] && lines[j].turn == 0 && lines[j].mono == lines[i].mono {
+            let k = j
+            while k < lines.len() && free[k - from] && lines[k].row == lines[j].row { k += 1 }
+            let drop = y - lines[j].y
+            if y < 1.0e11 && (drop <= 0.0 || drop > size * 4.0) { break }
+            if k - j > 1 {
+                wide += 1
+                single = 0
+            } else {
+                single += 1
+                if single > 1 || wide == 0 { break }
+            }
+            for x in j..k { run.push(x) }
+            y = lines[j].y
+            size = lines[j].size
+            j = k
+        }
+        while run.len() > 0 && single > 0 {
+            run.truncate(run.len() - 1)
+            single -= 1
+        }
+        if (wide >= 3 || wide == 2 && twins(lines, run)) && looks_tabular(lines, run) && (!lines[i].mono || run.len() >= rows_of(lines, run.clone()).len() * 5 / 2) { grid_of(lines, run, from, false, mut free, mut out) }
+        i = std.num.max(j, i + 1)
+    }
+}
+
+/// Two rows of at least three pieces each, whose left edges, right edges or middles agree.
+priv fn twins(lines: Vec<Line>, set: Vec<u64>) -> bool {
+    let rows = rows_of(lines, set.clone())
+    if rows.len() != 2 || rows[0].len() < 3 || rows[0].len() != rows[1].len() { return false }
+    for k in 0..rows[0].len() {
+        let a = lines[rows[0][k]]
+        let b = lines[rows[1][k]]
+        let slack = a.size * 0.5
+        if (a.x0 - b.x0).abs() > slack && (a.x1 - b.x1).abs() > slack && (a.x0 + a.x1 - b.x0 - b.x1).abs() > slack * 2.0 { return false }
+    }
+    true
+}

@@ -1,0 +1,488 @@
+/// A small PDF writer, so that the tests need no files: documents are built in memory, in any of the shapes that
+/// real producers use, and read back.
+namespace docread.pdf
+
+/// How to write a document down. None of it may change the text.
+@derive(Copy)
+struct Shape {
+    /// Objects go in object streams, found through a cross-reference stream.
+    packed: bool = false
+    /// Streams are compressed.
+    deflate: bool = false
+    /// The seed for the order of objects in the file; 0 keeps them in order.
+    order: u64 = 0
+    /// The cross-reference data cannot be found, so the reader has to scan for objects.
+    lost: bool = false
+    /// Which of `secret` to encrypt with; 0 for none.
+    lock: u64 = 0
+}
+
+struct Part {
+    head: str
+    data: Option<Vec<u8>>
+}
+
+/// A document being written: object `n` is `parts[n - 1]`. 1 is the catalog and 2 the page tree.
+struct Maker {
+    parts: Vec<Part>
+    kids: str
+    pages: u64
+}
+
+fn Maker.new() -> Maker {
+    let m = Maker { parts: [], kids: "", pages: 0 }
+    let _ = m.add("<</Type/Catalog/Pages 2 0 R>>")
+    let _ = m.add("")
+    m
+}
+
+fn Maker.add(mut m: Maker, head: str) -> u64 {
+    m.parts.push(Part { head: head.clone(), data: .None })
+    m.parts.len()
+}
+
+/// Adds a stream whose dictionary holds `head`, and gives its number.
+fn Maker.stream(mut m: Maker, head: str, data: [u8]) -> u64 {
+    m.parts.push(Part { head: head.clone(), data: .Some(data.to_vec()) })
+    m.parts.len()
+}
+
+/// Adds a page; `more` goes in its dictionary.
+fn Maker.page(mut m: Maker, more: str, content: [u8]) {
+    let c = m.stream("", content)
+    let p = m.add("<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents $c 0 R$more>>")
+    m.kids = "${m.kids} $p 0 R"
+    m.pages += 1
+}
+
+fn Maker.build(m: Maker, shape: Shape) -> Vec<u8> {
+    let secret = secret(shape.lock)
+    let out: Vec<u8> = []
+    out.push_str("%PDF-1.7\n")
+    let n = m.parts.len()
+    // Where each object is: its offset, or the object stream that holds it and its place there.
+    let places: Vec<Place> = Vec.filled(n + 1, Place { kind: 0, at: 0, index: 0 })
+    let order: Vec<u64> = [i + 1 for i in 0..n]
+    shuffle(mut order, shape.order)
+    let held: Vec<u64> = []
+    for num in order {
+        if m.parts[num - 1].data is .Some(data) {
+            places[num] = Place { kind: 1, at: out.len(), index: 0 }
+            put_stream(num, m.parts[num - 1].head, data, shape.deflate, secret, mut out)
+        } else if shape.packed {
+            held.push(num)
+        } else {
+            places[num] = Place { kind: 1, at: out.len(), index: 0 }
+            out.push_str("$num 0 obj\n${seal_strings(m.head(num), num, secret)}\nendobj\n")
+        }
+    }
+    let from: u64 = 0
+    while from < held.len() {
+        let to = std.num.min(from + 4, held.len())
+        let index = ""
+        let body = ""
+        for i in from..to {
+            index = "$index${held[i]} ${body.len()} "
+            body = "$body${m.head(held[i])} "
+            places[held[i]] = Place { kind: 2, at: places.len(), index: i - from }
+        }
+        let num = places.len()
+        places.push(Place { kind: 1, at: out.len(), index: 0 })
+        put_stream(num, "/Type/ObjStm/N ${to - from}/First ${index.len()}", "$index$body", shape.deflate, secret, mut out)
+        from = to
+    }
+    let root = "/Root 1 0 R/ID[<000102030405060708090a0b0c0d0e0f><00>]"
+    if shape.lock > 0 { root = "$root/Encrypt<</Filter/Standard${secret.dict}>>" }
+    let start = out.len()
+    if shape.packed {
+        let num = places.len()
+        places.push(Place { kind: 1, at: start, index: 0 })
+        let rows: Vec<u8> = []
+        for p in places {
+            let row: Vec<u8> = []
+            row.push(p.kind.to_u8())
+            row.push_u32_be(p.at.to_u32())
+            row.push_u16_be(p.index.to_u16())
+            rows.push_bytes(row)
+        }
+        let predicted = "/DecodeParms<</Predictor 12/Columns 7>>"
+        let data = zlib(png_rows(rows, 7, 1, 2))
+        out.push_str("$num 0 obj\n<</Type/XRef/Size ${places.len()}/W[1 4 2]/Filter/FlateDecode$predicted$root/Length ${data.len()}>>\nstream\n")
+        out.push_bytes(data)
+        out.push_str("\nendstream\nendobj\n")
+    } else {
+        out.push_str("xref\n0 ${places.len()}\n0000000000 65535 f \n")
+        for i in 1..places.len() { out.push_str("${digits(places[i].at, 10)} 00000 n \n") }
+        out.push_str("trailer\n<</Size ${places.len()}$root>>\n")
+    }
+    out.push_str("startxref\n${if shape.lost { 7 } else { start }}\n%%EOF\n")
+    out
+}
+
+/// An object as written, which for the page tree depends on the pages added.
+priv fn Maker.head(m: Maker, num: u64) -> str {
+    if num == 2 && m.parts[1].head.is_empty() { "<</Type/Pages/Kids[${m.kids}]/Count ${m.pages}>>" } else { m.parts[num - 1].head.clone() }
+}
+
+@derive(Copy)
+struct Place {
+    kind: u64
+    at: u64
+    index: u64
+}
+
+priv fn put_stream(num: u64, head: str, data: [u8], deflate: bool, secret: Secret, mut out: Vec<u8>) {
+    let packed = deflate && !head.contains("/Filter")
+    let body = secret.seal(if packed { zlib(data) } else { data.to_vec() }, num)
+    let filter = if packed { "/Filter/FlateDecode" } else { "" }
+    out.push_str("$num 0 obj\n<<${seal_strings(head, num, secret)}$filter/Length ${body.len()}>>\nstream\n")
+    out.push_bytes(body)
+    out.push_str("\nendstream\nendobj\n")
+}
+
+priv fn digits(x: u64, width: u64) -> str {
+    let s = "$x"
+    while s.len() < width { s = "0$s" }
+    s
+}
+
+/// Steele, Lea and Flood's splitmix64: the same numbers on every machine and in every version.
+@overflow(wrap)
+fn next(mut seed: u64) -> u64 {
+    seed += 0x9E3779B97F4A7C15
+    let z = seed
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+fn below(mut seed: u64, n: u64) -> u64 { next(mut seed) % n }
+
+priv fn shuffle(mut v: Vec<u64>, seed: u64) {
+    if seed == 0 { return }
+    let s = seed
+    for i in 1..v.len() { v.swap(i, below(mut s, i + 1)) }
+}
+
+// Encryption. The keys and dictionaries were worked out with Python's hashlib and OpenSSL, for an empty password,
+// so that the reader is not checked against itself.
+
+struct Secret {
+    key: Vec<u8>
+    cipher: Cipher
+    dict: str
+}
+
+const LOCKS: u64 = 5
+/// Needs a password.
+const LOCKED: u64 = 6
+
+fn secret(which: u64) -> Secret {
+    match which {
+        1 => Secret {
+            key: hex("46269a5886"),
+            cipher: .Rc4,
+            dict: "/V 1/R 2/P -44/O<030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc>/U<d164a393869164656337b95c423a04d275dd09d14d56ab25956fb1ab171d68b7>",
+        },
+        2 => Secret {
+            key: hex("e35f2d95f927dcb9347c8854fb73d7de"),
+            cipher: .Rc4,
+            dict: "/V 2/R 3/Length 128/P -44/O<030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc>/U<baa32851742e1c4ec79cf5647c92d54d00000000000000000000000000000000>",
+        },
+        3 => Secret {
+            key: hex("19d03a929ac98fb7962481b101a64c98"),
+            cipher: .Aes128,
+            dict: "/V 4/R 4/Length 128/P -44/O<030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc>/U<c2d7c30df45e5a7d69d8c49bf572823200000000000000000000000000000000>/EncryptMetadata false/CF<</StdCF<</CFM/AESV2/Length 16>>>>/StmF/StdCF/StrF/StdCF",
+        },
+        4 => Secret {
+            key: hex("05101b26313c47525d68737e89949faab5c0cbd6e1ecf7020d18232e39444f5a"),
+            cipher: .Aes256,
+            dict: "/V 5/R 5/Length 256/P -44/U<133c8eb86cf813474ade739d5d133087e2026f56aaf366284dd1a25d98d4469076616c69646174656b65792073616c74>/UE<a4250f622fc45fef3f69532e06f57ea38e13eeb7780cbdcf47a7c91790f77225>/CF<</StdCF<</CFM/AESV3/Length 32>>>>/StmF/StdCF/StrF/StdCF",
+        },
+        5 => Secret {
+            key: hex("05101b26313c47525d68737e89949faab5c0cbd6e1ecf7020d18232e39444f5a"),
+            cipher: .Aes256,
+            dict: "/V 5/R 6/Length 256/P -44/U<936af0029db0e0a9d1c4382fd0c4a3ac26e9e12c15a9d8f3fcdeeea0d2c335fa76616c69646174656b65792073616c74>/UE<7f54023b7a1311630c743a86ecd87581be5a44ab309e1e23d33444f10d5f1c3d>/CF<</StdCF<</CFM/AESV3/Length 32>>>>/StmF/StdCF/StrF/StdCF",
+        },
+        6 => Secret {
+            key: hex("e35f2d95f927dcb9347c8854fb73d7de"),
+            cipher: .Rc4,
+            dict: "/V 2/R 3/Length 128/P -44/O<030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc>/U<0000000000000000000000000000000000000000000000000000000000000000>",
+        },
+        _ => Secret { key: [], cipher: .Plain, dict: "" },
+    }
+}
+
+fn Secret.seal(s: Secret, move data: Vec<u8>, num: u64) -> Vec<u8> {
+    if s.cipher is .Plain { return data }
+    let key = s.key.clone()
+    if !(s.cipher is .Aes256) {
+        key.push_u24_le(num.to_u32())
+        key.push_u16_le(0)
+        if s.cipher is .Aes128 { key.push_str("sAlT") }
+        let size = std.num.min(s.key.len() + 5, 16)
+        let h = std.crypto.md5(key)
+        key = h[0..size].to_vec()
+    }
+    if s.cipher is .Rc4 { return rc4(key, data) }
+    let pad = 16 - data.len() % 16
+    for _ in 0..pad { data.push(pad.to_u8()) }
+    let out: Vec<u8> = [((num * 31 + i * 17) & 255).to_u8() for i in 0..16]
+    let body = Aes.new(key).encrypt(data, out.view_of()[..16])
+    out.push_bytes(body)
+    out
+}
+
+/// Encrypts the strings in an object. The tests' strings hold no brackets or escapes.
+priv fn seal_strings(head: str, num: u64, s: Secret) -> str {
+    if s.cipher is .Plain { return head.clone() }
+    let b: [u8] = head
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] != '(' {
+            out.push(b[at])
+            at += 1
+            continue
+        }
+        let end = std.bytes.find_byte(b, at, b.len(), ')')
+        out.push('<')
+        for x in s.seal(b[at + 1..end].to_vec(), num) { out.push_hex(x.to_u64(), 2, .Lower) }
+        out.push('>')
+        at = end + 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// Filters, the other way round.
+
+fn zlib(data: [u8]) -> Vec<u8> { std.compress.deflate.deflate_zlib(data) }
+
+/// Turns rows of `row` bytes into differences by PNG filter `kind`; 5 uses each kind in turn.
+fn png_rows(data: [u8], row: u64, bpp: u64, kind: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for r in 0..data.len() / row {
+        let k = if kind == 5 { r % 5 } else { kind }
+        out.push(k.to_u8())
+        for i in 0..row {
+            let at = r * row + i
+            let left: i64 = if i >= bpp { data[at - bpp].to_i64() } else { 0 }
+            let up: i64 = if r > 0 { data[at - row].to_i64() } else { 0 }
+            let diag: i64 = if r > 0 && i >= bpp { data[at - row - bpp].to_i64() } else { 0 }
+            let guess = match k {
+                1 => left,
+                2 => up,
+                3 => (left + up) / 2,
+                4 => nearest(left + up - diag, left, up, diag),
+                _ => 0,
+            }
+            out.push(((data[at].to_i64() - guess) & 255).to_u8())
+        }
+    }
+    out
+}
+
+priv fn nearest(p: i64, a: i64, b: i64, c: i64) -> i64 {
+    let (da, db, dc) = ((p - a).abs(), (p - b).abs(), (p - c).abs())
+    if da <= db && da <= dc { a } else if db <= dc { b } else { c }
+}
+
+/// LZW as PDF has it: codes of 9 to 12 bits, high bit first. `early` is 1 if they widen one code early.
+fn lzw_pack(data: [u8], early: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let known: Map<u64, u64> = Map.new()
+    let next_code: u64 = 258
+    let width: u64 = 9
+    put_bits(256, 9, mut acc, mut bits, mut out)
+    let cur: u64 = data[0].to_u64()
+    for i in 1..data.len() {
+        let key = cur << 8 | data[i].to_u64()
+        if known.lookup(key) is .Some(code) {
+            cur = code
+            continue
+        }
+        put_bits(cur, width, mut acc, mut bits, mut out)
+        known.insert(key, next_code)
+        next_code += 1
+        if next_code + early > (1 << width) && width < 12 { width += 1 }
+        if next_code == 4094 {
+            put_bits(256, width, mut acc, mut bits, mut out)
+            known = Map.new()
+            next_code = 258
+            width = 9
+        }
+        cur = data[i].to_u64()
+    }
+    put_bits(cur, width, mut acc, mut bits, mut out)
+    next_code += 1
+    if next_code + early > (1 << width) && width < 12 { width += 1 }
+    put_bits(257, width, mut acc, mut bits, mut out)
+    if bits > 0 { put_bits(0, 8 - bits, mut acc, mut bits, mut out) }
+    out
+}
+
+priv fn put_bits(code: u64, width: u64, mut acc: u64, mut bits: u64, mut out: Vec<u8>) {
+    acc = (acc << width | code) & 0xFFFFFFFF
+    bits += width
+    while bits >= 8 {
+        out.push((acc >> (bits - 8) & 255).to_u8())
+        bits -= 8
+    }
+}
+
+fn hex_pack(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in data { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.push('>')
+    out
+}
+
+fn a85_pack(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let have = std.num.min(data.len() - at, 4)
+        let v: u64 = 0
+        for i in 0..4 { v = v << 8 | (if i < have { data[at + i].to_u64() } else { 0 }) }
+        let five: [u8; 5] = [0; 5]
+        for i in 0..5 {
+            five[4 - i] = (v % 85 + 33).to_u8()
+            v = v / 85
+        }
+        if have == 4 && five == [33u8, 33, 33, 33, 33] { out.push('z') } else { out.push_bytes(five[0..have + 1]) }
+        at += have
+    }
+    out.push_str("~>")
+    out
+}
+
+fn runs_pack(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let same = at + 1
+        while same < data.len() && same - at < 128 && data[same] == data[at] { same += 1 }
+        if same - at > 1 {
+            out.push((257 - (same - at)).to_u8())
+            out.push(data[at])
+            at = same
+        } else {
+            let to = std.num.min(at + 5, data.len())
+            out.push((to - at - 1).to_u8())
+            out.push_bytes(data[at..to])
+            at = to
+        }
+    }
+    out.push(128)
+    out
+}
+
+// Font programs with just the tables that say what glyphs mean.
+
+fn sfnt(tags: Vec<str>, tables: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(0x10000)
+    out.push_u16_be(tags.len().to_u16())
+    for _ in 0..6 { out.push(0) }
+    let at = 12 + tags.len() * 16
+    for i in 0..tags.len() {
+        out.push_str(tags[i])
+        out.push_u32_be(0)
+        out.push_u32_be(at.to_u32())
+        out.push_u32_be(tables[i].len().to_u32())
+        at += tables[i].len()
+    }
+    for t in tables { out.push_bytes(t) }
+    out
+}
+
+/// A cmap with one subtable, in `format` 0, 4, 6 or 12, from `first` on for glyphs 1, 2, 3, ...
+fn cmap(platform: u16, encoding: u16, format: u64, first: u32, count: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in [0u16, 1, platform, encoding, 0, 12] { out.push_u16_be(x) }
+    if format == 12 {
+        for x in [12u32 << 16, 28, 0, 1, first, first + count - 1, 1] { out.push_u32_be(x) }
+        return out
+    }
+    let f = first.to_u16()
+    let n = count.to_u16()
+    if format == 0 {
+        for x in [0u16, 262, 0] { out.push_u16_be(x) }
+        for c in 0u32..256 { out.push(if c >= first && c < first + count { (c - first + 1).to_u8() } else { 0 }) }
+    } else if format == 6 {
+        for x in [6u16, 10 + n * 2, 0, f, n] { out.push_u16_be(x) }
+        for i in 0..n { out.push_u16_be(i + 1) }
+    } else {
+        // Two segments: the codes, and the end marker that the format requires.
+        for x in [4u16, 32, 0, 4, 4, 1, 0, f + n - 1, 0xFFFF, 0, f, 0xFFFF, 1u16.wrapping_sub(f), 1, 0, 0] { out.push_u16_be(x) }
+    }
+    out
+}
+
+/// A post table that names glyphs 1, 2, 3, ...
+fn post(names: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(0x20000)
+    for _ in 0..28 { out.push(0) }
+    out.push_u16_be((names.len() + 1).to_u16())
+    out.push_u16_be(0)
+    for i in 0..names.len() { out.push_u16_be((258 + i).to_u16()) }
+    for s in names {
+        out.push(s.len().to_u8())
+        out.push_str(s)
+    }
+    out
+}
+
+/// A CFF font whose glyphs 1, 2, 3, ... have the string ids `sids` and the codes `codes`.
+fn cff(own: Vec<str>, sids: Vec<u16>, codes: Vec<u8>) -> Vec<u8> {
+    let names = cff_index(["F"])
+    let strings = cff_index(own)
+    // Each offset is written in the five-byte form, so the sizes do not depend on the values.
+    let top_len: u64 = 2 + 1 + 2 + 18
+    let charset = 4 + names.len() + top_len + strings.len() + 2
+    let encoding = charset + 1 + sids.len() * 2
+    let glyphs = encoding + 2 + codes.len()
+    let out: Vec<u8> = []
+    out.push_bytes([1u8, 0, 4, 2])
+    out.push_bytes(names)
+    out.push_bytes([0u8, 1, 1, 1, 19])
+    for (v, op) in [(charset, 15u8), (encoding, 16), (glyphs, 17)] {
+        out.push(29)
+        out.push_u32_be(v.to_u32())
+        out.push(op)
+    }
+    out.push_bytes(strings)
+    out.push_u16_be(0)
+    out.push(0)
+    for s in sids { out.push_u16_be(s) }
+    out.push(0)
+    out.push(codes.len().to_u8())
+    out.push_bytes(codes)
+    out.push_bytes(cff_index(["x" for _ in 0..sids.len() + 1]))
+    out
+}
+
+priv fn cff_index(items: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(items.len().to_u16())
+    if items.is_empty() { return out }
+    out.push(1)
+    let at: u64 = 1
+    out.push(1)
+    for s in items {
+        at += s.len()
+        out.push(at.to_u8())
+    }
+    for s in items { out.push_str(s) }
+    out
+}
+
+fn hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    read_hex(s, mut at, mut out)
+    out
+}

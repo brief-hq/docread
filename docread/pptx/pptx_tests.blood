@@ -1,0 +1,94 @@
+namespace docread.pptx
+
+priv const MAIN: str = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+
+/// A presentation of 720 by 540 points. Each slide is its attributes, the content of its shape tree and its notes.
+priv fn deck(slides: [(str, str, str)]) -> Vec<u8> {
+    let z = zip.Archive.new()
+    let list = ""
+    let rels = ""
+    for i in 0..slides.len {
+        // Later slides have smaller part names.
+        let n = 9 - i
+        list.push("<p:sldId id=\"${256 + i}\" r:id=\"r$i\"/>")
+        rels.push("<Relationship Id=\"r$i\" Type=\"x/slide\" Target=\"slides/slide$n.xml\"/>")
+        add(mut z, "ppt/slides/slide$n.xml", "<p:sld $MAIN ${slides[i].0}><p:cSld><p:spTree>${slides[i].1}</p:spTree></p:cSld></p:sld>")
+        add(mut z, "ppt/slides/_rels/slide$n.xml.rels", "<Relationships><Relationship Id=\"l\" Type=\"x/slideLayout\" Target=\"../l.xml\"/><Relationship Id=\"n\" Type=\"x/notesSlide\" Target=\"../n$n.xml\"/></Relationships>")
+        add(mut z, "ppt/n$n.xml", "<p:notes $MAIN><p:cSld><p:spTree>${box("type=\"body\"", "", "<a:p><a:r><a:t>${slides[i].2}</a:t></a:r></a:p>")}</p:spTree></p:cSld></p:notes>")
+    }
+    add(mut z, "ppt/presentation.xml", "<p:presentation $MAIN><p:sldIdLst>$list</p:sldIdLst><p:sldSz cx=\"9144000\" cy=\"6858000\"/></p:presentation>")
+    add(mut z, "ppt/_rels/presentation.xml.rels", "<Relationships>$rels</Relationships>")
+    add(mut z, "ppt/l.xml", "<p:sldLayout $MAIN><p:cSld><p:spTree>${box("type=\"body\" idx=\"1\"", at(36, 120, 648, 356), "")}</p:spTree></p:cSld></p:sldLayout>")
+    add(mut z, "ppt/_rels/l.xml.rels", "<Relationships><Relationship Id=\"m\" Type=\"x/slideMaster\" Target=\"m.xml\"/></Relationships>")
+    add(mut z, "ppt/_rels/m.xml.rels", "<Relationships><Relationship Id=\"t\" Type=\"x/theme\" Target=\"t.xml\"/></Relationships>")
+    add(mut z, "ppt/m.xml", "<p:sldMaster $MAIN><p:cSld><p:bg><p:bgRef idx=\"1001\"><a:schemeClr val=\"bg1\"/></p:bgRef></p:bg><p:spTree/></p:cSld><p:clrMap bg1=\"lt1\" tx1=\"dk1\"/><p:txStyles><p:bodyStyle><a:lvl1pPr><a:buChar char=\"-\"/></a:lvl1pPr><a:lvl2pPr><a:buChar char=\"-\"/></a:lvl2pPr></p:bodyStyle></p:txStyles></p:sldMaster>")
+    add(mut z, "ppt/t.xml", "<a:theme $MAIN><a:themeElements><a:clrScheme><a:dk1><a:sysClr val=\"windowText\" lastClr=\"000000\"/></a:dk1><a:lt1><a:srgbClr val=\"FFFFFF\"/></a:lt1></a:clrScheme></a:themeElements></a:theme>")
+    zip.Archive.to_bytes(z)
+}
+
+priv fn add(mut z: zip.Archive, name: str, text: str) { z.put(name, text, .Deflated) catch { _ => {} } }
+
+priv fn at(x: i64, y: i64, w: i64, h: i64) -> str {
+    "<a:xfrm><a:off x=\"${x * 12_700}\" y=\"${y * 12_700}\"/><a:ext cx=\"${w * 12_700}\" cy=\"${h * 12_700}\"/></a:xfrm>"
+}
+
+/// A shape. `ph` holds the attributes of its placeholder, or nothing for a text box.
+priv fn box(ph: str, props: str, text: str) -> str {
+    let holder = if ph == "" { "" } else { "<p:ph $ph/>" }
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"x\"/><p:nvPr>$holder</p:nvPr></p:nvSpPr><p:spPr>$props</p:spPr><p:txBody><a:bodyPr/>$text</p:txBody></p:sp>"
+}
+
+priv fn line(props: str, run: str, text: str) -> str { "<a:p>$props<a:r><a:rPr $run</a:rPr><a:t>$text</a:t></a:r></a:p>" }
+
+priv fn open(shapes: str) -> docread.model.Document fails { docread.opc.Error } {
+    let clean = shapes.clone()
+    read(deck([("", clean, "")]), docread.opc.Limits {})?.document
+}
+
+test "slides follow the presentation, with titles, bullets and notes" {
+    let body = box("idx=\"1\"", "", "${line("", ">", "one")}${line("<a:pPr lvl=\"1\"/>", ">", "two")}${line("<a:pPr><a:buNone/></a:pPr>", ">", "plain")}")
+    let steps = "<a:pPr><a:buAutoNum type=\"arabicPeriod\"/></a:pPr>"
+    let d = read(deck([
+        ("", "$body${box("type=\"title\"", at(36, 20, 648, 80), line("", ">", "First"))}", "say this"),
+        ("show=\"0\"", box("type=\"title\"", "", line("", ">", "Secret")), ""),
+        ("", box("", at(0, 0, 90, 90), "${line(steps, ">", "a")}${line(steps, ">", "b")}"), ""),
+    ]), docread.opc.Limits {})?.document
+    assert d.text == "# First\n\n- one\n   - two\n\nplain\n\nsay this\n\n1. a\n2. b\n"
+    assert d.parts.len() == 3 && d.parts[0].name == "First" && d.parts[0].width == 720.0
+    assert d.hidden.len() == 1 && d.hidden[0].text == "Secret" && d.hidden[0].place.part == 2
+    // The place comes from the layout.
+    assert d.blocks[1].place.x0 == 36.0 && d.blocks[1].place.y1 == 476.0
+}
+
+test "text nobody can see" {
+    let white = "><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill>"
+    let black = "<a:solidFill><a:srgbClr val=\"000000\"/></a:solidFill>"
+    let d = open("${box("", at(0, 0, 90, 20), "${line("", white, "pale")}${line("", "sz=\"100\">", "small")}${line("", ">", "seen")}")}${box("", "${at(0, 50, 90, 20)}$black", line("", white, "on black"))}${box("", at(0, 60, 90, 20), line("", white, "over black"))}${box("", at(800, 0, 90, 20), line("", ">", "outside"))}")?
+    assert d.text == "seen\n\non black\n\nover black\n"
+    assert d.hidden.len() == 3
+    assert d.hidden[0].why is .Faint && d.hidden[1].why is .Tiny && d.hidden[2].why is .OffPage
+}
+
+test "groups scale what is inside" {
+    let frame = "<a:xfrm><a:off x=\"1270000\" y=\"0\"/><a:ext cx=\"1270000\" cy=\"1270000\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"2540000\" cy=\"2540000\"/></a:xfrm>"
+    let d = open("<p:grpSp><p:grpSpPr>$frame</p:grpSpPr>${box("", at(100, 100, 100, 100), line("", ">", "in"))}</p:grpSp>")?
+    let b = d.blocks[0].place
+    assert b.x0 == 150.0 && b.y0 == 50.0 && b.x1 == 200.0 && b.y1 == 100.0
+}
+
+test "tables keep the places of cells" {
+    let cell = "<a:txBody><a:p><a:r><a:t>"
+    let end = "</a:t></a:r></a:p></a:txBody></a:tc>"
+    let table = "<a:tbl><a:tblGrid><a:gridCol w=\"635000\"/><a:gridCol w=\"1270000\"/></a:tblGrid><a:tr h=\"254000\"><a:tc gridSpan=\"2\">${cell}top$end<a:tc hMerge=\"1\">${cell}under$end</a:tr><a:tr h=\"254000\"><a:tc>${cell}x$end<a:tc>${cell}y$end</a:tr></a:tbl>"
+    let d = open("<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"3\" name=\"t\"/></p:nvGraphicFramePr><p:xfrm><a:off x=\"127000\" y=\"127000\"/><a:ext cx=\"1\" cy=\"1\"/></p:xfrm><a:graphic><a:graphicData>$table</a:graphicData></a:graphic></p:graphicFrame>")?
+    assert d.text == "| top | |\n| --- | --- |\n| x | y |\n"
+    let y = d.spots[d.spots.len() - 1].place
+    assert y.row == 2 && y.col == 2 && y.x0 == 60.0 && y.x1 == 160.0 && y.y0 == 30.0
+}
+
+test "the order of the file, after a heading that was drawn last" {
+    let low = box("", at(0, 300, 90, 20), line("", ">", "low"))
+    let high = box("", at(0, 100, 90, 20), line("", ">", "high"))
+    let head = box("", at(0, 10, 90, 20), line("", ">", "head"))
+    assert open("$low$high$head")?.text == "head\n\nlow\n\nhigh\n"
+}

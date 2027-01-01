@@ -1,0 +1,382 @@
+/// The ZIP container, relationships and XML that Office files share.
+namespace docread.opc
+
+@derive(Copy)
+pub struct Limits {
+    /// Most files inside the document.
+    pub entries: u64 = 65_536
+    /// Most bytes one XML part may unpack to.
+    pub part_bytes: u64 = 134_217_728
+    /// Most bytes all parts together may unpack to.
+    pub total_bytes: u64 = 536_870_912
+    /// Most bytes of text returned. Longer text is cut and gets a warning.
+    pub text_bytes: u64 = 67_108_864
+    /// Most XML elements inside one another.
+    pub depth: u64 = 256
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not a ZIP file, or one that holds no document of this kind.
+    WrongFormat
+    /// Needs a password.
+    Encrypted
+    /// An Office 97-2003 file, or another OLE file.
+    Legacy
+    /// The ZIP container is damaged or over a limit.
+    Zip { error: zip.Error }
+    /// A part isn't well-formed XML in UTF-8 or UTF-16.
+    BadXml
+    TooDeep
+    /// The parts unpack to more than `Limits.total_bytes`.
+    TooLarge
+}
+
+/// What the document leaves out or couldn't show. Each kind is listed once.
+@derive(Copy, Eq, Show)
+pub enum Warning {
+    /// The text reached `Limits.text_bytes`.
+    Truncated
+    /// A slide, sheet or chart is missing or damaged. The others are still there.
+    DamagedPart
+}
+
+/// A document and what to know about it.
+pub struct Reading {
+    pub document: docread.model.Document
+    pub warnings: Vec<Warning>
+}
+
+pub fn warn(mut list: Vec<Warning>, w: Warning) {
+    if !list.contains(w) { list.push(w) }
+}
+
+pub struct Package {
+    archive: zip.Archive
+    options: zip.Options
+    limits: Limits
+    left: u64
+}
+
+@derive(Eq)
+pub struct Rel {
+    pub id: str
+    /// The last segment of the relationship type, such as `slide`.
+    pub kind: str
+    pub target: str
+}
+
+pub fn Package.open(data: [u8], limits: Limits) -> Package fails { Error } {
+    if data.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+        let name = b"E\0n\0c\0r\0y\0p\0t\0e\0d\0P\0a\0c\0k\0a\0g\0e\0"
+        if std.bytes.find(data, 0, data.len, name) < data.len { fail .Encrypted }
+        fail .Legacy
+    }
+    if !data.starts_with(b"PK") { fail .WrongFormat }
+    let options = zip.Options {
+        max_entries: limits.entries, max_archive_bytes: std.u64.MAX, max_entry_bytes: std.u64.MAX,
+        max_inflated_bytes: std.u64.MAX, max_inflate_bytes: limits.part_bytes, validate_paths: false,
+    }
+    let archive = zip.Archive.from_bytes_with(data[..end_of(data)], options) catch { e => fail Error.Zip { error: e } }
+    Package { archive, options, limits, left: limits.total_bytes }
+}
+
+/// Where the archive ends. A few stray bytes after it, such as a line break, are common in files from the web.
+priv fn end_of(data: [u8]) -> u64 {
+    for tail in 0u64..17 {
+        if data.len < tail + 22 { break }
+        let at = data.len - tail - 22
+        if data[at..].starts_with(b"PK\x05\x06") && data[at + 20] == 0 && data[at + 21] == 0 { return at + 22 }
+    }
+    data.len
+}
+
+/// The part called `name` as UTF-8, or `.None`. Part names ignore ASCII case.
+pub fn Package.part(mut p: Package, name: str) -> Option<Vec<u8>> fails { Error } {
+    let found = p.archive.find(name)
+    if found is .None {
+        let entries = p.archive.entries()
+        for i in 0..entries.len {
+            // Some programs write Windows paths.
+            if std.text.eq_ignore_ascii_case(entries[i].path.replace("\\", "/"), name) {
+                found = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(i) = found else { return .None }
+    let raw = p.archive.bytes_at(i, p.options) catch { e => fail Error.Zip { error: e } }
+    if raw.len() > p.left { fail .TooLarge }
+    p.left -= raw.len()
+    .Some(to_utf8(move raw)?)
+}
+
+/// The relationships of the part called `name`, or of the whole package for "".
+pub fn Package.rels(mut p: Package, name: str) -> Vec<Rel> fails { Error } {
+    let cut = name.len()
+    while cut > 0 && name.byte(cut - 1) != '/' { cut -= 1 }
+    let dir: str = name[..cut].clone()
+    let out: Vec<Rel> = []
+    let .Some(data) = p.part("${dir}_rels/${name[cut..]}.rels")? else { return out }
+    let t = Tree.parse(move data, p.limits)?
+    let n = t.first(0)
+    while n != 0 {
+        if t.named(n, "Relationship") && t.attr(n, "TargetMode") != "External" {
+            let kind = t.attr(n, "Type")
+            let at = kind.len()
+            while at > 0 && kind.byte(at - 1) != '/' { at -= 1 }
+            out.push(Rel { id: t.attr(n, "Id"), kind: kind[at..].clone(), target: resolve(dir, t.attr(n, "Target")) })
+        }
+        n = t.next(n)
+    }
+    out
+}
+
+/// The path of the first part of this kind, or "".
+pub fn of_kind(rels: Vec<Rel>, kind: str) -> str {
+    for r in rels { if r.kind == kind { return r.target.clone() } }
+    ""
+}
+
+/// The path of the part with this relationship id, or "".
+pub fn with_id(rels: Vec<Rel>, id: str) -> str {
+    for r in rels { if r.id == id { return r.target.clone() } }
+    ""
+}
+
+/// Turns UTF-16 into UTF-8 and drops a byte order mark.
+priv fn to_utf8(move raw: Vec<u8>) -> Vec<u8> fails { Error } {
+    if raw.len() < 4 { return raw }
+    if raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { return raw[3..].to_vec() }
+    let high: u64 = if (raw[0] == 0xFE && raw[1] == 0xFF) || (raw[0] == 0 && raw[1] == '<') { 0 }
+        else if (raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == '<' && raw[1] == 0) { 1 }
+        else { return raw }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let lead: u32 = 0
+    let i: u64 = if raw[0] >= 0xFE { 2 } else { 0 }
+    while i + 1 < raw.len() {
+        let unit = raw[i + high].to_u32() << 8 | raw[i + 1 - high].to_u32()
+        let is_low = unit >= 0xDC00 && unit < 0xE000
+        if is_low != (lead != 0) { fail .BadXml }
+        if is_low {
+            let _ = out.push_scalar(0x10000 + ((lead - 0xD800) << 10) + (unit - 0xDC00))
+            lead = 0
+        } else if unit >= 0xD800 && unit < 0xDC00 {
+            lead = unit
+        } else {
+            let _ = out.push_scalar(unit)
+        }
+        i += 2
+    }
+    if lead != 0 || i != raw.len() { fail .BadXml }
+    out.into_vec()
+}
+
+/// Joins `target` to `dir` and removes `.` and `..`.
+priv fn resolve(dir: str, target: str) -> str {
+    let full = if target.starts_with("/") { target.clone() } else { "$dir$target" }
+    let kept: Vec<str> = []
+    for s in full.split("/") {
+        if s == ".." {
+            if kept.len() > 0 { kept.truncate(kept.len() - 1) }
+        } else if s != "" && s != "." {
+            kept.push(s.clone())
+        }
+    }
+    std.text.join(kept, "/")
+}
+
+/// A scanner over one whole part. Its spans stay valid until it is dropped.
+pub fn scan(data: [u8]) -> xml.Scanner {
+    let options = xml.Options { max_token_bytes: std.u64.MAX, max_attributes: 4_096 }
+    let s = xml.Scanner.with_options(options)
+    s.push(data)
+    s.finish()
+    s
+}
+
+/// The next token, or `.None` at the end.
+pub fn step(mut s: xml.Scanner) -> Option<xml.Token> fails { Error } {
+    let next = s.next() catch { _ => fail Error.BadXml }
+    match next {
+        .Token { token } => .Some(token),
+        _ => .None,
+    }
+}
+
+struct Node {
+    token: xml.Token
+    /// 0 when there is none, because the root is nobody's child.
+    first: u64
+    next: u64
+}
+
+/// A small XML document. Nodes are numbered, and the root is 0.
+/// Names are compared without their prefix: the strict and the usual vocabularies differ only in the address.
+pub struct Tree {
+    scanner: xml.Scanner
+    nodes: Vec<Node>
+}
+
+pub fn Tree.parse(move data: Vec<u8>, limits: Limits) -> Tree fails { Error } {
+    let t = Tree { scanner: scan(data), nodes: [] }
+    // The open elements, and the last child of each.
+    let open: Vec<(u64, u64)> = []
+    while step(mut t.scanner)? is .Some(token) {
+        let starts = token.kind is .StartTag || token.kind is .EmptyTag
+        if token.kind is .EndTag {
+            let n = open.len()
+            if n == 0 { fail .BadXml }
+            let b = t.scanner.buffer()
+            if t.nodes[open[n - 1].0].token.qualified(b) != token.qualified(b) { fail .BadXml }
+            open.truncate(n - 1)
+            continue
+        }
+        if !starts && !(token.kind is .Text || token.kind is .Cdata) { continue }
+        let n = open.len()
+        let id = t.nodes.len()
+        if n == 0 {
+            if !starts { continue }
+            if id > 0 { fail .BadXml }
+        } else {
+            if open[n - 1].1 == 0 { t.nodes[open[n - 1].0].first = id } else { t.nodes[open[n - 1].1].next = id }
+            open[n - 1] = (open[n - 1].0, id)
+        }
+        t.nodes.push(Node { token, first: 0, next: 0 })
+        if token.kind is .StartTag {
+            if n >= limits.depth { fail .TooDeep }
+            open.push((id, 0))
+        }
+    }
+    if open.len() > 0 || t.nodes.is_empty() { fail .BadXml }
+    t
+}
+
+pub fn Tree.first(t: Tree, n: u64) -> u64 { t.nodes[n].first }
+
+pub fn Tree.next(t: Tree, n: u64) -> u64 { t.nodes[n].next }
+
+priv fn Tree.is_text(t: Tree, n: u64) -> bool { t.nodes[n].token.kind is .Text || t.nodes[n].token.kind is .Cdata }
+
+/// The local name of an element, or "" for text.
+pub fn Tree.name(t: Tree, n: u64) -> str {
+    if t.is_text(n) { return "" }
+    std.text.from_utf8_lossy(t.nodes[n].token.local(t.scanner.buffer()))
+}
+
+pub fn Tree.named(t: Tree, n: u64, name: str) -> bool { !t.is_text(n) && t.nodes[n].token.named(t.scanner.buffer(), name) }
+
+/// The first child called `name`, or 0. Looking inside 0 finds nothing, so that lookups can follow each other.
+pub fn Tree.child(t: Tree, n: u64, name: str) -> u64 {
+    if n == 0 { return 0 }
+    t.root_child(n, name)
+}
+
+/// Like `child`, for the root.
+pub fn Tree.root_child(t: Tree, n: u64, name: str) -> u64 {
+    let c = t.first(n)
+    while c != 0 && !t.named(c, name) { c = t.next(c) }
+    c
+}
+
+/// The attribute with local name `name`, or "".
+pub fn Tree.attr(t: Tree, n: u64, name: str) -> str {
+    let b = t.scanner.buffer()
+    if t.nodes[n].token.attr(b, name) is .Some(a) { a.value(b) } else { "" }
+}
+
+/// The attribute with a prefix, such as `r:id`, next to one without.
+pub fn Tree.prefixed(t: Tree, n: u64, name: str) -> str {
+    let b = t.scanner.buffer()
+    let attrs = t.nodes[n].token.attrs(b)
+    while attrs.next(b) is .Some(a) {
+        if a.prefix(b).len > 0 && a.named(b, name) { return a.value(b) }
+    }
+    ""
+}
+
+/// An attribute that holds a whole number.
+pub fn Tree.int(t: Tree, n: u64, name: str) -> Option<i64> {
+    if n == 0 { return .None }
+    (try std.num.parse_i64(t.attr(n, name))).ok()
+}
+
+pub fn Tree.flag(t: Tree, n: u64, name: str) -> bool {
+    match t.attr(n, name) { "1" | "true" | "on" => true, _ => false }
+}
+
+/// Adds the character data directly inside `n`.
+pub fn Tree.push_text(t: Tree, n: u64, mut out: std.bytes.Bytes) {
+    let c = t.first(n)
+    while c != 0 {
+        let token = t.nodes[c].token
+        let b = t.scanner.buffer()
+        if token.kind is .Cdata { out.push_bytes(token.content(b)) } else if token.kind is .Text { xml.decode_into(token.content(b), mut out) }
+        c = t.next(c)
+    }
+}
+
+/// Takes out characters that have no shape but can spell a message, and returns the message.
+///
+/// These are Unicode tags, outside of a flag, and long runs of variation selectors, which encode one byte each.
+pub fn take_shapeless(mut text: Vec<u8>) -> str {
+    // All of them start with F3 A0, apart from the first 16 variation selectors, which only matter next to the others.
+    if std.bytes.find(text, 0, text.len(), b"\xF3\xA0") >= text.len() { return "" }
+    let s = std.text.from_utf8_lossy(text)
+    let kept = std.bytes.Bytes.with_capacity(text.len())
+    let said: Vec<u8> = []
+    let run: Vec<u8> = []
+    let run_at: u64 = 0
+    let flag = false
+    for c in s.chars() {
+        let u: u32 = c
+        let is_tag = u >= 0xE0000 && u < 0xE0080
+        if u >= 0xE0100 && u < 0xE01F0 {
+            if run.is_empty() { run_at = kept.len() }
+            run.push((u - 0xE0100 + 16).to_u8())
+            let _ = kept.push_scalar(u)
+            continue
+        }
+        // One selector after an ideograph picks a variant of it.
+        if run.len() > 1 {
+            said.push_bytes(run)
+            kept.truncate(run_at)
+        }
+        run.clear()
+        if is_tag && !flag {
+            if u >= 0xE0020 && u < 0xE007F { said.push((u - 0xE0000).to_u8()) }
+            continue
+        }
+        if !is_tag { flag = u == 0x1F3F4 }
+        let _ = kept.push_scalar(u)
+    }
+    if run.len() > 1 {
+        said.push_bytes(run)
+        kept.truncate(run_at)
+    }
+    text = kept.into_vec()
+    std.text.from_utf8_lossy(said)
+}
+
+/// Every element called `name` inside `n`, in document order, without looking inside the ones it finds.
+pub fn Tree.all(t: Tree, n: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let open: Vec<u64> = []
+    if t.first(n) != 0 { open.push(t.first(n)) }
+    while open.len() > 0 {
+        let top = open.len() - 1
+        let c = open[top]
+        if t.next(c) != 0 { open[top] = t.next(c) } else { open.truncate(top) }
+        if t.named(c, name) { out.push(c) } else if t.first(c) != 0 { open.push(t.first(c)) }
+    }
+    out
+}
+
+/// Too close for the eye to tell apart.
+pub fn near(a: u32, b: u32) -> bool {
+    for shift in [0u32, 8, 16] {
+        let x = (a >> shift & 255).to_i64() - (b >> shift & 255).to_i64()
+        if x.abs() > 8 { return false }
+    }
+    true
+}

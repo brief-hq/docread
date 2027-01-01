@@ -1,0 +1,139 @@
+/// The structure tree: what the file itself says is a heading, a list or a table.
+namespace docread.pdf
+
+@derive(Copy, Eq)
+pub enum Role {
+    /// Holds other blocks.
+    Group
+    /// 0 when the file does not give a level.
+    Heading { level: u8 }
+    Para
+    List
+    Item
+    Label
+    Table
+    Row
+    Cell
+    Code
+    Note
+    /// Part of the text around it.
+    Inline
+}
+
+@derive(Copy)
+pub enum Kid {
+    Node { at: u64 }
+    /// Marked content `id` on page `page`.
+    Mark { page: u64, id: u32 }
+}
+
+pub struct Node {
+    pub role: Role
+    pub kids: Vec<Kid>
+    pub cols: u64
+    pub rows: u64
+}
+
+const MAX_NODES: u64 = 500_000
+
+struct Tree {
+    nodes: Vec<Node>
+    pages: Map<u64, u64>
+    roles: Dict
+    seen: Set<u64>
+}
+
+/// The tree with its root at 0, or `.None` if the file has none.
+pub fn read_tags(mut doc: Doc, pages: Vec<Page>) -> Option<Vec<Node>> {
+    let root = doc.resolve(doc.trailer.at("Root")).to_dict()
+    let top = doc.get(root, "StructTreeRoot").to_dict()
+    if !top.has("K") { return .None }
+    let tree = Tree { nodes: [], pages: Map.new(), roles: doc.get(top, "RoleMap").to_dict(), seen: Set.new() }
+    for i in 0..pages.len() { if pages[i].num > 0 { tree.pages.insert(pages[i].num, i) } }
+    tree.nodes.push(Node { role: .Group, kids: [], cols: 1, rows: 1 })
+    add_kids(mut doc, mut tree, top.at("K"), 0, .None, 0)
+    .Some(tree.nodes)
+}
+
+priv fn page_of(tree: Tree, d: Dict, outer: Option<u64>) -> Option<u64> {
+    if d.at("Pg") is .Ref { num, .. } {
+        if tree.pages.lookup(num) is .Some(p) { return .Some(p) }
+    }
+    outer
+}
+
+priv fn add_kids(mut doc: Doc, mut tree: Tree, move k: Obj, to: u64, page: Option<u64>, depth: u64) {
+    if depth > 60 || tree.nodes.len() >= MAX_NODES { return }
+    if k is .Ref { num, .. } {
+        // An element has one parent, so a second visit means a loop.
+        if !tree.seen.insert(num) { return }
+    }
+    match doc.resolve(k) {
+        .Int(v) => if page is .Some(p) { if v >= 0 && v < 1_000_000_000 { tree.nodes[to].kids.push(.Mark { page: p, id: v.to_u32() }) } },
+        .Arr(items) => for it in items { add_kids(mut doc, mut tree, it.clone(), to, page, depth + 1) },
+        .Dict(d) => {
+            let here = page_of(tree, d, page)
+            if d.has("MCID") {
+                // Content inside a form counts from the form's own list, which is not followed.
+                if d.has("Stm") { return }
+                if here is .Some(p) { if d.at("MCID").uint() is .Some(v) { tree.nodes[to].kids.push(.Mark { page: p, id: std.num.min(v, 1_000_000_000).to_u32() }) } }
+                return
+            }
+            if !d.has("S") { return }
+            let role = role_of(mut doc, tree.roles, d)
+            let at = tree.nodes.len()
+            let node = Node { role, kids: [], cols: 1, rows: 1 }
+            if role is .Cell { read_spans(mut doc, doc.get(d, "A"), mut node) }
+            tree.nodes.push(node)
+            tree.nodes[to].kids.push(.Node(at))
+            if d.has("K") { add_kids(mut doc, mut tree, d.at("K"), at, here, depth + 1) }
+        }
+        _ => {}
+    }
+}
+
+priv fn read_spans(mut doc: Doc, move a: Obj, mut node: Node) {
+    let list: Vec<Obj> = []
+    match a {
+        .Arr(items) => for it in items { list.push(it.clone()) },
+        o => list.push(o.clone()),
+    }
+    for it in list {
+        let d = doc.resolve(it.clone()).to_dict()
+        if d.at("ColSpan").uint() is .Some(v) { node.cols = std.num.clamp(v, 1, 1000) }
+        if d.at("RowSpan").uint() is .Some(v) { node.rows = std.num.clamp(v, 1, 1000) }
+    }
+}
+
+priv fn role_of(mut doc: Doc, roles: Dict, d: Dict) -> Role {
+    let name = match d.at("S") { .Name(n) => n.clone(), _ => "" }
+    for _ in 0..8 {
+        match name {
+            "H1" => return .Heading(1),
+            "H2" => return .Heading(2),
+            "H3" => return .Heading(3),
+            "H4" => return .Heading(4),
+            "H5" => return .Heading(5),
+            "H6" => return .Heading(6),
+            "Title" => return .Heading(1),
+            "H" => return .Heading(0),
+            "P" | "Caption" | "TOCI" | "BibEntry" | "Formula" => return .Para,
+            "L" => return .List,
+            "LI" => return .Item,
+            "Lbl" => return .Label,
+            "Table" => return .Table,
+            "TR" => return .Row,
+            "TD" | "TH" => return .Cell,
+            "Code" => return .Code,
+            "Note" | "FENote" => return .Note,
+            "Span" | "Link" | "Reference" | "Quote" | "Em" | "Strong" | "Annot" | "Ruby" | "RB" | "RT" | "RP" | "Warichu" | "WT" | "WP" | "Sub" => return .Inline,
+            "Document" | "DocumentFragment" | "Part" | "Art" | "Sect" | "Div" | "Aside" | "BlockQuote" | "TOC" | "Index" | "NonStruct" | "Private" | "THead" | "TBody" | "TFoot" | "LBody" | "Figure" | "Form" => return .Group,
+            _ => {}
+        }
+        match doc.get(roles, name) {
+            .Name(n) => { name = n.clone() }
+            _ => break,
+        }
+    }
+    .Group
+}

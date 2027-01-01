@@ -1,0 +1,28 @@
+/// The file's bookmarks, which usually repeat its section headings.
+namespace docread.pdf
+
+pub struct Bookmark {
+    pub title: str
+    /// 0 for the outermost.
+    pub depth: u64
+}
+
+priv const MAX_BOOKMARKS: u64 = 20_000
+
+pub fn bookmarks(mut doc: Doc) -> Vec<Bookmark> {
+    let out: Vec<Bookmark> = []
+    let root = doc.resolve(doc.trailer.at("Root")).to_dict()
+    let top = doc.get(root, "Outlines").to_dict()
+    let seen: Set<u64> = Set.new()
+    // Each entry leads to its first child and to its next sibling.
+    let stack: Vec<(Obj, u64)> = [(top.at("First"), 0)]
+    while (try stack.pop()).ok() is .Some(next) {
+        let .Ref { num, .. } = next.0 else { continue }
+        if out.len() >= MAX_BOOKMARKS || !seen.insert(num) { continue }
+        let d = doc.object(num).to_dict()
+        if doc.get(d, "Title") is .Str(bytes) { out.push(Bookmark { title: text_string(bytes), depth: next.1 }) }
+        stack.push((d.at("Next"), next.1))
+        if next.1 < 32 { stack.push((d.at("First"), next.1 + 1)) }
+    }
+    out
+}

@@ -1,0 +1,454 @@
+/// One test for each thing a PDF can do that changes how its text is found or read. Every document is made here.
+namespace docread.pdf
+
+const HELVETICA_FONT: str = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>"
+
+/// The text of a document, without blank lines and the last line end, or why there is none.
+fn said(data: [u8]) -> str {
+    let t = text(data, Limits {}) catch {
+        Error.Encrypted => return "(needs a password)"
+        Error.NotPdf => return "(not a PDF)"
+        Error.NoPages => return "(no pages)"
+        Error.Malformed { what, .. } => return "(damaged: $what)"
+    }
+    t.text.replace("\n\n", "\n").trim().clone()
+}
+
+fn plain(m: Maker) -> str { said(m.build(Shape {})) }
+
+/// Adds a page that shows `codes`, a PDF string, in font object `font`.
+fn Maker.show(mut m: Maker, font: u64, codes: str) {
+    m.page("/Resources<</Font<</F $font 0 R>>>>", "BT /F 10 Tf 50 700 Td $codes Tj ET")
+}
+
+/// What `codes` reads as in a font with this dictionary.
+priv fn shown(font: str, codes: str) -> str {
+    let m = Maker.new()
+    let f = m.add(font)
+    m.show(f, codes)
+    plain(m)
+}
+
+/// Three pages, with fonts, a form and an inherited resource: something for every shape to get wrong.
+fn sample() -> Maker {
+    let m = Maker.new()
+    let map = m.stream("", "1 begincodespacerange <0000> <ffff> endcodespacerange 2 beginbfrange <0001> <001a> <0061> <0030> <0031> [<00660069> <D83DDE00>] endbfrange")
+    let inner = m.add("<</Type/Font/Subtype/CIDFontType2/BaseFont/Made/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/DW 500>>")
+    let wide = m.add("<</Type/Font/Subtype/Type0/BaseFont/Made/Encoding/Identity-H/DescendantFonts[$inner 0 R]/ToUnicode $map 0 R>>")
+    let font = m.add(HELVETICA_FONT)
+    let fonts = "/Resources<</Font<</F $font 0 R/W $wide 0 R>>"
+    let form = m.stream("/Type/XObject/Subtype/Form/BBox[0 0 600 800]/Matrix[1 0 0 1 0 -40]$fonts>>", "BT /F 10 Tf 50 700 Td (In a form) Tj ET")
+    m.page("$fonts/XObject<</X $form 0 R>>>>", "BT /F 10 Tf 50 700 Td (First page) Tj ET /X Do")
+    m.page("$fonts>>", "BT /W 10 Tf 50 700 Td <00080005000c000c000f> Tj 0 -20 Td <00300031> Tj ET")
+    m.page("$fonts>>/Rotate 90", "BT /F 10 Tf 0 1 -1 0 300 200 Tm (Turned) Tj ET")
+    m
+}
+
+const SAMPLE_TEXT: str = "First page\nIn a form\n\u{c}hello\nfi😀\n\u{c}Turned"
+
+test "text does not depend on how the file is put together" {
+    let m = sample()
+    assert plain(m) == SAMPLE_TEXT
+    for bits in 0..8 {
+        for lock in 0..LOCKS + 1 {
+            for order in 0..3 {
+                let shape = Shape { packed: bits & 1 != 0, deflate: bits & 2 != 0, lost: bits & 4 != 0, order, lock }
+                std.test.assert_eq("packed, deflate, lost: $bits, lock $lock, order $order", said(m.build(shape)), SAMPLE_TEXT)
+            }
+        }
+    }
+}
+
+test "the same bytes give the same text every time" {
+    let data = sample().build(Shape { packed: true, deflate: true, order: 7, lock: 3 })
+    assert said(data) == said(data)
+    assert std.bytes.eq(data, sample().build(Shape { packed: true, deflate: true, order: 7, lock: 3 }))
+}
+
+test "a file that needs a password says so" {
+    assert said(sample().build(Shape { lock: LOCKED })) == "(needs a password)"
+}
+
+test "the revision 6 password hash, where one round more or less would show" {
+    // From Python's hashlib and OpenSSL.
+    assert std.bytes.eq(hash_256("salt0074", 6), hex("965d908b269cfdbd183bcee1e715f494c41553c6f0743fe6e242a84dfb22b4fa"))
+    assert std.bytes.eq(hash_256("salt0000", 6), hex("36320fb56f7c9e24fa620e775a89d75ece91003478e009097e81a058323598ea"))
+}
+
+test "what is encrypted comes back whole, at every length" {
+    for lock in 1..LOCKS + 1 {
+        let s = secret(lock)
+        let l = Lock { key: s.key.clone(), cipher: s.cipher }
+        for n in 0..50 {
+            let data: Vec<u8> = Vec.filled(n, 7)
+            // Object 70,000, generation 0.
+            assert std.bytes.eq(l.open(s.seal(data.clone(), 70_000), 70_000 << 16), data)
+        }
+    }
+}
+
+// Filters. Each stream says the same thing, and long enough to fill an LZW table more than once.
+
+priv fn long_content() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("BT /F 10 Tf 50 700 Td (Packed) Tj ET\n")
+    let seed: u64 = 11
+    for _ in 0..1500 { out.push_str("${below(mut seed, 9000)} ${below(mut seed, 9000)} m\n") }
+    while out.len() % 12 != 0 { out.push(' ') }
+    out.push_str("BT /F 10 Tf 50 600 Td (To the end) ")
+    while out.len() % 12 != 10 { out.push(' ') }
+    out.push_str("Tj")
+    out
+}
+
+priv fn filtered(head: str, data: [u8]) -> str {
+    let m = Maker.new()
+    let f = m.add(HELVETICA_FONT)
+    let c = m.stream(head, data)
+    let p = m.add("<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents $c 0 R/Resources<</Font<</F $f 0 R>>>>>>")
+    m.kids = "$p 0 R"
+    m.pages = 1
+    plain(m)
+}
+
+const PACKED_TEXT: str = "Packed\nTo the end"
+
+test "every filter, alone and in a chain" {
+    let c = long_content()
+    assert c.len() > 12000 && c.len() % 12 == 0
+    assert filtered("", c) == PACKED_TEXT
+    assert filtered("/Filter/FlateDecode", zlib(c)) == PACKED_TEXT
+    assert filtered("/Filter/LZWDecode", lzw_pack(c, 1)) == PACKED_TEXT
+    assert filtered("/Filter/LZWDecode/DecodeParms<</EarlyChange 0>>", lzw_pack(c, 0)) == PACKED_TEXT
+    assert filtered("/Filter/ASCIIHexDecode", hex_pack(c)) == PACKED_TEXT
+    assert filtered("/Filter/ASCII85Decode", a85_pack(c)) == PACKED_TEXT
+    assert filtered("/Filter/RunLengthDecode", runs_pack(c)) == PACKED_TEXT
+    assert filtered("/Filter[/ASCII85Decode/FlateDecode]", a85_pack(zlib(c))) == PACKED_TEXT
+    assert filtered("/Filter[/AHx/LZW]/DecodeParms[null<</EarlyChange 0>>]", hex_pack(lzw_pack(c, 0))) == PACKED_TEXT
+    assert filtered("/Filter/DCTDecode", c) == ""
+}
+
+test "ASCII85 and RunLength byte for byte" {
+    let data = hex("00000000ff00000000000000000000010203040506070809")
+    for n in 0..data.len() + 1 {
+        let part = data.view_of()[..n]
+        if !(std.bytes.eq(ascii85(a85_pack(part)), part)) { std.test.fail_msg("$n") }
+        if !(std.bytes.eq(run_length(runs_pack(part)), part)) { std.test.fail_msg("$n") }
+    }
+    // From Adobe's own example: "Man " is 9jqo^.
+    assert std.bytes.eq(ascii85("9jqo^~>"), "Man ")
+}
+
+test "predictors byte for byte, on bytes that often tie" {
+    let seed: u64 = 5
+    let data: Vec<u8> = [(below(mut seed, 4) * 3).to_u8() for _ in 0..600]
+    for kind in 0..6 {
+        for bpp in [1u64, 3, 4] {
+            let p = Predictor { kind: 15, colors: bpp, bits: 8, columns: 12 / bpp }
+            assert std.bytes.eq(unpredict(png_rows(data, 12, bpp, kind), p), data)
+        }
+    }
+}
+
+test "every predictor" {
+    let c = long_content()
+    for kind in 0..6 {
+        for (bpp, colors) in [(1u64, 1u64), (3, 3), (4, 4)] {
+            let parms = "/Filter/FlateDecode/DecodeParms<</Predictor ${10 + std.num.min(kind, 5)}/Colors $colors/Columns ${12 / colors}>>"
+            std.test.assert_eq("PNG filter $kind, $colors colours", filtered(parms, zlib(png_rows(c, 12, bpp, kind))), PACKED_TEXT)
+        }
+    }
+    // TIFF: each byte less the one to its left.
+    let t = c.clone()
+    let i = t.len()
+    while i > 0 {
+        i -= 1
+        if i % 12 >= 3 { t[i] = t[i].wrapping_sub(t[i - 3]) }
+    }
+    assert filtered("/Filter/FlateDecode/DecodeParms<</Predictor 2/Colors 3/Columns 4>>", zlib(t)) == PACKED_TEXT
+}
+
+test "a cut or spoilt Flate stream gives what comes before the fault" {
+    let c = long_content()
+    let z = zlib(c)
+    assert filtered("/Filter/FlateDecode", z.view_of()[..z.len() / 2]) == "Packed"
+    assert filtered("/Filter/FlateDecode", z.view_of()[2..]) == PACKED_TEXT
+    let bad = z.clone()
+    for i in bad.len() * 3 / 4..bad.len() { bad[i] = 0xFF }
+    assert filtered("/Filter/FlateDecode", bad).starts_with("Packed")
+}
+
+// Fonts whose own dictionary says what the codes mean.
+
+test "named encodings" {
+    assert shown(HELVETICA_FONT, r"(caf\351 \223quoted\224 \200)") == "café “quoted” €"
+    assert shown("<</Type/Font/Subtype/Type1/BaseFont/F/Encoding/MacRomanEncoding>>", r"(caf\216 \322q\323)") == "café “q”"
+    assert shown("<</Type/Font/Subtype/Type1/BaseFont/F>>", r"(it's \256)") == "it’s fi"
+}
+
+test "Differences, in every form a glyph name takes" {
+    let names = "/Aacute/uni20AC/u1F600/a.alt/T_h/C65/fi/Zcaron.small/hungarumlaut/ubreve/germandbls"
+    assert shown("<</Type/Font/Subtype/Type1/BaseFont/F/Encoding<</Differences[65$names 32/space]>>>>", "(ABCDEFGHIJK)") == "Á€😀aThAfiŽ˝ŭß"
+    // A name that means nothing leaves the letter at that code.
+    assert shown("<</Type/Font/Subtype/Type1/BaseFont/F/Encoding<</Differences[65/g32]>>>>", "(AB)") == "AB"
+}
+
+test "glyph names" {
+    for (name, cp) in [("A", 65u32), ("space", 32), ("AE", 0xC6), ("zukatakana", 0), ("zero", 48), ("a", 97), ("Lslash", 0x141), ("uni00e9", 0xE9), ("u0041", 65), ("one.oldstyle", 49), (".notdef", 0), ("c97", 97), ("", 0), ("uniZZZZ", 0)] {
+        std.test.assert_eq(name, glyph_char(name), cp)
+    }
+    // The table is searched in place, so every name must be in order and found.
+    let last = ""
+    let n: u64 = 0
+    for entry in GLYPHS.split_whitespace() {
+        let parts = entry.split(":")
+        if !(std.bytes.cmp(last, parts[0]) is .Less) { std.test.fail_msg(entry) }
+        std.test.assert_eq(entry, glyph_char(parts[0]), hex_number(parts[1]) ?? 0)
+        last = parts[0].clone()
+        n += 1
+    }
+    assert n == 530
+}
+
+test "ToUnicode wins over the encoding, except where it says nothing" {
+    let m = Maker.new()
+    let map = m.stream("", "3 beginbfchar <41> <0058> <42> <00660066> <43> <FFFD> endbfchar 1 beginbfrange <44> <46> <0031> endbfrange 1 beginbfrange <47> <48> [<05D0> <D83DDE00>] endbfrange 1 beginbfchar <5> <004> endbfchar")
+    let f = m.add("<</Type/Font/Subtype/Type1/BaseFont/F/Encoding/WinAnsiEncoding/ToUnicode $map 0 R>>")
+    m.show(f, "(ABCDEFHIP)")
+    // An odd digit at the end has a zero after it.
+    assert plain(m) == "XffC123😀I@"
+}
+
+test "ToUnicode ranges count up, and carry into the high byte" {
+    let m = Maker.new()
+    let map = m.stream("", "2 beginbfrange <00> <03> <00fe> <10> <12> <002000ff> endbfrange")
+    let f = m.add("<</Type/Font/Subtype/Type1/BaseFont/F/ToUnicode $map 0 R>>")
+    m.show(f, "<000102031011>")
+    assert plain(m) == "þÿĀā ÿ Ā"
+}
+
+test "a Type0 font with codes of one and two bytes" {
+    let m = Maker.new()
+    let codes = m.stream("/Type/CMap/CMapName/Made", "2 begincodespacerange <00> <7f> <8000> <ffff> endcodespacerange 1 begincidrange <41> <5a> 1 endcidrange 1 begincidchar <8001> 40 endcidchar")
+    let map = m.stream("", "2 beginbfrange <41> <5a> <0061> <8001> <8001> <00e9> endbfrange")
+    let inner = m.add("<</Type/Font/Subtype/CIDFontType0/BaseFont/Made/DW 500>>")
+    let f = m.add("<</Type/Font/Subtype/Type0/BaseFont/Made/Encoding $codes 0 R/DescendantFonts[$inner 0 R]/ToUnicode $map 0 R>>")
+    m.show(f, "<4341468001>")
+    assert plain(m) == "café"
+}
+
+test "Chinese, Japanese and Korean fonts by CID" {
+    let m = Maker.new()
+    let inner = m.add("<</Type/Font/Subtype/CIDFontType0/BaseFont/Made/CIDSystemInfo<</Registry(Adobe)/Ordering(Japan1)/Supplement 2>>/DW 1000>>")
+    let f = m.add("<</Type/Font/Subtype/Type0/BaseFont/Made/Encoding/Identity-H/DescendantFonts[$inner 0 R]>>")
+    m.show(f, "<00220023034b>")
+    let tables = docread.cjk.tables()
+    for lock in 0..LOCKS + 1 {
+        let t = (try text(m.build(Shape { lock }), Limits { cjk: .Some(tables.clone()) })).ok() ?? Text { text: "failed", pages: 0, warnings: [] }
+        std.test.assert_eq("lock $lock", t.text.trim(), "ABあ")
+    }
+    // Without the tables the text is unknown, and the caller is told.
+    let t = (try text(m.build(Shape {}), Limits {})).ok() ?? Text { text: "failed", pages: 0, warnings: [] }
+    assert t.text.trim() == "\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert t.warnings.len() == 1 && t.warnings[0] is .Unknown(3)
+}
+
+test "the Adobe collections decode to what they were made from" {
+    let t = docread.cjk.tables()
+    // Size, CRC-32 of the code points as UTF-8, and a character that a reader can check.
+    for (coded, n, crc, at, cp) in [
+        (t.japan1, 23060u64, 0x40C2AF7Eu32, 526u64, 0x3042u32),
+        (t.gb1, 30284, 0x8FB506B9, 4559, 0x4E2D),
+        (t.cns1, 19179, 0xF145539F, 661, 0x4E2D),
+        (t.korea1, 18352, 0xC894BB03, 1086, 0xAC00),
+    ] {
+        let all = collection(coded)
+        let bytes: Vec<u8> = []
+        for c in all { let _ = bytes.push_scalar(c) }
+        assert all.len() == n
+        assert std.hash.crc32(bytes) == crc
+        assert all[at] == cp
+    }
+}
+
+// Fonts where only the embedded program knows.
+
+test "a TrueType font with no encoding, by each kind of cmap" {
+    for (platform, encoding, format) in [(3u16, 0u16, 4u64), (1, 0, 0), (1, 0, 6)] {
+        let first: u32 = if platform == 3 { 0xF041 } else { 65 }
+        let m = Maker.new()
+        let file = m.stream("", sfnt(["cmap", "post"], [cmap(platform, encoding, format, first, 3), post(["p", "eacute", "uni4E2D"])]))
+        let about = m.add("<</Type/FontDescriptor/FontName/Made/Flags 4/FontFile2 $file 0 R>>")
+        let f = m.add("<</Type/Font/Subtype/TrueType/BaseFont/Made/FontDescriptor $about 0 R>>")
+        m.show(f, "(ABC)")
+        std.test.assert_eq("platform $platform, format $format", plain(m), "pé中")
+    }
+}
+
+test "a Type0 TrueType font without ToUnicode, by each kind of cmap" {
+    for (encoding, format) in [(1u16, 4u64), (10, 12), (1, 6)] {
+        for gids in [false, true] {
+            let m = Maker.new()
+            let file = m.stream("", sfnt(["cmap"], [cmap(3, encoding, format, 0x3B1, 5)]))
+            let about = m.add("<</Type/FontDescriptor/FontName/Made/Flags 4/FontFile2 $file 0 R>>")
+            // CIDs 1, 2 and 3 are glyphs 3, 2 and 1.
+            let table = m.stream("", hex("0000000300020001"))
+            let way = if gids { "$table 0 R" } else { "/Identity" }
+            let inner = m.add("<</Type/Font/Subtype/CIDFontType2/BaseFont/Made/FontDescriptor $about 0 R/CIDToGIDMap $way/DW 500>>")
+            let f = m.add("<</Type/Font/Subtype/Type0/BaseFont/Made/Encoding/Identity-H/DescendantFonts[$inner 0 R]>>")
+            m.show(f, "<000100020003>")
+            std.test.assert_eq("format $format", plain(m), (if gids { "γβα" } else { "αβγ" }))
+        }
+    }
+}
+
+test "a CFF font's own encoding and glyph names" {
+    // 34 is A, 109 is fi and 391 is the font's first string of its own.
+    let program = cff(["Euro", "s_t", "uni4E2D"], [34, 109, 391, 393], [1, 2, 3, 4])
+    let m = Maker.new()
+    let file = m.stream("/Subtype/Type1C", program)
+    let about = m.add("<</Type/FontDescriptor/FontName/Made/Flags 4/FontFile3 $file 0 R>>")
+    let f = m.add("<</Type/Font/Subtype/Type1/BaseFont/Made/FontDescriptor $about 0 R>>")
+    m.show(f, "<01020304>")
+    assert plain(m) == "Afi€中"
+
+    let wide = Maker.new()
+    let bare = wide.stream("/Subtype/CIDFontType0C", program)
+    let desc = wide.add("<</Type/FontDescriptor/FontName/Made/Flags 4/FontFile3 $bare 0 R>>")
+    let inner = wide.add("<</Type/Font/Subtype/CIDFontType0/BaseFont/Made/FontDescriptor $desc 0 R/DW 500>>")
+    let g = wide.add("<</Type/Font/Subtype/Type0/BaseFont/Made/Encoding/Identity-H/DescendantFonts[$inner 0 R]>>")
+    wide.show(g, "<0001000200030004>")
+    assert plain(wide) == "Afi€中"
+}
+
+test "a Type 1 font's own encoding, under the PDF's Differences" {
+    let m = Maker.new()
+    let file = m.stream("", "%!PS-AdobeFont-1.0\n/Encoding 256 array\ndup 1 /H put\ndup 2 /eacute put\ndup 3 /x put\nreadonly def\ncurrentdict end")
+    let about = m.add("<</Type/FontDescriptor/FontName/Made/Flags 4/FontFile $file 0 R>>")
+    let f = m.add("<</Type/Font/Subtype/Type1/BaseFont/Made/FontDescriptor $about 0 R/Encoding<</Differences[3/y]>>>>")
+    m.show(f, "<01020341>")
+    assert plain(m) == "HéyA"
+}
+
+test "widths place the gaps between words" {
+    // 500 units at 10 points is 5: the second string starts right after the first, or a space later.
+    let font = "<</Type/Font/Subtype/Type1/BaseFont/F/FirstChar 65/LastChar 66/Widths[500 1000]>>"
+    let m = Maker.new()
+    let f = m.add(font)
+    m.page("/Resources<</Font<</F $f 0 R>>>>", "BT /F 10 Tf 50 700 Td (AB) Tj 15 0 Td (AB) Tj 20 0 Td (AB) Tj ET")
+    assert plain(m) == "ABAB AB"
+}
+
+test "a Type0 font's width arrays" {
+    let m = Maker.new()
+    let map = m.stream("", "1 beginbfrange <0001> <0009> <0041> endbfrange")
+    let inner = m.add("<</Type/Font/Subtype/CIDFontType2/BaseFont/Made/DW 300/W[1[500 1000] 3 5 700]>>")
+    let f = m.add("<</Type/Font/Subtype/Type0/BaseFont/Made/Encoding/Identity-H/DescendantFonts[$inner 0 R]/ToUnicode $map 0 R>>")
+    m.page("/Resources<</Font<</F $f 0 R>>>>", "BT /F 10 Tf 50 700 Td <00010002> Tj 15 0 Td <00030005> Tj 14 0 Td <0006> Tj 3 0 Td <0001> Tj 9 0 Td <0001> Tj ET")
+    assert plain(m) == "ABCEFA A"
+}
+
+// Pages and their contents.
+
+test "pages take what they lack from their parents, in tree order" {
+    let m = Maker.new()
+    let f = m.add(HELVETICA_FONT)
+    let kids = ""
+    for word in ["one", "two", "three", "four"] {
+        let c = m.stream("", "BT /F 10 Tf 50 700 Td ($word) Tj ET")
+        kids = "$kids ${m.add("<</Type/Page/Contents $c 0 R>>")} 0 R"
+    }
+    let inner = m.add("<</Type/Pages/Kids[$kids]/Count 4>>")
+    m.parts[1] = Part { head: "<</Type/Pages/Kids[$inner 0 R]/Count 4/MediaBox[0 0 600 800]/Resources<</Font<</F $f 0 R>>>>>>", data: .None }
+    assert plain(m) == "one\n\u{c}two\n\u{c}three\n\u{c}four"
+}
+
+test "a page tree that loops comes to an end" {
+    let m = sample()
+    m.parts[1] = Part { head: "<</Type/Pages/Kids[2 0 R${m.kids} 2 0 R]/Count 9>>", data: .None }
+    assert plain(m) == SAMPLE_TEXT
+}
+
+test "every rotation reads upright" {
+    for (turn, matrix) in [(0u64, "1 0 0 1 100 400"), (90, "0 1 -1 0 300 200"), (180, "-1 0 0 -1 400 400"), (270, "0 -1 1 0 300 600")] {
+        let m = Maker.new()
+        let f = m.add(HELVETICA_FONT)
+        m.page("/Rotate $turn/Resources<</Font<</F $f 0 R>>>>", "BT /F 10 Tf $matrix Tm (Upper line) Tj 0 -14 Td (Lower line) Tj ET")
+        std.test.assert_eq("$turn", plain(m), "Upper line\nLower line")
+    }
+}
+
+test "contents in several streams do not run together" {
+    let m = Maker.new()
+    let f = m.add(HELVETICA_FONT)
+    let a = m.stream("", "BT /F 10 Tf 50 700 Td (Split) Tj 0 -20")
+    let b = m.stream("", "Td (here) Tj ET")
+    let c = m.stream("", "BT 50 660 Td (and here) Tj ET")
+    let p = m.add("<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents[$a 0 R $b 0 R $c 0 R]/Resources<</Font<</F $f 0 R>>>>>>")
+    m.kids = "$p 0 R"
+    assert plain(m) == "Split\nhere\nand here"
+    let doc = Doc.open(m.build(Shape {}))?
+    let pages = doc.pages()?
+    assert std.text.from_utf8_lossy(doc.page_content(pages[0])).contains("ET\nBT")
+}
+
+test "every kind of blank, and line ends inside strings" {
+    let m = Maker.new()
+    let f = m.add(HELVETICA_FONT)
+    m.page("/Resources<</Font<</F $f 0 R>>>>", "BT\u{c}/F\u{0}10\tTf\r50\u{c}700\u{0}Td (a) Tj ET")
+    assert plain(m) == "a"
+    let at: u64 = 0
+    skip_ws("\u{0}\t\n\u{c}\r % a comment\r x", mut at)
+    assert at == 19
+    for (raw, n) in [("x\r\ny)", 3u64), ("x\ry)", 3), ("x\ny)", 3), ("x\\\r\ny)", 2), ("x\\\ny)", 2), ("x\n\ry)", 4)] {
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        read_literal(raw, mut at, mut out)
+        assert out.len() == n
+    }
+}
+
+test "strings, numbers and comments in every spelling" {
+    let m = Maker.new()
+    let f = m.add(HELVETICA_FONT)
+    m.page("/Resources<</Font<</F#31 $f 0 R>>>>", r"BT /F1 +10. Tf 5e1 pop 50 7.0e pop 700.00 Td % a comment ) (
+(a\(b\)\\ (nested) \101\7\53\
+joined) Tj 0 -.2e pop 0 -20 Td <4 1 42 4> Tj T* [(kern) -20 (ed) -900 (apart)] TJ ET")
+    let got = plain(m)
+    if !(got.starts_with(r"a(b)\ (nested) A")) { std.test.fail_msg(got) }
+    if !(got.contains("+joined")) { std.test.fail_msg(got) }
+    if !(got.contains("AB@")) { std.test.fail_msg(got) }
+    if !(got.contains("kerned apart")) { std.test.fail_msg(got) }
+}
+
+test "an inline image is stepped over" {
+    let m = Maker.new()
+    let f = m.add(HELVETICA_FONT)
+    m.page("/Resources<</Font<</F $f 0 R>>>>", "BT /F 10 Tf 50 700 Td (Before) Tj ET BI /W 4/H 4/BPC 8/CS/G ID \u{1}(\u{2} EI\u{3}\u{4}(( EI BT /F 10 Tf 50 680 Td (After) Tj ET")
+    assert plain(m) == "Before\nAfter"
+}
+
+test "forms that draw each other come to an end" {
+    let m = Maker.new()
+    let f = m.add(HELVETICA_FONT)
+    let x = m.parts.len() + 1
+    let res = "/Resources<</Font<</F $f 0 R>>/XObject<</X $x 0 R>>>>"
+    let _ = m.stream("/Type/XObject/Subtype/Form$res", "/X Do /X Do")
+    m.page(res, "/X Do BT /F 10 Tf 50 700 Td (Done) Tj ET")
+    assert plain(m) == "Done"
+}
+
+test "a page that is only a picture is reported" {
+    let m = Maker.new()
+    let x = m.stream("/Type/XObject/Subtype/Image/Width 1/Height 1/Filter/DCTDecode", "xx")
+    m.page("/Resources<</XObject<</X $x 0 R>>>>", "/X Do")
+    let t = (try text(m.build(Shape {}), Limits {})).ok() ?? Text { text: "failed", pages: 0, warnings: [] }
+    assert t.text.trim() == ""
+    assert t.warnings.len() == 1 && t.warnings[0] is .Scanned(1)
+}
+
+test "reading stops at the text limit, and says so" {
+    let t = (try text(sample().build(Shape {}), Limits { max_text: 5 })).ok() ?? Text { text: "failed", pages: 0, warnings: [] }
+    assert t.text.trim() == "First page\n\nIn a form"
+    assert t.warnings.len() == 1 && t.warnings[0] is .Truncated
+}

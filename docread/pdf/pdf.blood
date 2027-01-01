@@ -7,6 +7,12 @@ pub struct Limits {
     /// Tables for Chinese, Japanese and Korean fonts that do not carry their own: `docread.cjk.tables()`.
     /// Without them such text comes out as unknown characters. They add about 180 KB compressed.
     pub cjk: Option<Cjk> = .None
+    /// Whether `read` uses the headings, lists and tables that the file itself declares, where they cover its text.
+    pub tags: bool = true
+    /// Whether `read` takes a line that repeats a bookmark to be a heading.
+    pub bookmarks: bool = true
+    /// Whether `read` also takes lines for headings by how they are set. About 1 in 6 of those is wrong.
+    pub guess_headings: bool = false
 }
 
 @derive(Eq)
@@ -38,7 +44,7 @@ pub fn text(data: [u8], limits: Limits) -> Text fails { Error } {
     let size: u64 = 0
     let ops = MAX_OPS
     for page in pages {
-        let found = page_text(mut doc, mut fonts, page, mut ops)
+        let found = page_text(mut doc, mut fonts, page, false, mut ops)
         if found.spans.is_empty() && found.image { scanned += 1 }
         size += found.bytes.len()
         lines.push(page_lines(found))

@@ -42,11 +42,8 @@ priv fn scalars(b: [u8]) -> Vec<u32> {
 
 /// Reverses a glyph's own text, so that reversing the line later puts it right.
 pub fn flip(b: [u8]) -> Vec<u8> {
+    if !has_right(b) { return b.to_vec() }
     let out: Vec<u8> = []
-    if !has_right(b) {
-        out.push_bytes(b)
-        return out
-    }
     let s = scalars(b)
     for i in 0..s.len() { let _ = out.push_scalar(s[s.len() - 1 - i]) }
     out
@@ -54,11 +51,8 @@ pub fn flip(b: [u8]) -> Vec<u8> {
 
 /// Reorders one line from how it looks to how it reads.
 pub fn read_order(b: [u8]) -> Vec<u8> {
+    if !has_right(b) { return b.to_vec() }
     let out: Vec<u8> = []
-    if !has_right(b) {
-        out.push_bytes(b)
-        return out
-    }
     let s = scalars(b)
     let kinds: Vec<Way> = []
     let right: u64 = 0

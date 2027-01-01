@@ -1,0 +1,78 @@
+namespace docread.xlsx
+
+priv const MAIN: str = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+
+/// A workbook with these sheets, each a name, the attributes of its tab and the content of its part.
+priv fn book(sheets: [(str, str, str)], styles: str, strings: str) -> Vec<u8> {
+    let z = zip.Archive.new()
+    let put = [("xl/styles.xml", "<styleSheet $MAIN>$styles</styleSheet>"), ("xl/sharedStrings.xml", "<sst $MAIN>$strings</sst>")]
+    for p in put { z.put(p.0, p.1, .Deflated) catch { _ => {} } }
+    let list = ""
+    let rels = "<Relationship Id=\"a\" Type=\"x/styles\" Target=\"styles.xml\"/><Relationship Id=\"b\" Type=\"x/sharedStrings\" Target=\"/xl/sharedStrings.xml\"/>"
+    for i in 0..sheets.len {
+        list.push("<sheet name=\"${sheets[i].0}\" ${sheets[i].1} r:id=\"r$i\"/>")
+        rels.push("<Relationship Id=\"r$i\" Type=\"x/worksheet\" Target=\"s$i.xml\"/>")
+        z.put("xl/s$i.xml", "<worksheet $MAIN>${sheets[i].2}</worksheet>", .Deflated) catch { _ => {} }
+    }
+    z.put("xl/workbook.xml", "<workbook $MAIN><sheets>$list</sheets></workbook>", .Deflated) catch { _ => {} }
+    z.put("xl/_rels/workbook.xml.rels", "<Relationships>$rels</Relationships>", .Deflated) catch { _ => {} }
+    zip.Archive.to_bytes(z)
+}
+
+priv fn open(sheet: str) -> docread.model.Document fails { docread.opc.Error } {
+    let styles = "<numFmts><numFmt numFmtId=\"164\" formatCode=\"0.0\"/><numFmt numFmtId=\"165\" formatCode=\";;;\"/></numFmts><fonts><font/><font><color rgb=\"FFFFFFFF\"/></font></fonts><fills><fill><patternFill patternType=\"none\"/></fill></fills><cellXfs><xf/><xf numFmtId=\"164\"/><xf numFmtId=\"14\"/><xf numFmtId=\"165\"/><xf fontId=\"1\"/></cellXfs>"
+    let strings = "<si><t>one</t></si><si><r><t>two </t></r><r><t>parts_x000A_</t></r><rPh><t>guide</t></rPh></si>"
+    read(book([("S", "", sheet.clone())], styles, strings), docread.opc.Limits {})?.document
+}
+
+test "kinds of cells, and their addresses" {
+    let d = open("<sheetData><row r=\"3\"><c r=\"B3\" t=\"s\"><v>0</v></c><c r=\"C3\" t=\"s\"><v>1</v></c></row><row r=\"4\"><c r=\"B4\" s=\"1\"><v>2.25</v></c><c r=\"C4\" t=\"b\"><v>1</v></c><c t=\"inlineStr\"><is><t>in</t></is><v>x</v></c></row><row><c r=\"B5\" s=\"2\"><v>45292</v></c><c r=\"C5\" t=\"e\"><v>#N/A</v><extLst><ext><v>9</v></ext></extLst></c></row></sheetData>")?
+    assert d.text == "# S\n\n| one | two parts | |\n| --- | --- | --- |\n| 2.3 | TRUE | in |\n| 2024-01-01 | #N/A | |\n"
+    let last = d.spots[d.spots.len() - 1].place
+    assert last.part == 1 && last.row == 5 && last.col == 3
+}
+
+test "blank rows separate tables, and a lone cell is a paragraph" {
+    let d = open("<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row><row r=\"3\"><c r=\"A3\"><v>2</v></c><c r=\"D3\"><v>3</v></c></row></sheetData>")?
+    assert d.text == "# S\n\n1\n\n| 2 | | 3 |\n| --- | --- | --- |\n"
+}
+
+test "what is hidden stays out of the text" {
+    let d = open("<cols><col min=\"2\" max=\"2\" hidden=\"1\"/></cols><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><v>2</v></c><c r=\"C1\"><v>3</v></c></row><row r=\"2\" hidden=\"1\"><c r=\"A2\"><v>4</v></c></row><row r=\"3\"><c r=\"A3\" s=\"3\" t=\"s\"><v>0</v></c><c r=\"C3\" s=\"4\" t=\"s\"><v>0</v></c></row><row r=\"4\"><c r=\"A4\"><v>5</v></c><c r=\"C4\"><v>6</v></c></row></sheetData><mergeCells><mergeCell ref=\"A4:C4\"/></mergeCells>")?
+    assert d.text == "# S\n\n| 1 | 3 |\n| --- | --- |\n\n5\n"
+    assert d.hidden.len() == 5
+    assert d.hidden[0].text == "2" && d.hidden[0].why is .Marked && d.hidden[0].place.col == 2
+    assert d.hidden[2].why is .Invisible && d.hidden[3].why is .Faint && d.hidden[4].text == "6"
+}
+
+test "a hidden sheet is a part without text" {
+    let s = "<sheetData><row><c><v>7</v></c></row></sheetData>"
+    let d = read(book([("A", "state=\"veryHidden\"", s.clone()), ("B", "", s)], "", ""), docread.opc.Limits {})?.document
+    assert d.text == "# B\n\n7\n"
+    assert d.parts.len() == 2 && d.hidden[0].place.part == 1
+}
+
+test "cells far apart do not make a large table" {
+    let rows = ""
+    for i in 1..200 { rows.push("<row r=\"$i\"><c r=\"A$i\"><v>1</v></c><c r=\"XFD$i\"><v>2</v></c></row>") }
+    assert open("<sheetData>$rows</sheetData>")?.text.len() < 4_000
+    let odd = ""
+    for i in 1..200 { odd.push("<row r=\"$i\"><c r=\"${letters(i * 2)}$i\"><v>1</v></c></row>") }
+    assert open("<sheetData>$odd</sheetData>")?.text.len() < 1_000
+}
+
+priv fn letters(n: u64) -> str {
+    let out = ""
+    let v = n
+    while v > 0 {
+        out = "${std.text.from_scalar(((v - 1) % 26 + 65).to_u32())}$out"
+        v = (v - 1) / 26
+    }
+    out
+}
+
+test "damage in one sheet leaves the others" {
+    let r = read(book([("A", "", "<sheetData><row><c><v>1</v></c></wrong>"), ("B", "", "<sheetData><row><c><v>2</v></c></row></sheetData>")], "", ""), docread.opc.Limits {})?
+    assert r.document.text == "# A\n\n1\n\n# B\n\n2\n"
+    assert r.warnings.len() == 1 && r.warnings[0] is .DamagedPart
+}

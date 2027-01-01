@@ -1,0 +1,426 @@
+/// Marks up a story for `read`.
+///
+/// Marks go into the text itself, so they stay with it when it moves or goes. They start with a control
+/// character, which XML cannot hold, and most have a number after it.
+namespace docread.docx
+
+const PARA: u8 = 1
+const PARA_END: u8 = 2
+const TABLE: u8 = 3
+const TABLE_END: u8 = 4
+const ROW: u8 = 5
+const CELL: u8 = 6
+const CELL_END: u8 = 7
+/// Text that was taken out because nobody can see it.
+const SECRET: u8 = 8
+const LINK: u8 = 14
+const LINK_END: u8 = 15
+/// A footnote, after the body, or where one is cited.
+const FOOT: u8 = 16
+const END: u8 = 17
+const CITE_FOOT: u8 = 18
+const CITE_END: u8 = 19
+
+/// `Frame.why`
+const MARKED: u8 = 1
+const FAINT: u8 = 2
+const TINY: u8 = 3
+const SHAPELESS: u8 = 4
+
+@derive(Copy)
+struct CellInfo {
+    /// Columns it covers. For a row: columns left out before its first cell.
+    span: u32
+    /// Goes on from the cell above.
+    merged: bool
+}
+
+@derive(Copy)
+struct TableInfo {
+    rows: u32
+    cells: u32
+    paras: u32
+    /// Holds a table of more than one cell.
+    nested: bool
+}
+
+struct Secret { why: u8, text: std.bytes.Bytes }
+
+struct Marks {
+    styles: Styles
+    paras: Vec<Para>
+    cells: Vec<CellInfo>
+    tables: Vec<TableInfo>
+    secrets: Vec<Secret>
+    /// Length of `Story.out` after the last secret: what is hidden next to it belongs to it.
+    secret_end: u64
+    links: Vec<str>
+    /// Relationship ids and web addresses. Empty in notes, which have ids of their own.
+    targets: Map<str, str>
+    /// For each citation the number of its note, or 0.
+    foot: Vec<u32>
+    end: Vec<u32>
+    /// The properties of the run being opened.
+    look: Look
+    char_style: u32
+}
+
+fn Marks.new(move styles: Styles, move targets: Map<str, str>) -> Marks {
+    Marks {
+        styles, paras: [], cells: [], tables: [], secrets: [], secret_end: 0, links: [], targets, foot: [], end: [], look: Look {}, char_style: 0,
+    }
+}
+
+/// Writes a mark. Those that need no number ignore it.
+fn Story.mark(mut s: Story, kind: u8, n: u32) {
+    s.out.push_byte(kind)
+    match kind {
+        PARA_END | TABLE_END | CELL_END | LINK_END => {}
+        _ => for i in 0..5u32 { s.out.push_byte('@' + (n >> (24 - 6 * i) & 63).to_u8()) },
+    }
+}
+
+/// Reads the number of the mark whose kind is at `at`.
+fn mark_number(b: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i in at + 1..std.num.min(at + 6, b.len) { n = n << 6 | (b[i] & 63).to_u64() }
+    n
+}
+
+/// How many bytes the mark at `b[at]` takes, or 0 if it is text.
+fn mark_len(c: u8) -> u64 {
+    if c >= ' ' || c == '\t' || c == '\n' || c == '\r' { return 0 }
+    match c { PARA_END | TABLE_END | CELL_END | LINK_END => 1, _ => 6 }
+}
+
+/// Only blanks and marks.
+fn is_bare(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < b.len {
+        let n = mark_len(b[i])
+        if b[i] == SECRET || n == 0 && b[i] > ' ' { return false }
+        i += std.num.max(n, 1)
+    }
+    true
+}
+
+/// Keeps text that nobody can see, and marks where it was.
+fn Story.hide(mut s: Story, why: u8, text: [u8]) {
+    let at = s.out.len()
+    let fresh: Option<u32> = .None
+    if s.marking {
+        let n = s.m.secrets.len()
+        if n > 0 && s.m.secret_end == at && s.m.secrets[n - 1].why == why {
+            s.m.secrets[n - 1].text.push_bytes(text)
+        } else if !is_blank(text) {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(text)
+            s.m.secrets.push(Secret { why, text: b })
+            s.m.secret_end = at + 6
+            fresh = .Some(n.to_u32())
+        }
+    }
+    if fresh is .Some(n) { s.mark(SECRET, n) }
+}
+
+/// Writes the text of a run, without the characters that have no shape.
+fn Story.marked_text(mut s: Story, move text: Vec<u8>, why: u8) {
+    let plain = true
+    for i in 0..text.len() {
+        let c = text[i]
+        if c < ' ' {
+            if c != '\t' { text[i] = ' ' }
+        } else if c == 0xE2 || c == 0xEF || c == 0xF3 { plain = false }
+    }
+    if why > 0 { s.hide(why, text) } else if plain { s.out.push_bytes(text) } else {
+        let kept: Vec<u8> = []
+        let parts = shapeless(text, mut kept)
+        let from: u64 = 0
+        for p in parts {
+            s.out.push_bytes(kept.view_of()[from..p.at])
+            s.hide(SHAPELESS, p.text)
+            from = p.at
+        }
+        s.out.push_bytes(kept.view_of()[from..])
+    }
+}
+
+/// Characters without a shape, taken out at `at` of what was kept.
+struct Shapeless { at: u64, text: Vec<u8> }
+
+/// Copies `text` to `kept` without characters that could spell out a message unseen: Unicode tags, which are written
+/// as the letters they stand for, and long runs of variation selectors or zero-width characters.
+/// One or two of those are ordinary: they join letters, allow a line break or pick a form.
+fn shapeless(text: [u8], mut kept: Vec<u8>) -> Vec<Shapeless> {
+    let out: Vec<Shapeless> = []
+    let i: u64 = 0
+    let flag = false
+    while i < text.len {
+        let j = i
+        let tags: Vec<u8> = []
+        let count: u64 = 0
+        while j < text.len {
+            let (kind, n, tag) = shape(text, j)
+            if kind == 0 { break }
+            if kind == 1 { tags.push(tag) } else { count += 1 }
+            j += n
+        }
+        // The flags of England, Scotland and Wales are a black flag and tags.
+        if !tags.is_empty() && !flag || count > 3 {
+            if tags.is_empty() { tags.push_bytes(text[i..j]) }
+            out.push(Shapeless { at: kept.len(), text: tags })
+        } else { kept.push_bytes(text[i..j]) }
+        if j == text.len { break }
+        let c = text[j]
+        let n = std.num.min(if c < 0xC0 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }, text.len - j)
+        flag = text[j..j + n] == b"\xF0\x9F\x8F\xB4"
+        kept.push_bytes(text[j..j + n])
+        i = j + n
+    }
+    out
+}
+
+/// Whether the character at `at` is a tag (1), has no width or shape (2) or is ordinary (0), its length, and the
+/// letter a tag stands for.
+priv fn shape(b: [u8], at: u64) -> (u8, u64, u8) {
+    let c = b[at]
+    if c == 0xF3 && at + 3 < b.len && b[at + 1] == 0xA0 {
+        let low = (b[at + 2] & 1) << 6 | b[at + 3] & 63
+        if b[at + 2] == 0x80 || b[at + 2] == 0x81 { return (1, 4, if low >= 32 && low < 127 { low } else { ' ' }) }
+        if b[at + 2] >= 0x84 && b[at + 2] <= 0x87 { return (2, 4, 0) }
+    }
+    if c == 0xE2 && at + 2 < b.len {
+        if b[at + 1] == 0x80 && b[at + 2] >= 0x8B && b[at + 2] <= 0x8D { return (2, 3, 0) }
+        if b[at + 1] == 0x81 && b[at + 2] >= 0xA0 && b[at + 2] <= 0xA4 { return (2, 3, 0) }
+    }
+    if c == 0xEF && at + 2 < b.len {
+        if b[at + 1] == 0xBB && b[at + 2] == 0xBF { return (2, 3, 0) }
+        if b[at + 1] == 0xB8 && b[at + 2] >= 0x80 && b[at + 2] <= 0x8F { return (2, 3, 0) }
+    }
+    (0, 0, 0)
+}
+
+/// Why nobody can see text that looks like this, or 0.
+priv fn Look.why(l: Look, fill: u32) -> u8 {
+    if l.vanish ?? false { return MARKED }
+    if (l.size ?? 24) < 4 { return TINY }
+    let c = l.color ?? UNKNOWN
+    if c == UNKNOWN || fill == UNKNOWN { return 0 }
+    let far: u32 = 0
+    for shift in [0u32, 8, 16] {
+        let a = c >> shift & 255
+        let b = fill >> shift & 255
+        far = std.num.max(far, if a > b { a - b } else { b - a })
+    }
+    if far < 16 { FAINT } else { 0 }
+}
+
+/// Called for each element once its kind is known, before it becomes a frame.
+fn Story.opened(mut s: Story, mut f: Frame, t: xml.Token, buf: [u8]) {
+    let note: (u8, u32) = (0, 0)
+    if s.marking {
+        match f.kind {
+            .Para => {
+                f.item = s.m.paras.len().to_u32()
+                let p = Para { style: s.m.styles.normal }
+                let look = s.m.styles.look(p.style)
+                s.m.paras.push(p)
+                f.fill = look.fill ?? f.fill
+                f.why = look.why(f.fill)
+                note = (PARA, f.item)
+            }
+            .RunProps => {
+                s.m.look = Look {}
+                s.m.char_style = 0
+            }
+            .Table => {
+                note = (TABLE, s.m.tables.len().to_u32())
+                s.m.tables.push(TableInfo { rows: 0, cells: 0, paras: 0, nested: false })
+                f.table = s.m.tables.len().to_u32()
+            }
+            .Row => {
+                note = (ROW, s.m.cells.len().to_u32())
+                f.item = note.1
+                s.m.cells.push(CellInfo { span: 0, merged: false })
+            }
+            .Cell => {
+                note = (CELL, s.m.cells.len().to_u32())
+                f.item = note.1
+                s.m.cells.push(CellInfo { span: 1, merged: false })
+            }
+            // What a box is filled with is not known here.
+            .Box => {
+                f.fill = UNKNOWN
+                f.table = 0
+            }
+            .Link => {
+                let url = s.m.targets.lookup(value(t, buf, "id")) ?? ""
+                let place = value(t, buf, "anchor")
+                if url != "" && place != "" && is_web("$url#$place") { url = "$url#$place" }
+                f.done = url != ""
+                if f.done {
+                    note = (LINK, s.m.links.len().to_u32())
+                    s.m.links.push(url)
+                }
+            }
+            _ => {}
+        }
+    }
+    if note.0 > 0 { s.mark(note.0, note.1) }
+}
+
+/// Elements that only matter when marking. `.None` leaves the element to `Story.word`.
+fn Story.marked_word(mut s: Story, t: xml.Token, buf: [u8], local: str, parent: Kind) -> Option<Kind> {
+    if s.frames.is_empty() { return .None }
+    let top = s.frames.len() - 1
+    match parent {
+        .ParaProps => {
+            if local == "numPr" { return .Some(.NumProps) }
+            let p = s.frames[top].item.to_u64()
+            if p < s.m.paras.len() {
+                if local == "pStyle" {
+                    let to = s.m.styles.find(value(t, buf, "val"))
+                    if to > 0 { s.m.paras[p].style = to }
+                } else { s.m.paras[p].read(t, buf, local) }
+            }
+            if local == "shd" { if shade(t, buf) is .Some(c) { s.m.look.fill = .Some(c) } }
+            .None
+        }
+        .NumProps => {
+            let p = s.frames[top].item.to_u64()
+            if p < s.m.paras.len() { s.m.paras[p].read(t, buf, local) }
+            .Some(.Skip)
+        }
+        .RunProps => {
+            s.m.look.read(t, buf, local)
+            if local == "rStyle" { s.m.char_style = s.m.styles.find(value(t, buf, "val")) }
+            if local == "vanish" { .Some(.Skip) } else { .None }
+        }
+        .RowProps => {
+            let i = s.frames[top].item.to_u64()
+            if local == "gridBefore" && i < s.m.cells.len() { s.m.cells[i].span = span_of(t, buf) }
+            if local == "hidden" && is_on(t, buf) && s.frames[top - 1].kind is .Row { s.frames[top - 1].unseen = true }
+            .None
+        }
+        .CellProps => {
+            let i = s.frames[top].item.to_u64()
+            match local {
+                "gridSpan" => if i < s.m.cells.len() { s.m.cells[i].span = std.num.max(span_of(t, buf), 1) },
+                "vMerge" => if i < s.m.cells.len() { s.m.cells[i].merged = value(t, buf, "val") != "restart" },
+                "shd" => if shade(t, buf) is .Some(c) { s.frames[top].fill = c },
+                _ => {}
+            }
+            .Some(.Skip)
+        }
+        .TableProps => {
+            if local == "tblStyle" {
+                if s.m.styles.look(s.m.styles.find(value(t, buf, "val"))).fill is .Some(c) { s.frames[top].fill = c }
+            } else if local == "shd" { if shade(t, buf) is .Some(c) { s.frames[top].fill = c } }
+            .Some(.Skip)
+        }
+        _ => match local {
+            "tbl" => .Some(.Table),
+            "tblPr" => .Some(.TableProps),
+            "tcPr" => .Some(.CellProps),
+            "hyperlink" => .Some(.Link),
+            "instrText" => .Some(.Code),
+            _ => .None,
+        },
+    }
+}
+
+priv fn span_of(t: xml.Token, buf: [u8]) -> u32 { std.num.min(std.num.parse_u64(value(t, buf, "val")) ?? 0, 63).to_u32() }
+
+/// Called for each frame that was just taken off.
+fn Story.closing(mut s: Story, f: Frame) {
+    let top = s.frames.len()
+    let secret: Option<Vec<u8>> = .None
+    let end: u8 = 0
+    if s.marking {
+        match f.kind {
+            .ParaProps => if s.frames[top - 1].kind is .Para {
+                let p = s.m.paras[f.item.to_u64()]
+                let look = Look { fill: s.m.look.fill }.over(s.m.styles.look(p.style))
+                s.frames[top - 1].fill = look.fill ?? f.fill
+                s.frames[top - 1].why = look.why(s.frames[top - 1].fill)
+            },
+            .RunProps => if s.frames[top - 1].kind is .Run {
+                let style = if f.item.to_u64() < s.m.paras.len() { s.m.paras[f.item.to_u64()].style } else { s.m.styles.normal }
+                let look = s.m.look.over(s.m.styles.look(s.m.char_style).over(s.m.styles.look(style)))
+                s.frames[top - 1].why = look.why(s.m.look.fill ?? s.m.styles.look(s.m.char_style).fill ?? f.fill)
+            },
+            .CellProps => if s.frames[top - 1].kind is .Cell { s.frames[top - 1].fill = f.fill },
+            .TableProps => if s.frames[top - 1].kind is .Table { s.frames[top - 1].fill = f.fill },
+            .Para => if f.table > 0 && s.out.len() > f.at + 6 { s.m.tables[f.table.to_u64() - 1].paras += 1 },
+            .Cell => if f.table > 0 { s.m.tables[f.table.to_u64() - 1].cells += 1 },
+            .Row => {
+                if f.table > 0 && !f.done { s.m.tables[f.table.to_u64() - 1].rows += 1 }
+                if f.unseen { secret = .Some(bare_text(s.out.view_range(f.at, s.out.len()))) }
+            }
+            .Table => {
+                end = TABLE_END
+                let up = s.frames[top - 1].table.to_u64()
+                if up > 0 && s.m.tables[f.table.to_u64() - 1].cells > 1 { s.m.tables[up - 1].nested = true }
+            }
+            .Link => if f.done { end = LINK_END },
+            _ => {}
+        }
+        if f.kind is .RunProps || f.kind is .ParaProps { s.m.look = Look {} }
+    }
+    if end > 0 { s.mark(end, 0) }
+    if secret is .Some(text) {
+        s.cut(f.at)
+        s.hide(MARKED, text)
+    }
+}
+
+/// The text between marks, with a space where a cell or paragraph ends.
+priv fn bare_text(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len {
+        let n = mark_len(b[i])
+        if n == 0 { out.push(b[i]) } else if b[i] == PARA_END || b[i] == CELL_END {
+            if out.len() > 0 && out[out.len() - 1] != ' ' { out.push(' ') }
+        }
+        i += std.num.max(n, 1)
+    }
+    out
+}
+
+/// Marks where a note is cited.
+fn Story.cite(mut s: Story, kind: u8, index: u64) {
+    if !s.marking || s.frames.is_empty() || s.frames[s.frames.len() - 1].why > 0 { return }
+    s.mark(if kind == FOOT { CITE_FOOT } else { CITE_END }, std.num.min(index, 0x3FFF_FFFF).to_u32())
+}
+
+/// Starts a link if the instruction from `from` on is `HYPERLINK "address"`.
+fn Story.field_link(mut s: Story, from: u64) -> bool {
+    if !s.marking || from >= s.code.len() { return false }
+    let code = (s.code.to_str_range(from, s.code.len()) ?? "").trim().clone()
+    if !code.starts_with("HYPERLINK") { return false }
+    let parts = code.split("\"")
+    let before = ""
+    let url = ""
+    let k: u64 = 0
+    for p in parts {
+        if k == 0 { before = p.clone() } else if k == 1 { url = p.clone() }
+        k += 1
+    }
+    // `\l` names a place in this document.
+    if before.trim() != "HYPERLINK" || !is_web(url) { return false }
+    let n = s.m.links.len().to_u32()
+    s.m.links.push(url)
+    s.mark(LINK, n)
+    true
+}
+
+/// An address that is safe and short enough to write in the text.
+fn is_web(url: str) -> bool {
+    if url.len() > 2_000 || !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")) { return false }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= ' ' || c == '<' || c == '>' { return false }
+    }
+    true
+}

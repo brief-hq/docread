@@ -10,28 +10,39 @@ pub struct Line {
     pub size: f64
     pub turn: u8
     pub bold: bool
+    pub slant: bool
     pub mono: bool
     /// Set in columns, like a table row.
     pub columns: bool
+    /// Pieces of one line share this number when lines are cut at wide gaps.
+    pub row: u64
 }
 
 /// A gap wider than this many ems between two runs is a space.
 const SPACE_EM: f64 = 0.16
 
+/// A gap this wide may be one between columns.
+priv const CUT_EM: f64 = 0.8
+/// The same after a list mark or a section number.
+priv const MARK_EM: f64 = 1.5
+
 /// Joins a page's spans into lines, keeping the order the page draws them in.
-pub fn page_lines(page: PageText) -> Vec<Line> {
+pub fn page_lines(page: PageText) -> Vec<Line> { cut_lines(page, page.spans, false) }
+
+/// The same for some of a page's spans. With `cut`, a line ends at each wide gap and at each ruled line across it.
+pub fn cut_lines(page: PageText, spans: Vec<Span>, cut: bool) -> Vec<Line> {
     let out: Vec<Line> = []
-    let n = page.spans.len()
+    let n = spans.len()
     let i: u64 = 0
     while i < n {
-        let base = page.spans[i]
+        let base = spans[i]
         let j = i + 1
-        while j < n && joins(base, page.spans[j]) {
+        while j < n && joins(base, spans[j]) {
             // The largest text sets the baseline, so a leading superscript does not.
-            if page.spans[j].size > base.size * 1.05 { base = page.spans[j] }
+            if spans[j].size > base.size * 1.05 { base = spans[j] }
             j += 1
         }
-        push_line(page, i, j, base, mut out)
+        push_line(page, spans, i, j, base, cut, mut out)
         i = j
     }
     out
@@ -47,23 +58,74 @@ priv fn joins(base: Span, s: Span) -> bool {
 }
 
 /// Orders finite floats.
-priv fn order(a: f64, b: f64) -> Ordering {
+fn order(a: f64, b: f64) -> Ordering {
     if a < b { .Less } else if a > b { .Greater } else { .Equal }
 }
 
-priv fn push_line(page: PageText, from: u64, to: u64, base: Span, mut out: Vec<Line>) {
+priv fn push_line(page: PageText, spans: Vec<Span>, from: u64, to: u64, base: Span, cut: bool, mut out: Vec<Line>) {
     let row: Vec<Span> = []
     let ordered = true
     for i in from..to {
-        let s = page.spans[i]
+        let s = spans[i]
         if row.len() > 0 && s.u0 < row[row.len() - 1].u0 { ordered = false }
         row.push(s)
     }
     if !ordered { row.sort_by { a, b => order(a.u0, b.u0) } }
     drop_overprint(page, mut row)
+    if !cut {
+        push_piece(page, row, base, from, mut out)
+        return
+    }
+    let piece: Vec<Span> = []
+    let end: f64 = 0.0
+    for s in row {
+        if piece.len() > 0 && s.u0 > end {
+            let em = std.f64.min(s.size, piece[piece.len() - 1].size)
+            let wide = if only_mark(page, piece) { MARK_EM } else { CUT_EM }
+            if s.u0 - end > em * wide && !(s.mono && piece[piece.len() - 1].mono) || walled(page, base, end, s.u0) {
+                push_piece(page, piece, base, from, mut out)
+                piece.clear()
+            }
+        }
+        end = if piece.is_empty() { s.u1 } else { std.f64.max(end, s.u1) }
+        piece.push(s)
+    }
+    push_piece(page, piece, base, from, mut out)
+}
+
+/// Whether a piece is only a bullet or a number such as "4." or "2.1".
+priv fn only_mark(page: PageText, piece: Vec<Span>) -> bool {
+    // Sorted from left to right, so they may not be in the order they were drawn.
+    let all: Vec<u8> = []
+    for s in piece {
+        if all.len() + s.to - s.from > 12 { return false }
+        all.push_bytes(page.bytes.view_of()[s.from..s.to])
+    }
+    let b = std.bytes.trim_ascii(all)
+    if b.len == 0 || b.len > 8 { return false }
+    if b[0] >= 128 { return b.len <= 3 }
+    let dots: u64 = 0
+    for c in b {
+        if c == '.' || c == ')' { dots += 1 } else if c < '0' || c > '9' { return b.len == 2 && (b[1] == '.' || b[1] == ')') || b.len == 1 && (b[0] == '-' || b[0] == '*') }
+    }
+    dots > 0
+}
+
+/// Whether a ruled line crosses the text line somewhere between `a` and `b`.
+priv fn walled(page: PageText, base: Span, a: f64, b: f64) -> bool {
+    if base.turn != 0 || page.walls.is_empty() { return false }
+    let y = base.v + base.size * 0.3
+    for w in page.walls {
+        if w[0] >= a - 0.5 && w[0] <= b + 0.5 && w[1] <= y && w[3] >= y { return true }
+    }
+    false
+}
+
+priv fn push_piece(page: PageText, row: Vec<Span>, base: Span, number: u64, mut out: Vec<Line>) {
     let text: Vec<u8> = []
     let mono = true
     let bold = true
+    let slant = true
     // The line's size is that of most of its characters.
     let best: u64 = 0
     let size = base.size
@@ -76,6 +138,7 @@ priv fn push_line(page: PageText, from: u64, to: u64, base: Span, mut out: Vec<L
         if !blank {
             if !s.mono { mono = false }
             if !s.bold { bold = false }
+            if !s.slant { slant = false }
         }
         if s.to - s.from > best && !blank {
             best = s.to - s.from
@@ -107,7 +170,7 @@ priv fn push_line(page: PageText, from: u64, to: u64, base: Span, mut out: Vec<L
     }
     if has_right(text) { text = read_order(text) }
     let clean = if mono { std.text.from_utf8_lossy(std.bytes.trim_ascii(text)) } else { squeeze(text) }
-    out.push(Line { text: clean, x0: row[0].u0 + lead * size * 0.6, x1, y: base.v, size, turn: base.turn, bold, mono, columns })
+    out.push(Line { text: clean, x0: row[0].u0 + lead * size * 0.6, x1, y: base.v, size, turn: base.turn, bold, slant, mono, columns, row: number })
 }
 
 /// Text drawn again almost on top of itself, to look bold or cast a shadow, is read once.

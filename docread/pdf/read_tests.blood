@@ -1,0 +1,120 @@
+namespace docread.pdf
+
+/// A PDF of one 400 by 400 page, with Helvetica as /F and its bold as /B. `more` holds further objects.
+priv fn sheet(content: str, catalog: str, more: str) -> str {
+    "%PDF-1.7
+1 0 obj <</Type/Catalog/Pages 2 0 R $catalog>> endobj
+2 0 obj <</Type/Pages/Count 1/Kids[3 0 R]>> endobj
+3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 400 400]/StructParents 0/Resources<</Font<</F 5 0 R/B 6 0 R>>>>/Contents 4 0 R>> endobj
+4 0 obj <</Length ${content.len()}>> stream
+$content
+endstream endobj
+5 0 obj <</Type/Font/Subtype/Type1/BaseFont/Helvetica>> endobj
+6 0 obj <</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold>> endobj
+$more
+trailer <</Root 1 0 R>>
+"
+}
+
+priv fn seen(src: str) -> docread.model.Document { seen_with(src, Limits {}) }
+
+priv fn seen_with(src: str, limits: Limits) -> docread.model.Document {
+    match try read(src, limits) {
+        .Ok(r) => r.document,
+        .Err(_) => docread.model.Builder.new().finish(),
+    }
+}
+
+/// Text at a place, in points from the bottom left.
+priv fn put(font: str, size: u32, x: u32, y: u32, text: str) -> str { "BT /$font $size Tf $x $y Td ($text) Tj ET\n" }
+
+priv fn why_hidden(content: str) -> str {
+    let d = seen(sheet("${put("F", 10, 20, 300, "In view")}$content", "", ""))
+    if d.text != "In view\n" { return "text: ${d.text}" }
+    let out: Vec<u8> = []
+    for h in d.hidden {
+        out.push_str(match h.why { .Faint => "faint", .Tiny => "tiny", .OffPage => "off", .Invisible => "invisible", .Covered => "covered", .Marked => "marked", .Shapeless => "shapeless" })
+        out.push_str(": ${h.text}. ")
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "headings, paragraphs and lists are told from the page" {
+    let body = "This line of text is long enough to fill the page from side to side"
+    let s = "${put("B", 20, 20, 370, "The title")}${put("F", 10, 20, 345, body)}${put("F", 10, 20, 333, "and ends here.")}"
+    let s = "$s${put("B", 14, 20, 310, "First part")}${put("F", 10, 20, 292, body)}${put("F", 10, 20, 280, "with a hy-")}${put("F", 10, 20, 268, "phenated hyphenated word.")}"
+    let s = "$s${put("B", 14, 20, 245, "Second part")}${put("F", 10, 20, 227, "1. One")}${put("F", 10, 20, 215, "2. Two")}"
+    let d = seen_with(sheet(s, "", ""), Limits { guess_headings: true })
+    assert d.text == "# The title\n\n$body and ends here.\n\n## First part\n\n$body with a hyphenated hyphenated word.\n\n## Second part\n\n1. One\n2. Two\n"
+    // Where the title is, from the top left.
+    let b = d.blocks[0]
+    assert d.text[b.from..b.to] == "The title"
+    assert b.place.part == 1 && (b.place.x0 - 20.0).abs() < 1.0 && b.place.y0 > 10.0 && b.place.y1 < 36.0
+}
+
+test "large type that heads nothing is not a heading" {
+    let s = "${put("F", 10, 20, 370, "An advert in small type that says a good deal about what is on sale here.")}${put("B", 24, 20, 200, "299,90")}"
+    for b in seen_with(sheet(s, "", ""), Limits { guess_headings: true }).blocks { assert b.kind is .Paragraph }
+}
+
+test "unless asked to guess, only tags and bookmarks make headings" {
+    let s = "${put("B", 14, 20, 370, "In the bookmarks")}${put("F", 10, 20, 352, "Some text under the first of them.")}${put("B", 14, 20, 320, "Not in them")}${put("F", 10, 20, 302, "Some text under the second of them.")}"
+    let marks = "7 0 obj <</Type/Outlines/First 8 0 R/Last 8 0 R/Count 1>> endobj
+8 0 obj <</Title(In the bookmarks)/Parent 7 0 R/Dest[3 0 R/Fit]>> endobj"
+    let d = seen(sheet(s, "/Outlines 7 0 R", marks))
+    assert d.text == "# In the bookmarks\n\nSome text under the first of them.\n\nNot in them\n\nSome text under the second of them.\n"
+}
+
+test "a table with ruled lines" {
+    let lines = "20 300 m 220 300 l 20 280 m 220 280 l 20 260 m 220 260 l 20 300 m 20 260 l 120 300 m 120 260 l 220 300 m 220 260 l S\n"
+    let s = "$lines${put("F", 10, 25, 285, "Year")}${put("F", 10, 125, 285, "Sales | net")}${put("F", 10, 25, 265, "2025")}${put("F", 10, 125, 265, "7")}"
+    let d = seen(sheet(s, "", ""))
+    assert d.text == "| Year | Sales \\| net |\n| --- | --- |\n| 2025 | 7 |\n"
+    let last = d.spots[d.spots.len() - 1]
+    assert d.text[last.from..last.to] == "7" && last.place.row == 2 && last.place.col == 2
+}
+
+test "text that nobody sees is kept apart, with the reason" {
+    assert why_hidden("1 g ${put("F", 10, 20, 200, "white")}") == "faint: white. "
+    assert why_hidden("BT 3 Tr /F 10 Tf 20 200 Td (no ink) Tj ET") == "invisible: no ink. "
+    assert why_hidden(put("F", 10, 20, 900, "above")) == "off: above. "
+    assert why_hidden("q 0.05 0 0 0.05 0 0 cm ${put("F", 10, 400, 4000, "dust")} Q") == "tiny: dust. "
+    assert why_hidden("${put("F", 10, 20, 200, "secret")} 0 g 15 195 60 15 re f") == "covered: secret. "
+}
+
+test "text that only might be hidden stays" {
+    let all = ["0 g 10 190 100 30 re f 1 g ${put("F", 10, 20, 200, "on black")}",
+        // A frame is not a cover, whether its middle is cut out or clipped away.
+        "${put("F", 10, 20, 200, "on black")} 0 g 10 190 100 30 re 110 192 -98 26 re f",
+        "${put("F", 10, 20, 200, "on black")} q 10 190 100 30 re 12 192 96 26 re W* n 0 g 0 0 400 400 re f Q",
+        // Drawn once more on top of the cover.
+        "${put("F", 10, 20, 200, "on black")} 1 g 10 190 100 30 re f 0 g ${put("F", 10, 20, 200, "on black")}"]
+    for s in all {
+        let d = seen(sheet(s, "", ""))
+        let text = d.text
+        assert text == "on black\n"
+        assert d.hidden.len() == 0
+    }
+}
+
+test "the file's own structure wins over the look of the page" {
+    let s = "/P <</MCID 1>> BDC ${put("B", 18, 20, 370, "Drawn first, but the file says to read it second, as plain text")} EMC /H1 <</MCID 0>> BDC ${put("F", 10, 20, 300, "A heading in small type")} EMC"
+    let tree = "7 0 obj <</Type/StructTreeRoot/K[8 0 R 9 0 R]>> endobj
+8 0 obj <</S/H1/Pg 3 0 R/K 0>> endobj
+9 0 obj <</S/P/Pg 3 0 R/K 1>> endobj"
+    let src = sheet(s, "/StructTreeRoot 7 0 R/MarkInfo<</Marked true>>", tree)
+    assert seen(src).text == "# A heading in small type\n\nDrawn first, but the file says to read it second, as plain text\n"
+}
+
+test "a turned page has its places as it is shown" {
+    let flat = sheet(put("F", 10, 20, 300, "Turn"), "", "").replace("[0 0 400 400]", "[0 0 300 400]")
+    // Where the middle of the word ends up, from the top left.
+    let turns: [(u32, f64, f64); 4] = [(0, 30.0, 97.0), (90, 303.0, 30.0), (180, 270.0, 303.0), (270, 97.0, 270.0)]
+    for (turn, x, y) in turns {
+        let d = seen(flat.replace("/StructParents 0", "/Rotate $turn"))
+        assert d.text == "Turn\n"
+        let p = d.blocks[0].place
+        assert p.x0 < x && p.x1 > x && p.y0 < y && p.y1 > y
+        assert (p.x1 - p.x0 > p.y1 - p.y0) == (turn == 0 || turn == 180)
+    }
+}

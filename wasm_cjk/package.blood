@@ -4,6 +4,6 @@ Package {
     src: "."
     entry: "docread_wasm_cjk.root"
     caps: []
-    ffi: Ffi { symbols: ["docread_text"] }
+    ffi: Ffi { symbols: ["docread_read", "docread_text"] }
     deps: [Dep { name: "docread", caps: [] }]
 }

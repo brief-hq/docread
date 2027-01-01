@@ -58,14 +58,13 @@ priv fn unlock(mut doc: Doc) -> Lock fails { Error } {
     let owner = bytes_of(doc.get(enc, "O"))
     let user = bytes_of(doc.get(enc, "U"))
     if v >= 5 { return Lock { key: key_256(doc.get(enc, "UE"), user, r)?, cipher } }
-    if v == 0 || owner.len() < 32 || user.len() < 16 { fail Error.Encrypted }
+    if v == 0 || owner.len() < 32 || user.len() < (if r < 3 { 32 } else { 16 }) { fail Error.Encrypted }
     let size = if v == 1 || r < 3 { 5 } else { std.num.clamp(bits / 8, 5, 16) }
     let id: Vec<u8> = []
     if doc.get(trailer, "ID") is .Arr(items) {
-        if items.len() > 0 { id = bytes_of(doc.resolve(items[0].clone())) }
+        if items.len() > 0 { id = bytes_of(doc.resolve(items[0])) }
     }
-    let m: Vec<u8> = []
-    m.push_bytes(PAD[0..])
+    let m = PAD[0..].to_vec()
     m.push_bytes(owner.view_of()[..32])
     let p: i64 = match doc.get(enc, "P") {
         .Int(x) => x,
@@ -82,17 +81,14 @@ priv fn unlock(mut doc: Doc) -> Lock fails { Error } {
     if r >= 3 {
         for _ in 0..50 { h = std.crypto.md5(h[0..size]) }
     }
-    let key: Vec<u8> = []
-    key.push_bytes(h[0..size])
+    let key = h[0..size].to_vec()
     // The stored value only comes out right if the empty password is the right one.
     if r < 3 {
         if !std.bytes.eq(rc4(key, PAD[0..]), user.view_of()[..32]) { fail Error.Encrypted }
     } else {
-        let t: Vec<u8> = []
-        t.push_bytes(PAD[0..])
+        let t = PAD[0..].to_vec()
         t.push_bytes(id)
-        let c: Vec<u8> = []
-        c.push_bytes(std.crypto.md5(t)[0..])
+        let c = std.crypto.md5(t)[0..].to_vec()
         for i in 0..20 {
             let k: Vec<u8> = []
             for b in key { k.push(b ^ i.to_u8()) }
@@ -115,8 +111,7 @@ priv fn key_256(ue: Obj, user: Vec<u8>, r: u64) -> Vec<u8> fails { Error } {
 
 /// The password hash for an empty password: SHA-256, and for revision 6 the rounds of algorithm 2.B.
 priv fn hash_256(salt: [u8], r: u64) -> Vec<u8> {
-    let k: Vec<u8> = []
-    k.push_bytes(std.crypto.sha256(salt)[0..])
+    let k = std.crypto.sha256(salt)[0..].to_vec()
     if r < 6 { return k }
     let round: u64 = 0
     while true {
@@ -125,13 +120,10 @@ priv fn hash_256(salt: [u8], r: u64) -> Vec<u8> {
         let e = Aes.new(k.view_of()[..16]).encrypt(block, k.view_of()[16..32])
         let sum: u64 = 0
         for i in 0..16 { sum += e[i].to_u64() }
-        k.clear()
-        if sum % 3 == 0 {
-            k.push_bytes(std.crypto.sha256(e)[0..])
-        } else if sum % 3 == 1 {
-            k.push_bytes(std.crypto.sha384(e)[0..])
-        } else {
-            k.push_bytes(std.crypto.sha512(e)[0..])
+        k = match sum % 3 {
+            0 => std.crypto.sha256(e)[0..].to_vec(),
+            1 => sha2_long(e, START_384)[..48].to_vec(),
+            _ => sha2_long(e, START_512),
         }
         round += 1
         if round >= 64 && e[e.len() - 1].to_u64() + 32 <= round { break }
@@ -140,10 +132,79 @@ priv fn hash_256(salt: [u8], r: u64) -> Vec<u8> {
     k
 }
 
+/// SHA-512's round constants: the fractions of the cube roots of the first 80 primes.
+const ROUNDS: [u64; 80] = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+]
+
+const START_384: [u64; 8] = [
+    0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+    0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+]
+
+const START_512: [u64; 8] = [
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+]
+
+/// SHA-384 or SHA-512, by its start values. The standard library's is faster and forty times the size, and
+/// this hashes a few kilobytes once for each encrypted file.
+@overflow(wrap)
+fn sha2_long(data: [u8], start: [u64; 8]) -> Vec<u8> {
+    let m = data.to_vec()
+    m.push(0x80)
+    while m.len() % 128 != 112 { m.push(0) }
+    m.push_u64_be(0)
+    m.push_u64_be(data.len() * 8)
+    let h = start
+    let w: [u64; 80] = [0; 80]
+    let at: u64 = 0
+    while at < m.len() {
+        for i in 0..80 {
+            w[i] = if i < 16 { std.bytes.load_u64_be(m, at + i * 8) } else {
+                let a = w[i - 15]
+                let b = w[i - 2]
+                w[i - 16] + (a.rotate_right(1) ^ a.rotate_right(8) ^ (a >> 7)) + w[i - 7] + (b.rotate_right(19) ^ b.rotate_right(61) ^ (b >> 6))
+            }
+        }
+        let s = h
+        for i in 0..80 {
+            let e = s[4]
+            let a = s[0]
+            let t = s[7] + (e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41)) + ((e & s[5]) ^ (~e & s[6])) + ROUNDS[i] + w[i]
+            let u = (a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39)) + ((a & s[1]) ^ (a & s[2]) ^ (s[1] & s[2]))
+            s = [t + u, a, s[1], s[2], s[3] + t, e, s[5], s[6]]
+        }
+        for i in 0..8 { h[i] += s[i] }
+        at += 128
+    }
+    let out: Vec<u8> = []
+    for x in h { out.push_u64_be(x) }
+    out
+}
+
 /// The plain bytes of a stream belonging to object `id` (number * 65536 + generation).
 pub fn Lock.open(l: Lock, data: [u8], id: u64) -> Vec<u8> {
-    let key: Vec<u8> = []
-    key.push_bytes(l.key)
+    let key = l.key.clone()
     if l.cipher is .Rc4 || l.cipher is .Aes128 {
         let num = id >> 16
         for i in 0..3 { key.push(((num >> (i * 8)) & 255).to_u8()) }
@@ -152,15 +213,10 @@ pub fn Lock.open(l: Lock, data: [u8], id: u64) -> Vec<u8> {
         if l.cipher is .Aes128 { key.push_bytes(b"sAlT") }
         let size = std.num.min(l.key.len() + 5, 16)
         let h = std.crypto.md5(key)
-        key.clear()
-        key.push_bytes(h[0..size])
+        key = h[0..size].to_vec()
     }
     match l.cipher {
-        .Plain => {
-            let out: Vec<u8> = []
-            out.push_bytes(data)
-            out
-        }
+        .Plain => data.to_vec(),
         .Rc4 => rc4(key, data),
         _ => {
             if data.len() < 32 { return [] }
@@ -171,6 +227,21 @@ pub fn Lock.open(l: Lock, data: [u8], id: u64) -> Vec<u8> {
             out
         }
     }
+}
+
+/// An object with its strings decrypted. Those in object streams are decrypted along with the stream.
+fn Lock.open_strings(l: Lock, o: Obj, id: u64) -> Obj {
+    match o {
+        .Str(b) => .Str(l.open(b, id)),
+        .Arr(items) => .Arr([l.open_strings(it, id) for it in items]),
+        .Dict(d) => .Dict(l.open_dict(d, id)),
+        .Stream { dict, at, id: own } => .Stream { dict: l.open_dict(dict, id), at, id: own },
+        _ => o.clone(),
+    }
+}
+
+priv fn Lock.open_dict(l: Lock, d: Dict, id: u64) -> Dict {
+    Dict { keys: d.keys.clone(), vals: [l.open_strings(v, id) for v in d.vals] }
 }
 
 pub fn rc4(key: [u8], data: [u8]) -> Vec<u8> {

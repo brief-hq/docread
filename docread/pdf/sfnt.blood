@@ -68,7 +68,7 @@ priv fn push_pair(c: u64, g: u64, mut out: Vec<(u32, u32)>) {
     if g != 0 && g < 65536 { out.push((c.to_u32(), g.to_u32())) }
 }
 
-pub fn read_sfnt(d: [u8], mut glyphs: Map<str, u32>) -> Sfnt {
+pub fn read_sfnt(d: [u8]) -> Sfnt {
     let out = Sfnt { glyph_text: [], symbol: [], mac: [] }
     let steps: u64 = 1_000_000
     if table_at(d, "cmap") is .Some(cmap) {
@@ -88,7 +88,7 @@ pub fn read_sfnt(d: [u8], mut glyphs: Map<str, u32>) -> Sfnt {
         }
     }
     if table_at(d, "post") is .Some(post) {
-        if (be(d, post, 4) ?? 0) == 0x20000 { read_post(d, post, mut glyphs, mut out.glyph_text) }
+        if (be(d, post, 4) ?? 0) == 0x20000 { read_post(d, post, mut out.glyph_text) }
     }
     out
 }
@@ -107,12 +107,12 @@ priv fn byte_map(pairs: Vec<(u32, u32)>) -> Vec<u32> {
 priv fn set_glyph(mut out: Vec<u32>, g: u32, c: u32) {
     if c < 32 || c >= 0xE000 && c < 0xF900 { return }
     let i = g.to_u64()
-    while out.len() <= i { out.push(0) }
-    if out[i] == 0 || out[i] == 0xA0 || out[i] == 0xAD { out[i] = c }
+    let old: u32 = if i < out.len() { out[i] } else { 0 }
+    if old == 0 || old == 0xA0 || old == 0xAD { put_at(mut out, i, c, 0) }
 }
 
 /// Glyph names, for glyphs the cmap does not cover.
-priv fn read_post(d: [u8], post: u64, mut glyphs: Map<str, u32>, mut out: Vec<u32>) {
+priv fn read_post(d: [u8], post: u64, mut out: Vec<u32>) {
     let count = be(d, post + 32, 2) ?? 0
     let names: Vec<(u64, u64)> = []
     let at = post + 34 + count * 2
@@ -122,14 +122,13 @@ priv fn read_post(d: [u8], post: u64, mut glyphs: Map<str, u32>, mut out: Vec<u3
         names.push((at + 1, n))
         at += 1 + n
     }
-    if glyphs.is_empty() { glyphs = glyph_table() }
     for g in 0..count {
         let k = be(d, post + 34 + g * 2, 2) ?? 0
         if k >= 3 && k <= 97 {
             set_glyph(mut out, g.to_u32(), (k + 29).to_u32())
         } else if k >= 258 && k - 258 < names.len() {
             let (from, len) = names[k - 258]
-            set_glyph(mut out, g.to_u32(), glyph_char(glyphs, std.text.from_utf8_lossy(d[from..from + len])))
+            set_glyph(mut out, g.to_u32(), glyph_char(d[from..from + len]))
         }
     }
 }
