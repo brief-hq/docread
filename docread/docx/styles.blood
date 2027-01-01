@@ -1,0 +1,431 @@
+namespace docread.docx
+
+/// No fill is known, so no colour can be called invisible on it.
+const UNKNOWN: u32 = 0xFFFF_FFFF
+const WHITE: u32 = 0xFF_FFFF
+/// An outline or list level that is not given.
+const UNSET: u8 = 255
+/// Word allows about 4,000 styles and 63 columns. Files that go over are damaged or hostile.
+priv const MAX_STYLES: u64 = 10_000
+
+/// How a run looks, as far as it decides whether anyone can see it.
+@derive(Copy)
+struct Look {
+    vanish: Option<bool> = .None
+    /// `.Some(UNKNOWN)` is the automatic colour, which is always readable.
+    color: Option<u32> = .None
+    /// In half points.
+    size: Option<u32> = .None
+    fill: Option<u32> = .None
+}
+
+fn either<T: std.Copy>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .None { b } else { a } }
+
+/// `a`, and what it leaves open from `b`.
+fn Look.over(a: Look, b: Look) -> Look {
+    Look { vanish: either(a.vanish, b.vanish), color: either(a.color, b.color), size: either(a.size, b.size), fill: either(a.fill, b.fill) }
+}
+
+/// What a paragraph says about itself, or what its style says for it.
+@derive(Copy)
+struct Para {
+    /// One more than the index of the style, or 0.
+    style: u32 = 0
+    /// From 0, where 9 is body text.
+    outline: u8 = UNSET
+    num: Option<i64> = .None
+    level: u8 = UNSET
+    code: bool = false
+}
+
+struct Style {
+    base: str
+    para: Para
+    look: Look
+    /// One more than the index of `base`, or 0.
+    up: u32
+}
+
+struct Styles {
+    list: Vec<Style>
+    by_id: Map<str, u32>
+    /// The default paragraph style, as in `Para.style`.
+    normal: u32
+}
+
+fn Styles.new() -> Styles { Styles { list: [], by_id: Map.new(), normal: 0 } }
+
+/// One more than the index of the style, or 0.
+fn Styles.find(s: Styles, id: str) -> u32 { if id == "" { 0 } else { s.by_id.lookup(id) ?? 0 } }
+
+fn Styles.look(s: Styles, style: u32) -> Look {
+    if style > 0 { s.list[style.to_u64() - 1].look } else { Look {} }
+}
+
+fn Styles.para(s: Styles, style: u32) -> Para {
+    if style > 0 { s.list[style.to_u64() - 1].para } else { Para {} }
+}
+
+/// Reads `w:shd` as the fill behind the text.
+fn shade(t: xml.Token, buf: [u8]) -> Option<u32> {
+    let fill = value(t, buf, "fill")
+    match value(t, buf, "val") {
+        "clear" | "nil" | "" => if fill == "auto" || fill == "" { .None } else { .Some(hex(fill)) },
+        _ => .Some(UNKNOWN),
+    }
+}
+
+fn hex(v: str) -> u32 {
+    if v.len() != 6 { return UNKNOWN }
+    (std.num.parse_u64_radix(v, 16) ?? UNKNOWN.to_u64()).to_u32()
+}
+
+/// Takes in one run property.
+fn Look.read(mut look: Look, t: xml.Token, buf: [u8], local: str) {
+    match local {
+        "vanish" => look.vanish = .Some(is_on(t, buf)),
+        "color" => look.color = .Some(hex(value(t, buf, "val"))),
+        "sz" => look.size = .Some(std.num.min(std.num.parse_u64(value(t, buf, "val")) ?? 24, 10_000).to_u32()),
+        "shd" => if shade(t, buf) is .Some(c) { look.fill = .Some(c) },
+        "highlight" => match value(t, buf, "val") {
+            "none" => {}
+            "white" => look.fill = .Some(WHITE),
+            _ => look.fill = .Some(UNKNOWN),
+        },
+        _ => {}
+    }
+}
+
+/// Takes in one paragraph property.
+fn Para.read(mut p: Para, t: xml.Token, buf: [u8], local: str) {
+    match local {
+        "outlineLvl" => p.outline = small(value(t, buf, "val")),
+        "numId" => p.num = .Some(std.num.parse_i64(value(t, buf, "val")) ?? 0),
+        "ilvl" => p.level = small(value(t, buf, "val")),
+        _ => {}
+    }
+}
+
+/// A level: 0 to 9, or `UNSET`.
+fn small(v: str) -> u8 {
+    if v.len() == 1 && v.byte(0) >= '0' && v.byte(0) <= '9' { v.byte(0) - '0' } else { UNSET }
+}
+
+/// Reads `word/styles.xml` and works out what each style inherits.
+fn Styles.load(move data: Vec<u8>) -> Styles fails { Error } {
+    let src = Source.new(move data)
+    let all = Styles.new()
+    let defaults = Look {}
+    let now = Style { base: "", para: Para {}, look: Look {}, up: 0 }
+    let id = ""
+    let table = false
+    let inside = false
+    let default = false
+    while src.next()? is .Some(t) {
+        let buf = src.buffer()
+        if t.kind is .EndTag {
+            if inside && t.named(buf, "style") {
+                inside = false
+                if all.list.len() < MAX_STYLES {
+                    // With styles of the same name the first counts.
+                    if !all.by_id.contains(id) { all.by_id.insert(id.clone(), all.list.len().to_u32() + 1) }
+                    all.list.push(now)
+                    if default { all.normal = all.list.len().to_u32() }
+                }
+                now = Style { base: "", para: Para {}, look: Look {}, up: 0 }
+            }
+            continue
+        }
+        if !(t.kind is .StartTag) && !(t.kind is .EmptyTag) { continue }
+        let local = std.text.from_utf8_slice(t.local(buf)) ?? ""
+        if local == "style" && t.kind is .StartTag {
+            inside = true
+            id = value(t, buf, "styleId")
+            table = value(t, buf, "type") == "table"
+            let first = value(t, buf, "default")
+            default = value(t, buf, "type") == "paragraph" && (first == "1" || first == "true")
+        } else if !inside {
+            // Only `w:docDefaults` has run properties outside a style.
+            defaults.read(t, buf, local)
+        } else if local == "basedOn" {
+            now.base = value(t, buf, "val")
+        } else if local == "name" {
+            let name = std.text.ascii_lower_str(value(t, buf, "val"))
+            if name == "title" { now.para.outline = 0 }
+            if name.starts_with("heading ") && name.len() == 9 {
+                let n = small(name[8..])
+                if n >= 1 && n <= 9 { now.para.outline = n - 1 }
+            }
+            now.para.code = name == "html preformatted" || name == "source code" || name == "code"
+        } else if table {
+            // Banded rows and header rows have fills of their own, so the one behind a cell is not known.
+            if local == "shd" { now.look.fill = .Some(UNKNOWN) }
+        } else {
+            now.look.read(t, buf, local)
+            now.para.read(t, buf, local)
+        }
+    }
+    let n = all.list.len()
+    for i in 0..n { all.list[i].up = all.find(all.list[i].base) }
+    let own: Vec<(Para, Look)> = []
+    for i in 0..n {
+        let para = all.list[i].para
+        let look = all.list[i].look
+        let up = all.list[i].up
+        // Word stops at ten or so steps; a loop has to end too.
+        for _ in 0..32 {
+            if up == 0 { break }
+            let b = all.list[up.to_u64() - 1]
+            if para.outline == UNSET { para.outline = b.para.outline }
+            if para.num is .None { para.num = b.para.num }
+            if para.level == UNSET { para.level = b.para.level }
+            para.code = para.code || b.para.code
+            look = look.over(b.look)
+            up = b.up
+        }
+        para.style = i.to_u32() + 1
+        own.push((para, look.over(defaults)))
+    }
+    for i in 0..n {
+        all.list[i].para = own[i].0
+        all.list[i].look = own[i].1
+    }
+    all
+}
+
+@derive(Copy, Eq)
+enum Format { Bullet, None, Decimal, Zero, Letter, BigLetter, Roman, BigRoman, Chinese, Stem }
+
+struct Level {
+    format: Format
+    start: u32
+    /// Such as `%1.%2`.
+    label: str
+    /// The paragraph style that stands for this level.
+    style: str
+    /// `w:lvlRestart` of 0: the count goes on after a higher level.
+    keeps: bool
+}
+
+struct List {
+    id: i64
+    levels: Vec<Level>
+    /// The numbering style that holds the real levels.
+    link: str
+    /// The last number at each level, or 0 before the first one.
+    counts: [u32; 9]
+}
+
+/// A use of a list. Uses of one list count on from each other, unless they say where to start.
+struct Num {
+    id: i64
+    list: i64
+    /// One more than the number to start at, or 0.
+    starts: [u32; 9]
+}
+
+struct Numbering {
+    lists: Vec<List>
+    nums: Vec<Num>
+}
+
+fn Numbering.new() -> Numbering { Numbering { lists: [], nums: [] } }
+
+priv fn format_of(v: str) -> Format {
+    match v {
+        "bullet" => .Bullet,
+        "none" => .None,
+        "decimalZero" => .Zero,
+        "lowerLetter" => .Letter,
+        "upperLetter" => .BigLetter,
+        "lowerRoman" => .Roman,
+        "upperRoman" => .BigRoman,
+        "chineseCounting" | "chineseCountingThousand" | "taiwaneseCounting" | "taiwaneseCountingThousand" | "japaneseCounting" => .Chinese,
+        "ideographTraditional" => .Stem,
+        _ => .Decimal,
+    }
+}
+
+/// Reads `word/numbering.xml`.
+fn Numbering.load(move data: Vec<u8>) -> Numbering fails { Error } {
+    let src = Source.new(move data)
+    let all = Numbering.new()
+    // The level being read, in a list or in an override.
+    let at: u64 = 9
+    let in_list = false
+    while src.next()? is .Some(t) {
+        if !(t.kind is .StartTag) && !(t.kind is .EmptyTag) { continue }
+        let buf = src.buffer()
+        let v = value(t, buf, "val")
+        let n = all.lists.len()
+        let m = all.nums.len()
+        match std.text.from_utf8_slice(t.local(buf)) ?? "" {
+            "abstractNum" => {
+                in_list = true
+                at = 9
+                all.lists.push(List { id: std.num.parse_i64(value(t, buf, "abstractNumId")) ?? 0, levels: [], link: "", counts: [0; 9] })
+            }
+            "num" => {
+                in_list = false
+                all.nums.push(Num { id: std.num.parse_i64(value(t, buf, "numId")) ?? 0, list: 0, starts: [0; 9] })
+            }
+            "abstractNumId" => if !in_list && m > 0 { all.nums[m - 1].list = std.num.parse_i64(v) ?? 0 },
+            "lvlOverride" => at = small(value(t, buf, "ilvl")).to_u64(),
+            "startOverride" => if m > 0 && at < 9 { all.nums[m - 1].starts[at] = count(v) + 1 },
+            "numStyleLink" => if in_list { all.lists[n - 1].link = v },
+            "lvl" => if in_list {
+                at = small(value(t, buf, "ilvl")).to_u64()
+                while at < 9 && all.lists[n - 1].levels.len() <= at {
+                    all.lists[n - 1].levels.push(Level { format: .Decimal, start: 0, label: "", style: "", keeps: false })
+                }
+            },
+            other => if in_list && at < 9 && at < all.lists[n - 1].levels.len() {
+                match other {
+                    "start" => all.lists[n - 1].levels[at].start = count(v),
+                    "numFmt" => all.lists[n - 1].levels[at].format = format_of(v),
+                    "pStyle" => all.lists[n - 1].levels[at].style = v,
+                    "lvlRestart" => all.lists[n - 1].levels[at].keeps = v == "0",
+                    // A label is a few characters; a long one could fill memory when it repeats.
+                    "lvlText" => if v.len() <= 64 { all.lists[n - 1].levels[at].label = v },
+                    _ => {}
+                }
+            },
+        }
+    }
+    std.sort.sort_by_key(mut all.lists) { l => l.id }
+    std.sort.sort_by_key(mut all.nums) { x => x.id }
+    all
+}
+
+priv fn count(v: str) -> u32 { std.num.min(std.num.parse_u64(v) ?? 0, 1_000_000).to_u32() }
+
+priv fn Numbering.list(n: Numbering, id: i64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = n.lists.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if n.lists[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < n.lists.len() && n.lists[lo].id == id { .Some(lo) } else { .None }
+}
+
+priv fn Numbering.num(n: Numbering, id: i64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = n.nums.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if n.nums[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < n.nums.len() && n.nums[lo].id == id { .Some(lo) } else { .None }
+}
+
+/// The mark of one list item.
+struct Mark {
+    level: u8
+    /// 0 for a bullet.
+    number: u32
+    /// What Word writes when that is more than a number: `2.1`, `(a)` or `Article IV`.
+    label: str
+}
+
+/// Counts one paragraph of a list. `.None` if it has no mark.
+fn Numbering.next(mut n: Numbering, styles: Styles, p: Para) -> Option<Mark> {
+    let own = styles.para(p.style)
+    let .Some(id) = either(p.num, own.num) else { return .None }
+    if id == 0 { return .None }
+    let .Some(u) = n.num(id) else { return .None }
+    let .Some(l) = n.list(n.nums[u].list) else { return .None }
+    if n.lists[l].levels.is_empty() && n.lists[l].link != "" {
+        if styles.para(styles.find(n.lists[l].link)).num is .Some(real) {
+            let .Some(to) = n.num(real) else { return .None }
+            let .Some(k) = n.list(n.nums[to].list) else { return .None }
+            l = k
+        }
+    }
+    let level: u64 = 0
+    if p.level != UNSET { level = p.level.to_u64() } else if own.level != UNSET { level = own.level.to_u64() } else if p.style > 0 {
+        // A style takes the level that names it.
+        for i in 0..n.lists[l].levels.len() {
+            if n.lists[l].levels[i].style != "" && styles.find(n.lists[l].levels[i].style) == p.style { level = i }
+        }
+    }
+    if level >= n.lists[l].levels.len() { return .None }
+    let from = n.nums[u].starts[level]
+    if from > 0 {
+        n.nums[u].starts[level] = 0
+        n.lists[l].counts[level] = from
+    } else {
+        // Counts are one more than the number, so that a list can start at 0.
+        let c = n.lists[l].counts[level]
+        n.lists[l].counts[level] = if c == 0 { n.lists[l].levels[level].start + 1 } else { c + 1 }
+    }
+    for i in level + 1..9 {
+        if i < n.lists[l].levels.len() && !n.lists[l].levels[i].keeps { n.lists[l].counts[i] = 0 }
+    }
+    let at = n.lists[l].levels[level]
+    if at.format is .Bullet { return .Some(Mark { level: level.to_u8(), number: 0, label: "" }) }
+    let number = n.lists[l].counts[level] - 1
+    let label: Vec<u8> = []
+    let d = std.bytes.of_str(at.label)
+    let own_only = at.format is .Decimal && number > 0
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '%' && i + 1 < d.len() && d[i + 1] >= '1' && d[i + 1] <= '9' {
+            let k = (d[i + 1] - '1').to_u64()
+            if k != level { own_only = false }
+            if k < n.lists[l].levels.len() {
+                let c = n.lists[l].counts[k]
+                push_number(if c == 0 { n.lists[l].levels[k].start } else { c - 1 }, n.lists[l].levels[k].format, mut label)
+            }
+            i += 2
+            continue
+        }
+        // `1.`, `1)` and `1` are all the same to Markdown.
+        if d[i] != '.' && d[i] != ')' && d[i] != ' ' { own_only = false }
+        label.push(d[i])
+        i += 1
+    }
+    if label.is_empty() { return .None }
+    if own_only { return .Some(Mark { level: level.to_u8(), number, label: "" }) }
+    .Some(Mark { level: level.to_u8(), number: 0, label: std.text.from_utf8_lossy(label).trim().clone() })
+}
+
+priv const HAN: [str; 9] = ["\u{4E00}", "\u{4E8C}", "\u{4E09}", "\u{56DB}", "\u{4E94}", "\u{516D}", "\u{4E03}", "\u{516B}", "\u{4E5D}"]
+priv const STEMS: [str; 10] = ["\u{7532}", "\u{4E59}", "\u{4E19}", "\u{4E01}", "\u{620A}", "\u{5DF1}", "\u{5E9A}", "\u{8F9B}", "\u{58EC}", "\u{7678}"]
+
+fn push_number(n: u32, format: Format, mut out: Vec<u8>) {
+    match format {
+        .Zero => out.push_str(if n < 10 { "0${n}" } else { "${n}" }),
+        .Letter | .BigLetter => if n > 0 {
+            // a to z, then aa, bb and so on.
+            let c = ((n - 1) % 26).to_u8() + (if format is .Letter { 'a' } else { 'A' })
+            for _ in 0..std.num.min((n - 1) / 26 + 1, 8) { out.push(c) }
+        },
+        .Roman | .BigRoman => {
+            let rest = std.num.min(n, 5_000)
+            let marks = [(1000u32, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")]
+            for m in marks {
+                while rest >= m.0 {
+                    for c in std.bytes.of_str(m.1) { out.push(if format is .Roman { c } else { c - 32 }) }
+                    rest -= m.0
+                }
+            }
+        }
+        .Chinese => if n == 0 || n > 9_999 { out.push_str("${n}") } else {
+            let gap = false
+            for unit in [(1000u32, "\u{5343}"), (100, "\u{767E}"), (10, "\u{5341}"), (1, "")] {
+                let digit = n / unit.0 % 10
+                // One zero stands for any that are between other digits, and 10 to 19 leave out the one.
+                if digit == 0 { gap = n > unit.0 } else {
+                    if gap { out.push_str("\u{96F6}") }
+                    gap = false
+                    if digit > 1 || unit.0 != 10 || n > 19 { out.push_str(HAN[digit.to_u64() - 1]) }
+                    out.push_str(unit.1)
+                }
+            }
+        },
+        .Stem => if n == 0 || n > 10 { out.push_str("${n}") } else { out.push_str(STEMS[n.to_u64() - 1]) },
+        .Bullet | .None => {}
+        .Decimal => out.push_str("${n}"),
+    }
+}

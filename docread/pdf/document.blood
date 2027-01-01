@@ -29,6 +29,8 @@ pub struct Doc {
     streams: Map<u64, ObjStream>
     rebuilt: bool
     lock: Option<Lock>
+    /// Layers that are switched off, once they have been looked up.
+    pub layers_off: Option<Vec<u64>>
 }
 
 pub struct Page {
@@ -38,6 +40,10 @@ pub struct Page {
     pub rotate: u64
     /// The visible part of the page: two opposite corners.
     pub crop: [f64; 4]
+    /// The size of the sheet, for pages without a crop box.
+    pub media: [f64; 4]
+    /// The page's object number, or 0.
+    pub num: u64
 }
 
 /// Opens a PDF, falling back to a full scan when its cross-reference data is damaged.
@@ -47,7 +53,7 @@ pub fn Doc.open(move data: Vec<u8>) -> Doc fails { Error } {
     if start >= head { fail Error.NotPdf }
     // Offsets count from the header, so drop anything a mail gateway put in front of it.
     if start > 0 { data.consume(start) }
-    let doc = Doc { data: move data, slots: [], trailer: Dict.new(), streams: Map.new(), rebuilt: false, lock: .None }
+    let doc = Doc { data: move data, slots: [], trailer: Dict.new(), streams: Map.new(), rebuilt: false, lock: .None, layers_off: .None }
     let ok = (try load_xref(mut doc)).is_ok()
     find_key(mut doc)
     if !ok || !has_catalog(mut doc) { rebuild(mut doc) }
@@ -67,6 +73,7 @@ priv fn has_catalog(mut doc: Doc) -> bool {
 
 priv fn set_slot(mut doc: Doc, num: u64, slot: Slot, replace: bool) {
     if num >= MAX_OBJECTS { return }
+    if doc.slots.len() <= num { doc.slots.reserve(num + 1 - doc.slots.len()) }
     while doc.slots.len() <= num { doc.slots.push(.Unknown) }
     if replace || doc.slots[num] is .Unknown { doc.slots[num] = slot }
 }
@@ -129,8 +136,7 @@ priv fn read_table(mut doc: Doc, from: u64) -> Dict fails { Error } {
 /// Reads a PDF 1.5 cross-reference stream. Returns its dictionary, which doubles as the trailer.
 priv fn read_xref_stream(mut doc: Doc, off: u64) -> Dict fails { Error } {
     let ind = read_indirect(doc.data, off)?
-    let dict = ind.obj.to_dict()
-    let .Stream { at, .. } = ind.obj else { fail Error.Malformed { what: "expected a cross-reference stream", at: off } }
+    let .Stream { dict, at, .. } = ind.obj else { fail Error.Malformed { what: "expected a cross-reference stream", at: off } }
     if !dict.has("W") { fail Error.Malformed { what: "cross-reference stream has no /W", at: off } }
     let data = doc.stream_data(dict, at, 0)
     let w: [u64; 3] = [0, 0, 0]
@@ -268,9 +274,10 @@ pub fn Doc.object(mut doc: Doc, num: u64) -> Obj {
     if num >= doc.slots.len() { return .Null }
     match doc.slots[num] {
         .Offset(at) => {
-            let found = (try read_indirect(doc.data, at)).ok()
-            if found is .Some(ind) {
-                if ind.num == num { return ind.obj.clone() }
+            if (try read_indirect(doc.data, at)).ok() is .Some(ind) {
+                if ind.num == num {
+                    return if doc.lock is .Some(lock) { lock.open_strings(ind.obj, num << 16 | ind.gen & 0xFFFF) } else { ind.obj }
+                }
             }
             // The table points somewhere wrong, so none of it can be trusted.
             if doc.rebuilt { return .Null }
@@ -320,17 +327,22 @@ priv fn Doc.object_stream(mut doc: Doc, num: u64) -> Option<view ObjStream> {
 }
 
 /// Follows references until something that is not a reference.
-pub fn Doc.resolve(mut doc: Doc, move o: Obj) -> Obj {
-    let cur = move o
+pub fn Doc.resolve(mut doc: Doc, o: Obj) -> Obj {
+    let .Ref { num, .. } = o else { return o.clone() }
     for _ in 0..16 {
-        let .Ref { num, .. } = cur else { return cur }
-        cur = doc.object(num)
+        let next = doc.object(num)
+        if next is .Ref { num: further, .. } { num = further } else { return next }
     }
     .Null
 }
 
 /// `key` of `d`, resolved.
-pub fn Doc.get(mut doc: Doc, d: Dict, key: str) -> Obj { doc.resolve(d.at(key)) }
+pub fn Doc.get(mut doc: Doc, d: Dict, key: str) -> Obj {
+    for i in 0..d.keys.len() {
+        if d.keys[i] == key { return doc.resolve(d.vals[i]) }
+    }
+    .Null
+}
 
 /// The raw bytes of a stream whose data starts at `at`, trusting /Length only if `endstream` follows.
 priv fn Doc.raw_range(mut doc: Doc, dict: Dict, at: u64) -> (u64, u64) {
@@ -366,50 +378,45 @@ priv fn Doc.raw_range(mut doc: Doc, dict: Dict, at: u64) -> (u64, u64) {
 
 /// The decoded bytes of a stream. Image codecs yield nothing, since there is no text in them.
 pub fn Doc.stream_data(mut doc: Doc, dict: Dict, at: u64, id: u64) -> Vec<u8> {
+    let filters = doc.filters(dict)
     let (from, to) = doc.raw_range(dict, at)
-    let filters: Vec<str> = []
+    let raw = doc.data.view_of()[from..to]
+    if doc.locked(dict, id, filters) is .Some(lock) { decode(lock.open(raw, id), filters) } else { decode(raw, filters) }
+}
+
+/// A copy of a stream's bytes that is not decoded yet.
+pub fn Doc.stored(mut doc: Doc, dict: Dict, at: u64, id: u64) -> Stored {
+    let filters = doc.filters(dict)
+    let (from, to) = doc.raw_range(dict, at)
+    let raw = doc.data.view_of()[from..to]
+    let bytes = if doc.locked(dict, id, filters) is .Some(lock) { lock.open(raw, id) } else { raw.to_vec() }
+    Stored { bytes, filters }
+}
+
+/// The key, if this stream is encrypted. Cross-reference streams, and streams that opt out with a Crypt
+/// filter, are stored in the clear.
+priv fn Doc.locked(doc: Doc, dict: Dict, id: u64, filters: Vec<Filter>) -> Option<view Lock> {
+    if id == 0 || filters.len() > 0 && filters[0] is .Same { return .None }
+    let .Some(lock) = doc.lock else { return .None }
+    if dict.is_name("Type", "XRef") { .None } else { .Some(lock) }
+}
+
+priv fn Doc.filters(mut doc: Doc, dict: Dict) -> Vec<Filter> {
+    let parms: Vec<Dict> = []
+    match doc.either(dict, "DecodeParms", "DP") {
+        .Dict(d) => parms.push(d),
+        .Arr(items) => for it in items { parms.push(doc.resolve(it).to_dict()) },
+        _ => {}
+    }
+    let out: Vec<Filter> = []
     match doc.either(dict, "Filter", "F") {
-        .Name(n) => filters.push(n.clone()),
+        .Name(n) => out.push(filter_named(n, parms, 0)),
         .Arr(items) => for it in items {
-            if doc.resolve(it.clone()) is .Name(n) { filters.push(n.clone()) }
+            if doc.resolve(it) is .Name(n) { out.push(filter_named(n, parms, out.len())) }
         },
         _ => {}
     }
-    let parms: Vec<Dict> = []
-    match doc.either(dict, "DecodeParms", "DP") {
-        .Dict(d) => parms.push(d.clone()),
-        .Arr(items) => for it in items { parms.push(doc.resolve(it.clone()).to_dict()) },
-        _ => {}
-    }
-    let plain: Option<Vec<u8>> = .None
-    if doc.lock is .Some(lock) {
-        // Cross-reference streams, and streams that opt out with a Crypt filter, are stored in the clear.
-        let clear = id == 0 || dict.is_name("Type", "XRef") || filters.len() > 0 && filters[0] == "Crypt"
-        if !clear { plain = .Some(lock.open(doc.data.view_of()[from..to], id)) }
-    }
-    let cur: Vec<u8> = (move plain) ?? doc.data.slice(from, to)
-    for i in 0..filters.len() {
-        let p = if i < parms.len() { parms[i].clone() } else { Dict.new() }
-        let src: [u8] = cur
-        let name = filters[i]
-        let next = if name == "FlateDecode" || name == "Fl" {
-            unpredict(flate(src), p)
-        } else if name == "LZWDecode" || name == "LZW" {
-            unpredict(lzw(src, std.num.min(p.at("EarlyChange").uint() ?? 1, 1)), p)
-        } else if name == "ASCIIHexDecode" || name == "AHx" {
-            ascii_hex(src)
-        } else if name == "ASCII85Decode" || name == "A85" {
-            ascii85(src)
-        } else if name == "Crypt" {
-            cur.clone()
-        } else if name == "RunLengthDecode" || name == "RL" {
-            run_length(src)
-        } else {
-            return []
-        }
-        cur = move next
-    }
-    cur
+    out
 }
 
 priv fn Doc.either(mut doc: Doc, d: Dict, long: str, short: str) -> Obj {
@@ -433,22 +440,32 @@ struct Pending {
     resources: Obj
     rotate: i64
     crop: [f64; 4]
+    media: [f64; 4]
 }
 
 /// Used when a page gives no size: everything is visible.
 const WHOLE: [f64; 4] = [-1.0e9, -1.0e9, 1.0e9, 1.0e9]
+const LETTER: [f64; 4] = [0.0, 0.0, 612.0, 792.0]
+
+priv fn read_media(mut doc: Doc, d: Dict, inherited: [f64; 4]) -> [f64; 4] {
+    let .Arr(items) = doc.get(d, "MediaBox") else { return inherited }
+    if items.len() != 4 { return inherited }
+    let b = inherited
+    for i in 0..4 { b[i] = doc.resolve(items[i].clone()).num() ?? inherited[i] }
+    if (b[2] - b[0]).abs() < 1.0 || (b[3] - b[1]).abs() < 1.0 { inherited } else { b }
+}
 
 priv fn read_box(mut doc: Doc, d: Dict, inherited: [f64; 4]) -> [f64; 4] {
     let .Arr(items) = doc.get(d, "CropBox") else { return inherited }
     if items.len() != 4 { return inherited }
     let b = inherited
-    for i in 0..4 { b[i] = doc.resolve(items[i].clone()).num() ?? inherited[i] }
+    for i in 0..4 { b[i] = doc.resolve(items[i]).num() ?? inherited[i] }
     if (b[2] - b[0]).abs() < 1.0 || (b[3] - b[1]).abs() < 1.0 { return inherited }
     // A crop box that misses the page altogether is ignored, as viewers do.
     if doc.get(d, "MediaBox") is .Arr(media) {
         if media.len() == 4 {
             let m = WHOLE
-            for i in 0..4 { m[i] = doc.resolve(media[i].clone()).num() ?? WHOLE[i] }
+            for i in 0..4 { m[i] = doc.resolve(media[i]).num() ?? WHOLE[i] }
             for i in 0..2 {
                 if std.f64.max(b[i], b[i + 2]) <= std.f64.min(m[i], m[i + 2]) || std.f64.min(b[i], b[i + 2]) >= std.f64.max(m[i], m[i + 2]) { return inherited }
             }
@@ -460,15 +477,17 @@ priv fn read_box(mut doc: Doc, d: Dict, inherited: [f64; 4]) -> [f64; 4] {
 priv fn collect_pages(mut doc: Doc) -> Vec<Page> {
     let out: Vec<Page> = []
     let root = doc.resolve(doc.trailer.at("Root")).to_dict()
-    let stack: Vec<Pending> = [Pending { node: root.at("Pages"), resources: .Null, rotate: 0, crop: WHOLE }]
+    let stack: Vec<Pending> = [Pending { node: root.at("Pages"), resources: .Null, rotate: 0, crop: WHOLE, media: LETTER }]
     let seen: Set<u64> = Set.new()
     while (try stack.pop()).ok() is .Some(next) {
         if out.len() >= MAX_PAGES { break }
+        let id: u64 = 0
         if next.node is .Ref { num, .. } {
+            id = num
             // A node that is its own ancestor would never end.
             if !seen.insert(num) { continue }
         }
-        let d = doc.resolve(next.node.clone()).to_dict()
+        let d = doc.resolve(next.node).to_dict()
         if d.keys.is_empty() { continue }
         let resources = if d.has("Resources") { d.at("Resources") } else { next.resources.clone() }
         let rotate = match doc.get(d, "Rotate") {
@@ -476,18 +495,19 @@ priv fn collect_pages(mut doc: Doc) -> Vec<Page> {
             _ => next.rotate,
         }
         let crop = read_box(mut doc, d, next.crop)
+        let media = read_media(mut doc, d, next.media)
         if doc.get(d, "Kids") is .Arr(kids) {
             if !d.is_name("Type", "Page") {
                 let i = kids.len()
                 while i > 0 {
                     i -= 1
-                    stack.push(Pending { node: kids[i].clone(), resources: resources.clone(), rotate, crop })
+                    stack.push(Pending { node: kids[i].clone(), resources: resources.clone(), rotate, crop, media })
                 }
                 continue
             }
         }
         let turn = ((rotate % 360 + 360) % 360).to_u64() / 90 * 90
-        out.push(Page { contents: d.at("Contents"), resources, rotate: turn, crop })
+        out.push(Page { contents: d.at("Contents"), resources, rotate: turn, crop, media, num: id })
     }
     out
 }
@@ -496,12 +516,12 @@ priv fn collect_pages(mut doc: Doc) -> Vec<Page> {
 pub fn Doc.page_content(mut doc: Doc, page: Page) -> Vec<u8> {
     let out: Vec<u8> = []
     let parts: Vec<Obj> = []
-    match doc.resolve(page.contents.clone()) {
+    match doc.resolve(page.contents) {
         .Arr(items) => for it in items { parts.push(it.clone()) },
         o => parts.push(o.clone()),
     }
     for part in parts {
-        if doc.resolve(part.clone()) is .Stream { dict, at, id } {
+        if doc.resolve(part) is .Stream { dict, at, id } {
             let data = doc.stream_data(dict, at, id)
             if out.is_empty() {
                 out = move data

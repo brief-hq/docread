@@ -51,6 +51,87 @@ pub struct Text {
 /// Every paragraph and table row ends with a newline, and a tab separates the cells of a row.
 /// Tracked changes are read as accepted. Headers, footers, comments and list numbers are left out.
 pub fn text(data: [u8], limits: Limits) -> Text fails { Error } {
+    let (archive, main, options) = unpack(data, limits)?
+    let story = Story.new()
+    tell(mut story, archive, main, options, limits)?
+    let out = story.out
+    if out.len() > limits.text_bytes {
+        out.truncate(std.bytes.utf8_safe_prefix_len(out, limits.text_bytes))
+        warn(mut story.warnings, .Truncated)
+    }
+    Text { text: out.into_str_lossy(), warnings: story.warnings }
+}
+
+/// What `read` returns.
+pub struct Reading {
+    pub document: docread.model.Document
+    /// Hidden text is in `document.hidden`, so there is no `Warning.HiddenText`.
+    pub warnings: Vec<Warning>
+    /// The file has comments, which are left out.
+    pub comments: bool
+    /// The file has page headers or footers, which are left out.
+    pub headers: bool
+}
+
+/// The document as Markdown: headings, lists with the numbers Word shows, tables, web links and notes.
+///
+/// Tracked changes are read as accepted. Text that Word does not show, or that no one could see, is in
+/// `document.hidden`. Pages are not known, so a `Place` only has the row and column of a table cell.
+pub fn read(data: [u8], limits: Limits) -> Reading fails { Error } {
+    let (archive, main, options) = unpack(data, limits)?
+    let (dir, rels_name) = rels_of(main)
+    let a = Around { targets: Map.new(), styles: "", numbering: "", comments: false, headers: false }
+    // Without these parts the text is still good, so damage in them does not matter.
+    let _ = try a.load(archive, rels_name, dir, options)
+    let styles = (try loaded_styles(archive, a.styles, options)).ok() ?? Styles.new()
+    let numbers = (try loaded_numbers(archive, a.numbering, options)).ok() ?? Numbering.new()
+    let story = Story.new()
+    story.marking = true
+    story.m = Marks.new(move styles, a.targets)
+    tell(mut story, archive, main, options, limits)?
+    let document = blocks(mut story, move numbers, limits)
+    Reading { document, warnings: story.warnings, comments: a.comments, headers: a.headers }
+}
+
+/// What the relationships of the body lead to.
+priv struct Around {
+    /// The web address of each link, by id.
+    targets: Map<str, str>
+    styles: str
+    numbering: str
+    comments: bool
+    headers: bool
+}
+
+priv fn Around.load(mut a: Around, archive: zip.Archive, rels_name: str, dir: str, options: zip.Options) fails { Error } {
+    let .Some(rels) = part(archive, rels_name, options)? else { return }
+    let src = Source.new(move rels)
+    while src.next()? is .Some(t) {
+        let b = src.buffer()
+        if !(t.kind is .StartTag || t.kind is .EmptyTag) || !t.named(b, "Relationship") { continue }
+        let kind = value(t, b, "Type")
+        let to = value(t, b, "Target")
+        if kind.ends_with("/hyperlink") {
+            if is_web(to) { a.targets.insert(value(t, b, "Id"), to) }
+        } else if kind.ends_with("/styles") { a.styles = resolve(dir, to) }
+        else if kind.ends_with("/numbering") { a.numbering = resolve(dir, to) }
+        else if kind.ends_with("/comments") { a.comments = true }
+        else if kind.ends_with("/header") || kind.ends_with("/footer") { a.headers = true }
+    }
+}
+
+priv fn loaded_styles(archive: zip.Archive, name: str, options: zip.Options) -> Styles fails { Error } {
+    let .Some(p) = part(archive, name, options)? else { return Styles.new() }
+    Styles.load(move p)?
+}
+
+priv fn loaded_numbers(archive: zip.Archive, name: str, options: zip.Options) -> Numbering fails { Error } {
+    let .Some(p) = part(archive, name, options)? else { return Numbering.new() }
+    Numbering.load(move p)?
+}
+
+/// Opens the file and finds the part with the document body.
+priv fn unpack(data: [u8], limits: Limits) -> (zip.Archive, str, zip.Options) fails { Error } {
     if data.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
         let name = b"E\0n\0c\0r\0y\0p\0t\0e\0d\0P\0a\0c\0k\0a\0g\0e\0"
         if std.bytes.find(data, 0, data.len, name) < data.len { fail .Encrypted }
@@ -67,14 +148,15 @@ pub fn text(data: [u8], limits: Limits) -> Text fails { Error } {
     if part(archive, "_rels/.rels", options)? is .Some(rels) {
         if target(move rels, "", "/officeDocument", limits)? is .Some(t) { main = t }
     }
+    (archive, main, options)
+}
+
+/// Reads the body, then the notes it cites.
+priv fn tell(mut story: Story, archive: zip.Archive, main: str, options: zip.Options, limits: Limits) fails { Error } {
     let .Some(body) = part(archive, main, options)? else { fail .NotDocx }
-    let story = Story.new()
     story.read(move body, "document", limits)?
     if story.foot.len() + story.end.len() > 0 {
-        let cut = main.len()
-        while cut > 0 && main.byte(cut - 1) != '/' { cut -= 1 }
-        let dir: str = main[..cut].clone()
-        let rels_name = "${dir}_rels/${main[cut..]}.rels"
+        let (dir, rels_name) = rels_of(main)
         if part(archive, rels_name, options)? is .Some(rels) {
             if target(rels.clone(), dir, "/footnotes", limits)? is .Some(t) {
                 if part(archive, t, options)? is .Some(p) { story.notes(move p, "footnotes", limits)? }
@@ -84,12 +166,15 @@ pub fn text(data: [u8], limits: Limits) -> Text fails { Error } {
             }
         }
     }
-    let out = story.out
-    if out.len() > limits.text_bytes {
-        out.truncate(std.bytes.utf8_safe_prefix_len(out, limits.text_bytes))
-        warn(mut story.warnings, .Truncated)
-    }
-    Text { text: out.into_str_lossy(), warnings: story.warnings }
+}
+
+/// The folder of a part, and the name of the part with its relationships.
+priv fn rels_of(main: str) -> (str, str) {
+    let cut = main.len()
+    while cut > 0 && main.byte(cut - 1) != '/' { cut -= 1 }
+    let dir: str = main[..cut].clone()
+    let name = "${dir}_rels/${main[cut..]}.rels"
+    (dir, name)
 }
 
 fn warn(mut list: Vec<Warning>, w: Warning) {

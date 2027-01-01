@@ -1,24 +1,28 @@
-/// Plain text from a PDF or Word file, whichever `data` holds.
+/// Markdown with positions, or plain text, from a document in any format this library knows.
 namespace docread
 
 pub struct Limits {
     pub pdf: pdf.Limits = pdf.Limits {}
     pub docx: docx.Limits = docx.Limits {}
+    /// For PowerPoint and Excel files.
+    pub office: opc.Limits = opc.Limits {}
 }
 
 @derive(Copy, Eq)
 pub enum Kind {
     Pdf
     Docx
+    Pptx
+    Xlsx
 }
 
 pub enum Error {
-    /// Neither a PDF nor a Word file.
+    /// Not a PDF, Word, PowerPoint or Excel file.
     UnknownFormat
     /// Opens only with a password.
     NeedsPassword
-    /// A Word 97-2003 `.doc` file.
-    LegacyDoc
+    /// An Office 97-2003 file: `.doc`, `.ppt` or `.xls`.
+    LegacyOffice
     /// Too damaged to read, or over a limit.
     Damaged
 }
@@ -26,13 +30,13 @@ pub enum Error {
 /// What a reader of the text should know about it.
 pub struct Notes {
     /// PDF pages that are only an image: most likely scans, which need OCR.
-    pub scanned_pages: u64
+    pub scanned_pages: u64 = 0
     /// Characters the file does not identify. They are U+FFFD in the text, or missing.
-    pub unknown_characters: u64
+    pub unknown_characters: u64 = 0
     /// Reading stopped at a limit, so the end is missing.
-    pub truncated: bool
-    /// Text marked as hidden, or a document embedded in place, was left out.
-    pub left_out: bool
+    pub truncated: bool = false
+    /// Something readable was left out: comments, page headers or a damaged part or an embedded document, and for `text` also hidden text.
+    pub left_out: bool = false
 }
 
 pub struct Text {
@@ -43,39 +47,115 @@ pub struct Text {
     pub notes: Notes
 }
 
+/// A document as Markdown, with where each piece of it came from and what a person looking at it would not see.
+pub struct Reading {
+    pub kind: Kind
+    pub document: model.Document
+    pub notes: Notes
+}
+
+pub fn read(data: [u8], limits: Limits) -> Reading fails { Error } {
+    if is_pdf(data) {
+        let r = pdf.read(data, limits.pdf) catch {
+            pdf.Error.Encrypted => fail Error.NeedsPassword
+            _ => fail Error.Damaged
+        }
+        return Reading { kind: .Pdf, notes: pdf_notes(r.warnings), document: r.document }
+    }
+    let kind = office_kind(data, limits.office)
+    if kind != .Docx { return office(data, kind, limits.office)? }
+    let r = docx.read(data, limits.docx) catch {
+        docx.Error.NotDocx => fail Error.UnknownFormat
+        docx.Error.Encrypted => fail Error.NeedsPassword
+        docx.Error.LegacyDoc => fail Error.LegacyOffice
+        _ => fail Error.Damaged
+    }
+    let notes = docx_notes(r.warnings, r.document.text)
+    // Hidden text is in the document, in a list of its own.
+    notes.left_out = r.comments || r.headers
+    for w in r.warnings { if w is .EmbeddedDocument { notes.left_out = true } }
+    Reading { kind: .Docx, notes, document: r.document }
+}
+
+/// The text alone, one line for each line on the page. Faster than `read`.
 pub fn text(data: [u8], limits: Limits) -> Text fails { Error } {
-    let notes = Notes { scanned_pages: 0, unknown_characters: 0, truncated: false, left_out: false }
-    // Junk before the PDF header is common and allowed.
-    let head = std.num.min(data.len(), 1024)
-    if std.bytes.find(data, 0, head, "%PDF-") < head {
+    if is_pdf(data) {
         let t = pdf.text(data, limits.pdf) catch {
             pdf.Error.Encrypted => fail Error.NeedsPassword
             _ => fail Error.Damaged
         }
-        for w in t.warnings {
-            match w {
-                .Scanned { pages } => { notes.scanned_pages = pages }
-                .Unknown { count } => { notes.unknown_characters = count }
-                .Truncated => { notes.truncated = true }
-            }
-        }
-        return Text { kind: .Pdf, text: t.text.clone(), pages: t.pages, notes }
+        return Text { kind: .Pdf, pages: t.pages, notes: pdf_notes(t.warnings), text: t.text }
+    }
+    let kind = office_kind(data, limits.office)
+    if kind != .Docx {
+        let r = office(data, kind, limits.office)?
+        return Text { kind, pages: r.document.parts.len(), notes: r.notes, text: r.document.plain() }
     }
     let t = docx.text(data, limits.docx) catch {
         docx.Error.NotDocx => fail Error.UnknownFormat
         docx.Error.Encrypted => fail Error.NeedsPassword
-        docx.Error.LegacyDoc => fail Error.LegacyDoc
+        docx.Error.LegacyDoc => fail Error.LegacyOffice
         _ => fail Error.Damaged
     }
-    for w in t.warnings {
+    Text { kind: .Docx, pages: 0, notes: docx_notes(t.warnings, t.text), text: t.text }
+}
+
+fn is_pdf(data: [u8]) -> bool {
+    // Junk before the PDF header is common and allowed.
+    let head = std.num.min(data.len(), 1024)
+    std.bytes.find(data, 0, head, "%PDF-") < head
+}
+
+/// Which Office format the main part of a package is in. Anything unclear counts as Word, whose reader then refuses it.
+priv fn office_kind(data: [u8], limits: opc.Limits) -> Kind {
+    let .Some(p) = (try opc.Package.open(data, limits)).ok() else { return .Docx }
+    let .Some(rels) = (try p.rels("")).ok() else { return .Docx }
+    let main = opc.of_kind(rels, "officeDocument")
+    if main.starts_with("ppt/") { .Pptx } else if main.starts_with("xl/") { .Xlsx } else { .Docx }
+}
+
+priv fn office(data: [u8], kind: Kind, limits: opc.Limits) -> Reading fails { Error } {
+    let r = match try { if kind == .Pptx { pptx.read(data, limits)? } else { xlsx.read(data, limits)? } } {
+        .Ok(r) => r,
+        .Err(e) => match e {
+            .WrongFormat => fail Error.UnknownFormat,
+            .Encrypted => fail Error.NeedsPassword,
+            .Legacy => fail Error.LegacyOffice,
+            _ => fail Error.Damaged,
+        },
+    }
+    let notes = Notes {}
+    for w in r.warnings {
         match w {
-            .HiddenText => { notes.left_out = true }
-            .EmbeddedDocument => { notes.left_out = true }
             .Truncated => { notes.truncated = true }
-            .UnknownSymbol => { notes.unknown_characters = count_unknown(t.text) }
+            .DamagedPart => { notes.left_out = true }
         }
     }
-    Text { kind: .Docx, text: t.text.clone(), pages: 0, notes }
+    Reading { kind, document: r.document, notes }
+}
+
+priv fn pdf_notes(warnings: Vec<pdf.Warning>) -> Notes {
+    let notes = Notes {}
+    for w in warnings {
+        match w {
+            .Scanned { pages } => { notes.scanned_pages = pages }
+            .Unknown { count } => { notes.unknown_characters = count }
+            .Truncated => { notes.truncated = true }
+        }
+    }
+    notes
+}
+
+priv fn docx_notes(warnings: Vec<docx.Warning>, text: str) -> Notes {
+    let notes = Notes {}
+    for w in warnings {
+        match w {
+            .HiddenText | .EmbeddedDocument => { notes.left_out = true }
+            .Truncated => { notes.truncated = true }
+            .UnknownSymbol => { notes.unknown_characters = count_unknown(text) }
+        }
+    }
+    notes
 }
 
 fn count_unknown(s: str) -> u64 {
@@ -85,4 +165,37 @@ fn count_unknown(s: str) -> u64 {
         if u == 0xFFFD { n += 1 }
     }
     n
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Pdf => "pdf",
+        .Docx => "docx",
+        .Pptx => "pptx",
+        .Xlsx => "xlsx",
+    }
+}
+
+/// What `Reading` holds as one line of JSON, with positions counted in UTF-16 units as JavaScript does.
+pub fn Reading.to_json(r: Reading) -> str {
+    let v: Vec<u8> = []
+    push_head(r.kind, r.document.parts.len(), r.notes, mut v)
+    v.push(',')
+    r.document.push_json(mut v)
+    v.push('}')
+    std.text.from_utf8_lossy(v)
+}
+
+/// The same for `Text`.
+pub fn Text.to_json(t: Text) -> str {
+    let v: Vec<u8> = []
+    push_head(t.kind, t.pages, t.notes, mut v)
+    v.push_str(",\"text\":")
+    model.push_quoted(t.text, mut v)
+    v.push('}')
+    std.text.from_utf8_lossy(v)
+}
+
+priv fn push_head(kind: Kind, pages: u64, n: Notes, mut out: Vec<u8>) {
+    out.push_str("{\"kind\":\"${kind.name()}\",\"pages\":$pages,\"scannedPages\":${n.scanned_pages},\"unknownCharacters\":${n.unknown_characters},\"truncated\":${n.truncated},\"leftOut\":${n.left_out}")
 }

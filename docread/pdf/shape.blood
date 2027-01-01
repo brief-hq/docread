@@ -1,0 +1,843 @@
+/// Turns positioned lines into headings, paragraphs, lists and tables.
+namespace docread.pdf
+
+pub struct Read {
+    pub document: docread.model.Document
+    pub warnings: Vec<Warning>
+}
+
+/// Lines of the whole document. Blocks refer to them by index, as a paragraph can run over two pages.
+struct Flow {
+    lines: Vec<Line>
+    /// The page each line is on, from 0.
+    page: Vec<u64>
+    /// Left, bottom, right and top of each page.
+    views: Vec<[f64; 4]>
+    /// Words in the document, to tell a hyphen that splits a word from one that belongs in it.
+    words: Set<str>
+    body: f64
+    /// Most of the body text is bold, so bold says nothing.
+    body_bold: bool
+    leading: f64
+    /// How much bigger than the body text a heading is. Sizes in recognised text are rough.
+    step: f64
+    /// Bookmark titles without numbers, spaces and punctuation, and how deep each one is.
+    titles: Map<str, u64>
+    /// Whether how a line is set is enough to make it a heading.
+    guess: bool
+}
+
+@derive(Copy, Eq)
+enum Guess { Text, Code, Table { at: u64 } }
+
+/// Lines that belong together.
+struct Chunk {
+    guess: Guess
+    lines: Vec<u64>
+}
+
+/// The document as Markdown with the place of every line, and the text a reader would not see.
+pub fn read(data: [u8], limits: Limits) -> Read fails { Error } {
+    let copy: Vec<u8> = []
+    copy.push_bytes(data)
+    let doc = Doc.open(move copy)?
+    let fonts = FontSet.new(move limits.cjk.clone())
+    let pages = doc.pages()?
+    let warnings: Vec<Warning> = []
+    let scanned: u64 = 0
+    let size: u64 = 0
+    let scan: u64 = 0
+    let ops = MAX_OPS
+    let b = docread.model.Builder.new()
+    let sheets: Vec<PageText> = []
+    let flow = Flow { lines: [], page: [], views: [], words: Set.new(), body: 0.0, body_bold: false, leading: 1.2, step: 1.09, titles: Map.new(), guess: limits.guess_headings }
+    for p in pages {
+        let sheet = page_text(mut doc, mut fonts, p, true, mut ops)
+        if sheet.spans.is_empty() && sheet.image { scanned += 1 }
+        size += sheet.bytes.len()
+        spend(mut ops, sheet.spans.len() + sheet.fills.len() * 4)
+        flow.views.push(sheet.crop)
+        b.parts.push(docread.model.Part { name: "", width: sheet.crop[2] - sheet.crop[0], height: sheet.crop[3] - sheet.crop[1] })
+        judge(mut sheet)
+        scan += sheet.scan
+        for r in sheet.rules { if r[3] - r[1] > r[2] - r[0] && sheet.walls.len() < 500 { sheet.walls.push(r) } }
+        set_aside(mut sheet, flow, sheets.len(), mut b)
+        sheets.push(sheet)
+        if size > limits.max_text || ops == 0 {
+            warnings.push(.Truncated)
+            break
+        }
+    }
+    if scan * 2 > size { flow.step = 1.4 }
+    let unknown: u64 = 0
+    for f in fonts.fonts { unknown += f.unknown }
+    if scanned > 0 { warnings.push(.Scanned(scanned)) }
+    if unknown > 0 { warnings.push(.Unknown(unknown)) }
+    let tags: Option<Vec<Node>> = if limits.tags { read_tags(mut doc, pages) } else { .None }
+    if limits.bookmarks {
+        for m in bookmarks(mut doc) {
+            let k = bare(m.title)
+            if k.len() > 2 && !flow.titles.contains(k) { flow.titles.insert(k, m.depth) }
+        }
+    }
+    let told = match tags {
+        .Some(nodes) => use_tags(sheets, nodes, mut flow, mut b),
+        .None => false,
+    }
+    if !told { guess(sheets, mut flow, mut ops, mut b) }
+    Read { document: b.finish(), warnings }
+}
+
+/// Moves text that is out of sight, and what the file calls decoration, out of the page.
+priv fn set_aside(mut sheet: PageText, flow: Flow, page: u64, mut b: docread.model.Builder) {
+    let plain = true
+    for s in sheet.spans { if s.unseen is .Some(_) || s.mark == ARTIFACT { plain = false } }
+    if plain { return }
+    let seen: Vec<Span> = []
+    let i: u64 = 0
+    while i < sheet.spans.len() {
+        let s = sheet.spans[i]
+        let j = i
+        let group: Vec<Span> = []
+        while j < sheet.spans.len() && sheet.spans[j].unseen == s.unseen && (sheet.spans[j].mark == ARTIFACT) == (s.mark == ARTIFACT) {
+            group.push(sheet.spans[j])
+            j += 1
+        }
+        i = j
+        if s.unseen is .None && s.mark != ARTIFACT {
+            seen.append_copy(group)
+            continue
+        }
+        for l in cut_lines(sheet, group, false) {
+            let place = place_of(l, flow.views[page], page)
+            if s.unseen is .Some(why) {
+                b.hidden.push(docread.model.Hidden { why, text: l.text.clone(), place })
+            } else {
+                b.running.push(docread.model.Cell { text: l.text.clone(), place })
+            }
+        }
+    }
+    sheet.spans = move seen
+}
+
+fn place_of(l: Line, view: [f64; 4], page: u64) -> docread.model.Place {
+    let box = line_box(l.turn, l.x0, l.x1, l.y, l.size)
+    docread.model.Place { part: page + 1, x0: box[0] - view[0], y0: view[3] - box[3], x1: box[2] - view[0], y1: view[3] - box[1] }
+}
+
+priv fn around(a: docread.model.Place, b: docread.model.Place) -> docread.model.Place {
+    if a.part != b.part { return a }
+    docread.model.Place { x0: std.f64.min(a.x0, b.x0), y0: std.f64.min(a.y0, b.y0), x1: std.f64.max(a.x1, b.x1), y1: std.f64.max(a.y1, b.y1), ..a }
+}
+
+/// The place around some lines, as far as they are on the first one's page.
+fn place_all(flow: Flow, set: Vec<u64>) -> docread.model.Place {
+    let p = place_of(flow.lines[set[0]], flow.views[flow.page[set[0]]], flow.page[set[0]])
+    for i in set { p = around(p, place_of(flow.lines[i], flow.views[flow.page[i]], flow.page[i])) }
+    p
+}
+
+fn learn_words(mut flow: Flow) {
+    let split = false
+    for l in flow.lines { if l.text.ends_with("-") { split = true } }
+    if !split { return }
+    for l in flow.lines {
+        let text = l.text
+        let from: u64 = 0
+        for i in 0..text.len() + 1 {
+            if i < text.len() && (is_letter(text.byte(i)) || text.byte(i) == '-' || text.byte(i) >= 128) { continue }
+            // The last word of a line may be half of one.
+            if i > from + 3 && i < text.len() { let _ = flow.words.insert(ascii_lower(text[from..i])) }
+            from = i + 1
+        }
+    }
+}
+
+/// The part of `s` after its last character that is not part of a word.
+priv fn last_word(s: str) -> str {
+    let i = s.len()
+    while i > 0 && (is_letter(s.byte(i - 1)) || s.byte(i - 1) == '-' || s.byte(i - 1) >= 128) { i -= 1 }
+    s[i..].clone()
+}
+
+priv fn first_word(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && (is_letter(s.byte(i)) || s.byte(i) == '-' || s.byte(i) >= 128) { i += 1 }
+    s[..i].clone()
+}
+
+priv fn is_cjk(c: u32) -> bool { c >= 0x2E80 && c < 0xA4D0 || c >= 0xF900 && c < 0xFB00 || c >= 0xFF00 && c < 0xFFF0 || c >= 0x20000 && c < 0x32000 }
+
+/// Joins lines into running text, mending words split at a line's end.
+fn join(flow: Flow, set: Vec<u64>) -> (str, Vec<docread.model.Spot>) {
+    let out: Vec<u8> = []
+    let spots: Vec<docread.model.Spot> = []
+    let tail: u32 = 0
+    for k in 0..set.len() {
+        let l = flow.lines[set[k]]
+        let head: u32 = 0
+        for c in l.text.chars() {
+            let u: u32 = c
+            head = u
+            break
+        }
+        if k > 0 {
+            let before = flow.lines[set[k - 1]].text
+            let n = spots.len()
+            if before.len() > 1 && before.ends_with("-") && is_letter(before.byte(before.len() - 2)) && (head >= 'a' && head <= 'z' || head >= 128) && !is_cjk(head) {
+                let a = ascii_lower(last_word(before))
+                let c = ascii_lower(first_word(l.text))
+                let whole = a[..a.len() - 1].clone()
+                let whole = "$whole$c"
+                if flow.words.contains(whole) || !flow.words.contains("$a$c") {
+                    out.truncate(out.len() - 1)
+                    spots[n - 1].to -= 1
+                }
+            } else if !(is_cjk(tail) && is_cjk(head)) {
+                out.push(' ')
+            }
+        }
+        let from = out.len()
+        out.push_str(l.text)
+        spots.push(docread.model.Spot { from, to: out.len(), place: place_of(l, flow.views[flow.page[set[k]]], flow.page[set[k]]) })
+        for c in l.text.chars() {
+            let u: u32 = c
+            tail = u
+        }
+    }
+    (std.text.from_utf8_lossy(out), spots)
+}
+
+/// What a list item starts with: how long the mark is, and its number, or 0 for a bullet.
+struct Marker { len: u64, number: u32 }
+
+fn marker(s: str) -> Option<Marker> {
+    let first: u32 = 0
+    for c in s.chars() {
+        let u: u32 = c
+        first = u
+        break
+    }
+    let len: u64 = if first < 0x80 { 1 } else if first < 0x800 { 2 } else { 3 }
+    let bullet = first == 0x2022 || first == 0x25E6 || first == 0x25AA || first == 0x25AB || first == 0x25A0 || first == 0x25A1 || first == 0x25CF || first == 0x25CB || first == 0x2023 || first == 0x2043 || first == 0x2219 || first == 0x27A2 || first == 0x2756 || first == 0x2713 || first == 0x2714 || first == 0xB7 || first == 0xF0B7 || first == 0xF0A7 || first == 0xF0A8
+    let dash = first == '-' || first == 0x2013 || first == 0x2014 || first == '*' || first == 0x2212
+    if bullet || dash && s.len() > len && s.byte(len) == ' ' {
+        let n = len
+        while n < s.len() && s.byte(n) == ' ' { n += 1 }
+        return .Some(Marker { len: n, number: 0 })
+    }
+    let i: u64 = 0
+    let v: u32 = 0
+    while i < s.len() && i < 3 && is_digit(s.byte(i)) {
+        v = v * 10 + (s.byte(i) - '0').to_u32()
+        i += 1
+    }
+    if i == 0 || v == 0 || i + 1 >= s.len() { return .None }
+    if (s.byte(i) != '.' && s.byte(i) != ')') || s.byte(i + 1) != ' ' { return .None }
+    .Some(Marker { len: i + 2, number: v })
+}
+
+/// "(a)", "b)" or "iv." in front: an item, but one Markdown has no mark for.
+priv fn lettered(s: str) -> bool {
+    let i: u64 = if s.len() > 0 && s.byte(0) == '(' { 1 } else { 0 }
+    let from = i
+    while i < s.len() && i < from + 5 && (is_letter(s.byte(i)) || is_digit(s.byte(i))) { i += 1 }
+    let n = i - from
+    if n == 0 || i + 1 >= s.len() || s.byte(i + 1) != ' ' { return false }
+    if s.byte(i) == ')' { return n == 1 || from == 1 && n <= 4 }
+    false
+}
+
+fn ends_sentence(s: str) -> bool {
+    let last: u32 = 0
+    for c in s.chars() {
+        let u: u32 = c
+        if u != '"' && u != ')' && u != 0x201D && u != 0x2019 { last = u }
+    }
+    last == '.' || last == '!' || last == '?' || last == ':' || last == ';' || last == 0x3002 || last == 0xFF01 || last == 0xFF1F || last == 0x06D4 || last == 0x061F || last == 0x0964
+}
+
+fn starts_low(s: str) -> bool { s.len() > 0 && s.byte(0) >= 'a' && s.byte(0) <= 'z' }
+
+/// Only the letters and digits of a title, in lower case, without its number.
+fn bare(s: str) -> str {
+    let out: Vec<u8> = []
+    let started = false
+    for c in s.chars() {
+        let u: u32 = c
+        if u < 128 {
+            let x = u.to_u8()
+            if is_letter(x) { started = true } else if !is_digit(x) || !started { continue }
+            out.push(if x >= 'A' && x <= 'Z' { x + 32 } else { x })
+        } else if u >= 0xC0 && !(u >= 0x2000 && u < 0x2C00) && !(u >= 0x3000 && u < 0x3040) {
+            started = true
+            push_char(u, mut out)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether line `i` starts a new block after the lines in `cur`.
+fn breaks(flow: Flow, cur: Vec<u64>, i: u64) -> bool {
+    let p = flow.lines[cur[cur.len() - 1]]
+    let l = flow.lines[i]
+    if p.turn != l.turn { return true }
+    let size = std.f64.max(p.size, l.size)
+    let same_page = flow.page[i] == flow.page[cur[cur.len() - 1]]
+    if same_page && (p.y - l.y).abs() < size * 0.3 && l.x0 >= p.x0 { return false }
+    if p.mono != l.mono || (p.size - l.size).abs() > size * 0.08 { return true }
+    if marker(l.text) is .Some(_) || lettered(l.text) { return true }
+    if !flow.titles.is_empty() && (flow.titles.contains(bare(p.text)) || flow.titles.contains(bare(l.text))) { return true }
+    let drop = (p.y - l.y) / size
+    if !same_page || drop <= 0.0 {
+        // The text may go on at the top of the next column or page.
+        return p.mono || p.bold != l.bold || ends_sentence(p.text) || !(starts_low(l.text) || p.text.ends_with("-"))
+    }
+    if drop > std.f64.max(flow.leading, 1.0) * 1.3 + 0.08 { return true }
+    if l.mono { return false }
+    // A bold phrase may start or end anywhere, so a sentence can run on through it.
+    if p.bold != l.bold && (ends_sentence(p.text) || !starts_low(l.text) || drop > flow.leading * 1.15 + 0.05) { return true }
+    if l.x0 > p.x1 || l.x1 < p.x0 { return true }
+    let left: f64 = 1.0e9
+    let right: f64 = -1.0e9
+    for k in cur {
+        if flow.page[k] != flow.page[i] { continue }
+        left = std.f64.min(left, flow.lines[k].x0)
+        right = std.f64.max(right, flow.lines[k].x1)
+    }
+    if !ends_sentence(p.text) { return false }
+    // A first line set in, or a last line that stops short.
+    let first = flow.lines[cur[0]]
+    if l.x0 > std.f64.max(left, p.x0) + size * 0.8 { return true }
+    let wide = std.f64.max(right, l.x1) - std.f64.min(left, l.x0)
+    if p.x1 < std.f64.max(right, l.x1) - wide * 0.15 { return true }
+    // The second line of a hanging item sits further in than its mark, so one that does not is new text.
+    (marker(first.text) is .Some(_)) && cur.len() > 1 && l.x0 < p.x0 - size * 0.5
+}
+
+/// Works the structure out from how the pages look.
+priv fn guess(sheets: Vec<PageText>, mut flow: Flow, mut ops: u64, mut b: docread.model.Builder) {
+    let starts: Vec<u64> = []
+    for p in 0..sheets.len() {
+        starts.push(flow.lines.len())
+        for l in cut_lines(sheets[p], sheets[p].spans, true) {
+            flow.lines.push(l.clone())
+            flow.page.push(p)
+        }
+    }
+    starts.push(flow.lines.len())
+    measure(mut flow)
+    learn_words(mut flow)
+    let free: Vec<bool> = Vec.filled(flow.lines.len(), true)
+    find_running(flow, starts, mut free, mut b)
+    let chunks: Vec<Chunk> = []
+    let grids: Vec<Grid> = []
+    let cur: Vec<u64> = []
+    for p in 0..sheets.len() {
+        let from = starts[p]
+        let to = starts[p + 1]
+        if to == from { continue }
+        let lines: Vec<Line> = []
+        let mine: Vec<bool> = []
+        for i in from..to {
+            lines.push(flow.lines[i].clone())
+            mine.push(free[i])
+        }
+        spend(mut ops, sheets[p].rules.len() * sheets[p].rules.len() / 16)
+        let found = if ops == 0 { [] } else { find_grids(sheets[p], lines, 0, mut mine) }
+        for i in from..to {
+            for g in 0..found.len() {
+                if found[g].first + from != i { continue }
+                if cur.len() > 0 {
+                    chunks.push(chunk_of(flow, cur))
+                    cur.clear()
+                }
+                let cells: Vec<Vec<Vec<u64>>> = []
+                for r in found[g].cells {
+                    let row: Vec<Vec<u64>> = []
+                    for c in r {
+                        let cell: Vec<u64> = []
+                        for x in c { cell.push(x + from) }
+                        row.push(cell)
+                    }
+                    cells.push(row)
+                }
+                chunks.push(Chunk { guess: .Table(grids.len()), lines: [i] })
+                grids.push(Grid { first: i, cells, area: found[g].area })
+            }
+            if !mine[i - from] { continue }
+            if cur.len() > 0 && breaks(flow, cur, i) {
+                chunks.push(chunk_of(flow, cur))
+                cur.clear()
+            }
+            cur.push(i)
+        }
+    }
+    if cur.len() > 0 { chunks.push(chunk_of(flow, cur)) }
+    let heads = find_headings(flow, chunks)
+    let styles = heading_styles(flow, chunks, heads)
+    let levels = style_levels(flow, chunks, heads, styles)
+    write_chunks(flow, chunks, grids, heads, styles, levels, mut b)
+}
+
+priv fn chunk_of(flow: Flow, cur: Vec<u64>) -> Chunk {
+    Chunk { guess: if flow.lines[cur[0]].mono && cur.len() > 1 && !flows_on(flow.lines, cur) { .Code } else { .Text }, lines: cur.clone() }
+}
+
+/// Whether lines read on from one to the next, as prose does and code and tables do not.
+fn flows_on(lines: Vec<Line>, set: Vec<u64>) -> bool {
+    let on: u64 = 0
+    let size: u64 = 0
+    for k in 0..set.len() {
+        size += lines[set[k]].text.len()
+        if k > 0 && starts_low(lines[set[k]].text) && !ends_sentence(lines[set[k - 1]].text) { on += 1 }
+    }
+    set.len() > 1 && size > set.len() * 24 && on * 3 >= set.len() - 1
+}
+
+/// Finds the size and weight most of the text is set in, and its usual leading.
+fn measure(mut flow: Flow) {
+    let count: Map<u64, u64> = Map.new()
+    for l in flow.lines {
+        let k = half_points(l.size)
+        count.insert(k, (count.lookup(k) ?? 0) + l.text.len())
+    }
+    let best: u64 = 0
+    let top: u64 = 0
+    for l in flow.lines {
+        let k = half_points(l.size)
+        let n = count.lookup(k) ?? 0
+        if n > top || n == top && k < best {
+            top = n
+            best = k
+        }
+    }
+    flow.body = best.to_f64() / 2.0
+    let bold: u64 = 0
+    for l in flow.lines { if half_points(l.size) == best && l.bold { bold += l.text.len() } }
+    flow.body_bold = bold * 2 > top
+    flow.leading = usual_leading([flow.lines.clone()])
+}
+
+fn half_points(size: f64) -> u64 { std.f64.min((size * 2.0).round(), 4000.0).to_u64() }
+
+priv fn letters(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        let u: u32 = c
+        if u < 128 && is_letter(u.to_u8()) || u >= 0xC0 && !(u >= 0x2000 && u < 0x2E80) { n += 1 }
+    }
+    n
+}
+
+/// A section number in front, such as "2.", "3.1.4", "IV." or "B.": how deep it goes, or 0.
+priv fn section_depth(s: str) -> u64 {
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && is_digit(s.byte(i)) {
+        let from = i
+        while i < s.len() && is_digit(s.byte(i)) { i += 1 }
+        if i - from > 2 { return 0 }
+        depth += 1
+        if i < s.len() && s.byte(i) == '.' { i += 1 } else { break }
+    }
+    if depth == 0 {
+        while i < s.len() && i < 5 && (s.byte(i) == 'I' || s.byte(i) == 'V' || s.byte(i) == 'X') { i += 1 }
+        if i == 0 && s.len() > 2 && s.byte(0) >= 'A' && s.byte(0) <= 'H' { i = 1 }
+        if i == 0 || i >= s.len() || s.byte(i) != '.' { return 0 }
+        i += 1
+        depth = 1
+    }
+    while i < s.len() && s.byte(i) == ' ' { i += 1 }
+    if i + 1 >= s.len() || s.byte(i - 1) != ' ' { return 0 }
+    let c = s.byte(i)
+    if c >= 'A' && c <= 'Z' || c >= 128 { depth } else { 0 }
+}
+
+/// Whether all the letters are capitals, and there are enough to tell.
+priv fn all_caps(s: str) -> bool {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' { return false }
+        if c >= 'A' && c <= 'Z' { n += 1 }
+    }
+    n >= 4
+}
+
+/// How sure the look of a block makes it a heading.
+@derive(Copy, Eq)
+enum Look {
+    No
+    /// Numbered or in capitals, but set like the text. What is around it decides.
+    Maybe
+    Yes
+}
+
+fn text_of(flow: Flow, set: Vec<u64>) -> str {
+    let out: Vec<u8> = []
+    for i in set {
+        if out.len() > 0 { out.push(' ') }
+        out.push_str(flow.lines[i].text)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn look_of(flow: Flow, c: Chunk) -> Look {
+    if !(c.guess is .Text) || c.lines.len() > 4 { return .No }
+    let l = flow.lines[c.lines[0]]
+    if l.turn != 0 || l.mono { return .No }
+    let size: u64 = 0
+    let real: u64 = 0
+    let bold = true
+    let slant = true
+    let caps = true
+    for i in c.lines {
+        let x = flow.lines[i]
+        size += x.text.len()
+        real += letters(x.text)
+        if !x.bold { bold = false }
+        if !x.slant { slant = false }
+        if !all_caps(x.text) { caps = false }
+        // Addresses, and entries in a table of contents.
+        if x.text.contains("@") || x.text.contains("....") || x.text.contains(". . .") || x.text.contains("http") || x.text.contains("©") || x.text.contains("DOI") || x.text.contains(" | ") || x.text.starts_with("Copyright") { return .No }
+    }
+    if !flow.titles.is_empty() && size < 400 && flow.titles.contains(bare(text_of(flow, c.lines))) { return .Yes }
+    if size > 220 || real < 2 || real * 2 < size && real < 12 { return .No }
+    let last = flow.lines[c.lines[c.lines.len() - 1]].text
+    if last.ends_with(",") || last.ends_with(";") { return .No }
+    let number = section_depth(l.text)
+    if number == 0 && marker(l.text) is .Some(_) { return .No }
+    for w in ["Table ", "Figure ", "Fig. ", "TABLE ", "FIGURE "] { if l.text.starts_with(w) { return .No } }
+    let bigger = l.size > flow.body * flow.step
+    let marked = bold && !flow.body_bold && l.size > flow.body * 0.93
+    if last.ends_with(".") && !(number > 0 && size < 80) && !(bigger && size < 80) { return .No }
+    if bigger || marked && size <= 140 { return .Yes }
+    if size > 120 || l.size < flow.body * 0.85 || last.ends_with(".") { return .No }
+    if number > 0 && (slant || caps || number > 1) || caps && size <= 80 { return .Maybe }
+    if number > 0 && c.lines.len() == 1 && size <= 60 { .Maybe } else { .No }
+}
+
+/// Whether figures stand at the height of a block, which makes it the name of a table row.
+priv fn beside_numbers(flow: Flow, chunks: Vec<Chunk>, i: u64) -> bool {
+    if i + 1 >= chunks.len() { return false }
+    let a = chunks[i].lines[chunks[i].lines.len() - 1]
+    let b = chunks[i + 1].lines[0]
+    let l = flow.lines[a]
+    let n = flow.lines[b]
+    flow.page[a] == flow.page[b] && (l.y - n.y).abs() < l.size * 0.5 && n.x0 > l.x0 && letters(n.text) * 2 < n.text.len()
+}
+
+/// Whether a line that is only bold is the start of the paragraph below: it fills the width and nothing ends it.
+priv fn runs_on(flow: Flow, chunks: Vec<Chunk>, i: u64) -> bool {
+    if i + 1 >= chunks.len() || chunks[i].lines.len() > 1 { return false }
+    let a = chunks[i].lines[0]
+    let b = chunks[i + 1].lines[0]
+    let l = flow.lines[a]
+    let n = flow.lines[b]
+    let drop = (l.y - n.y) / std.f64.max(l.size, 1.0)
+    l.size < flow.body * flow.step && flow.page[a] == flow.page[b] && !ends_sentence(l.text) && !l.text.ends_with(":")
+        && drop > 0.0 && drop < flow.leading * 1.15 && (l.x0 - n.x0).abs() < l.size * 2.5 && l.x1 > n.x1 - l.size * 1.5 && n.text.len() > 30
+}
+
+/// The blocks that look like headings.
+priv fn candidates(flow: Flow, chunks: Vec<Chunk>) -> Vec<bool> {
+    let looks: Vec<Look> = []
+    for c in chunks { looks.push(look_of(flow, c)) }
+    let out: Vec<bool> = []
+    for i in 0..chunks.len() {
+        if looks[i] is .No || beside_numbers(flow, chunks, i) || runs_on(flow, chunks, i) {
+            out.push(false)
+            continue
+        }
+        if looks[i] is .Yes {
+            out.push(true)
+            continue
+        }
+        // Text must follow, and neighbours that look the same make it a list.
+        let good = i + 1 < chunks.len()
+        if good {
+            let next = looks[i + 1]
+            let long: u64 = 0
+            for k in chunks[i + 1].lines { long += flow.lines[k].text.len() }
+            good = next is .Yes || next is .No && long > 60 || next is .Maybe && section_depth(flow.lines[chunks[i + 1].lines[0]].text) > section_depth(flow.lines[chunks[i].lines[0]].text)
+        }
+        out.push(good)
+    }
+    out
+}
+
+/// How long the text under a heading is at least, in bytes.
+priv const UNDER: u64 = 50
+
+/// The blocks that are headings: of the candidates, those that are bookmarked. When guessing, also those that are
+/// numbered or the title, and those in a style that is used again and has text under it. Large type on its own is as
+/// often a slogan, a price or a name.
+fn find_headings(flow: Flow, chunks: Vec<Chunk>) -> Vec<bool> {
+    let out = candidates(flow, chunks)
+    // For each style: how often it is used, and how often with text below.
+    let used: Map<u64, (u64, u64)> = Map.new()
+    for i in 0..chunks.len() {
+        if !out[i] || i > 0 && out[i - 1] && style_of(flow.lines[chunks[i].lines[0]]) == style_of(flow.lines[chunks[i - 1].lines[0]]) { continue }
+        let s = style_of(flow.lines[chunks[i].lines[0]])
+        let (n, good) = used.lookup(s) ?? (0, 0)
+        let has = false
+        let k = i + 1
+        // A smaller heading may come first.
+        while k < chunks.len() && k < i + 4 && out[k] && style_of(flow.lines[chunks[k].lines[0]]) < s { k += 1 }
+        if k < chunks.len() && !out[k] {
+            let size: u64 = 0
+            for x in chunks[k].lines { size += flow.lines[x].text.len() }
+            has = size >= UNDER || !(chunks[k].guess is .Text) || marker(flow.lines[chunks[k].lines[0]].text) is .Some(_)
+        }
+        used.insert(s, (n + 1, good + (if has { 1 } else { 0 })))
+    }
+    let first = true
+    for i in 0..chunks.len() {
+        let text = text_of(flow, chunks[i].lines)
+        if !out[i] {
+            if text.len() >= UNDER { first = false }
+            continue
+        }
+        let l = flow.lines[chunks[i].lines[0]]
+        let (n, good) = used.lookup(style_of(l)) ?? (0, 0)
+        let title = first && flow.page[chunks[i].lines[0]] == 0 && l.size > flow.body * 1.2
+        out[i] = flow.titles.contains(bare(text)) || flow.guess && (title || section_depth(l.text) > 0 || n >= 2 && good * 3 >= n * 2)
+        if title { first = false }
+    }
+    out
+}
+
+/// How a heading is set. Bigger comes first, then bold, then capitals.
+fn style_of(l: Line) -> u64 { half_points(l.size) * 4 + (if l.bold { 2 } else if all_caps(l.text) { 1 } else { 0 }) }
+
+/// The heading styles of the document, from the largest.
+fn heading_styles(flow: Flow, chunks: Vec<Chunk>, heads: Vec<bool>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..chunks.len() {
+        if !heads[i] { continue }
+        let s = style_of(flow.lines[chunks[i].lines[0]])
+        if !out.contains(s) { out.push(s) }
+        if out.len() > 200 { break }
+    }
+    out.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+    out
+}
+
+/// The level of each style: its bookmarks' usual depth, or one below the style before it.
+fn style_levels(flow: Flow, chunks: Vec<Chunk>, heads: Vec<bool>, styles: Vec<u64>) -> Vec<u8> {
+    let votes: Vec<Vec<u64>> = []
+    for _ in styles { votes.push([0, 0, 0, 0, 0, 0]) }
+    if !flow.titles.is_empty() {
+        for i in 0..chunks.len() {
+            if !heads[i] { continue }
+            let s = style_of(flow.lines[chunks[i].lines[0]])
+            if flow.titles.lookup(bare(text_of(flow, chunks[i].lines))) is .Some(d) {
+                for k in 0..styles.len() { if styles[k] == s { votes[k][std.num.min(d, 5)] += 1 } }
+            }
+        }
+    }
+    let out: Vec<u8> = []
+    let last: u64 = 0
+    for v in votes {
+        let level = std.num.min(last + 1, 6)
+        let most: u64 = 0
+        for d in 0..6 {
+            if v[d] > most {
+                most = v[d]
+                level = d + 1
+            }
+        }
+        out.push(level.to_u8())
+        last = level
+    }
+    out
+}
+
+priv fn write_chunks(flow: Flow, chunks: Vec<Chunk>, grids: Vec<Grid>, heads: Vec<bool>, styles: Vec<u64>, levels: Vec<u8>, mut b: docread.model.Builder) {
+    // The left edges of the lists that are open.
+    let edges: Vec<f64> = []
+    for n in 0..chunks.len() {
+        let c = chunks[n]
+        let place = place_all(flow, c.lines)
+        match c.guess {
+            .Table(at) => {
+                write_grid(flow, grids[at], mut b)
+                edges.clear()
+                continue
+            }
+            .Code => {
+                write_code(flow, c.lines, place, mut b)
+                edges.clear()
+                continue
+            }
+            .Text => {}
+        }
+        if heads[n] {
+            let level: u8 = 1
+            let s = style_of(flow.lines[c.lines[0]])
+            for i in 0..styles.len() { if styles[i] == s { level = levels[i] } }
+            let (text, spots) = join(flow, c.lines)
+            b.block(.Heading(level), place, text, spots)
+            edges.clear()
+            continue
+        }
+        let (text, spots) = join(flow, c.lines)
+        let x = flow.lines[c.lines[0]].x0
+        let slack = flow.lines[c.lines[0]].size * 0.6
+        if marker(text) is .Some(m) {
+            while edges.len() > 0 && edges[edges.len() - 1] > x + slack { edges.truncate(edges.len() - 1) }
+            if edges.is_empty() || edges[edges.len() - 1] < x - slack { edges.push(x) }
+            write_item(text, spots, m, std.num.min(edges.len() - 1, 8).to_u8(), place, mut b)
+            continue
+        }
+        edges.clear()
+        b.block(.Paragraph, place, text, spots)
+    }
+}
+
+/// Writes an item without the mark that its text starts with.
+fn write_item(text: str, spots: Vec<docread.model.Spot>, m: Marker, level: u8, place: docread.model.Place, mut b: docread.model.Builder) {
+    let rest: Vec<docread.model.Spot> = []
+    for s in spots {
+        if s.to <= m.len { continue }
+        rest.push(docread.model.Spot { from: std.num.max(s.from, m.len) - m.len, to: s.to - m.len, place: s.place })
+    }
+    b.block(.Item { level, number: m.number }, place, text[m.len..], rest)
+}
+
+fn write_code(flow: Flow, set: Vec<u64>, place: docread.model.Place, mut b: docread.model.Builder) {
+    let left: f64 = 1.0e9
+    for i in set { left = std.f64.min(left, flow.lines[i].x0) }
+    let out: Vec<u8> = []
+    let spots: Vec<docread.model.Spot> = []
+    for k in 0..set.len() {
+        let l = flow.lines[set[k]]
+        if k > 0 {
+            out.push('\n')
+            let p = flow.lines[set[k - 1]]
+            if p.y - l.y > l.size * std.f64.max(flow.leading, 1.0) * 1.6 { out.push('\n') }
+        }
+        push_indent(l, left, mut out)
+        let from = out.len()
+        out.push_str(l.text)
+        spots.push(docread.model.Spot { from, to: out.len(), place: place_of(l, flow.views[flow.page[set[k]]], flow.page[set[k]]) })
+    }
+    b.block(.Code, place, std.text.from_utf8_lossy(out), spots)
+}
+
+priv fn write_grid(flow: Flow, g: Grid, mut b: docread.model.Builder) {
+    let rows: Vec<Vec<docread.model.Cell>> = []
+    for r in 0..g.cells.len() {
+        let row: Vec<docread.model.Cell> = []
+        for c in 0..g.cells[r].len() {
+            let set = g.cells[r][c]
+            if set.is_empty() {
+                row.push(docread.model.Cell { text: "", place: docread.model.Place {} })
+                continue
+            }
+            let (text, _) = join(flow, set)
+            let place = place_all(flow, set)
+            place.row = (r + 1).to_u32()
+            place.col = (c + 1).to_u32()
+            row.push(docread.model.Cell { text, place })
+        }
+        rows.push(row)
+    }
+    let p = flow.page[g.first]
+    let v = flow.views[p]
+    b.table(docread.model.Place { part: p + 1, x0: g.area[0] - v[0], y0: v[3] - g.area[3], x1: g.area[2] - v[0], y1: v[3] - g.area[1] }, rows)
+}
+
+/// "7", "- 7 -", "Page 7 of 9" or "vii".
+priv fn page_number(s: str) -> bool {
+    let low = ascii_lower(s)
+    let digits: u64 = 0
+    let roman: u64 = 0
+    let other: u64 = 0
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        if is_digit(c) { digits += 1 } else if c == 'i' || c == 'v' || c == 'x' { roman += 1 } else if is_letter(c) || c >= 128 { other += 1 }
+    }
+    if low.starts_with("page") && digits > 0 && low.len() <= 20 { return true }
+    other == 0 && low.len() <= 9 && (digits > 0 && digits <= 4 && roman == 0 || digits == 0 && roman > 0 && roman == low.len())
+}
+
+/// Sets headers, footers and page numbers aside: what comes back at the same height on page after page.
+priv fn find_running(flow: Flow, starts: Vec<u64>, mut free: Vec<bool>, mut b: docread.model.Builder) {
+    let count: Map<str, u64> = Map.new()
+    let pages = starts.len() - 1
+    let keys: Vec<(u64, str)> = []
+    for p in 0..pages {
+        let v = flow.views[p]
+        let tall = v[3] - v[1]
+        for i in starts[p]..starts[p + 1] {
+            let l = flow.lines[i]
+            if l.turn != 0 { continue }
+            let from_top = v[3] - l.y
+            if from_top > tall * 0.12 && from_top < tall * 0.88 { continue }
+            let key: Vec<u8> = []
+            key.push_str("${(l.y / 4.0).round().to_i64()} ")
+            for k in 0..l.text.len() {
+                let c = l.text.byte(k)
+                if !is_digit(c) { key.push(c) } else if key[key.len() - 1] != '0' { key.push('0') }
+            }
+            let key = std.text.from_utf8_lossy(key)
+            count.insert(key.clone(), (count.lookup(key) ?? 0) + 1)
+            keys.push((i, key))
+        }
+    }
+    for p in 0..pages { find_edges(flow, p, starts[p], starts[p + 1], mut free, mut b) }
+    for (i, key) in keys {
+        if !free[i] { continue }
+        let l = flow.lines[i]
+        let n = count.lookup(key) ?? 0
+        let p = flow.page[i]
+        let v = flow.views[p]
+        let edge = std.f64.min(v[3] - l.y, l.y - v[1]) < (v[3] - v[1]) * 0.09
+        if n >= 3 || n == 2 && pages <= 3 || edge && page_number(l.text) {
+            free[i] = false
+            b.running.push(docread.model.Cell { text: l.text.clone(), place: place_of(l, v, p) })
+        }
+    }
+}
+
+/// Sets aside short lines at the very top and bottom of a page that stand well clear of the rest.
+priv fn find_edges(flow: Flow, p: u64, from: u64, to: u64, mut free: Vec<bool>, mut b: docread.model.Builder) {
+    let v = flow.views[p]
+    let tall = v[3] - v[1]
+    let set: Vec<u64> = []
+    for i in from..to { if free[i] && flow.lines[i].turn == 0 { set.push(i) } }
+    let rows = rows_of(flow.lines, move set)
+    // A page with little on it has no body to stand clear of.
+    if rows.len() < 12 { return }
+    for bottom in [false, true] {
+        for n in 0..3 {
+            let k = if bottom { rows.len() - 1 - n } else { n }
+            let next = if bottom { k - 1 } else { k + 1 }
+            let l = flow.lines[rows[k][0]]
+            let edge = if bottom { l.y - v[1] } else { v[3] - l.y }
+            if edge > tall * 0.1 { break }
+            let size: u64 = 0
+            let big = false
+            for i in rows[k] {
+                size += flow.lines[i].text.len()
+                if flow.lines[i].size > flow.body * 1.15 { big = true }
+            }
+            let gap = (l.y - flow.lines[rows[next][0]].y).abs() / std.f64.max(l.size, flow.body)
+            if big || size > 130 { break }
+            if gap < 1.9 {
+                // Two lines may make up the header together.
+                if n > 0 { break }
+                let after = if bottom { k - 2 } else { k + 2 }
+                let wide = (flow.lines[rows[next][0]].y - flow.lines[rows[after][0]].y).abs() / std.f64.max(l.size, flow.body)
+                let other = flow.lines[rows[next][0]]
+                if wide < 2.2 || gap > 1.5 || other.size > flow.body * 1.15 || rows[next].len() == 1 && other.text.len() > 130 { break }
+            }
+            for i in rows[k] {
+                free[i] = false
+                b.running.push(docread.model.Cell { text: flow.lines[i].text.clone(), place: place_of(flow.lines[i], v, p) })
+            }
+        }
+    }
+}

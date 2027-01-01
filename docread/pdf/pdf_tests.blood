@@ -1,18 +1,5 @@
 namespace docread.pdf
 
-priv fn hex(s: str) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let b: [u8] = s
-    let i: u64 = 0
-    while i + 1 < b.len() {
-        out.push(nibble(b[i]) * 16 + nibble(b[i + 1]))
-        i += 2
-    }
-    out
-}
-
-priv fn nibble(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
-
 test "AES-128 CBC, NIST SP 800-38A F.2.1" {
     let key = hex("2b7e151628aed2a6abf7158809cf4f3c")
     let iv = hex("000102030405060708090a0b0c0d0e0f")
@@ -31,6 +18,21 @@ test "AES-256 CBC, NIST SP 800-38A F.2.5" {
     let a = Aes.new(key)
     assert std.bytes.eq(a.encrypt(plain, iv), sealed)
     assert std.bytes.eq(a.decrypt(sealed, iv), plain)
+}
+
+priv fn sevens(n: u64) -> Vec<u8> { Vec.filled(n, 7) }
+
+test "SHA-384 and SHA-512, either side of a block" {
+    assert std.bytes.eq(sha2_long("", START_384)[..48], hex("38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"))
+    assert std.bytes.eq(sha2_long("", START_512), hex("cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"))
+    assert std.bytes.eq(sha2_long("abc", START_384)[..48], hex("cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"))
+    assert std.bytes.eq(sha2_long("abc", START_512), hex("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"))
+    assert std.bytes.eq(sha2_long(sevens(111), START_384)[..48], hex("95624d98361c573a150d313368d55715eeff5b322ce2806ba74896384832cdf98a943ef54485da01c3024937767a10d1"))
+    assert std.bytes.eq(sha2_long(sevens(111), START_512), hex("56f694f7f6f83a204d65a428ea0eb51410515b744a809d4149a0d5a84f2e2ba7752b72bbdd94fdfbe4ed060292e11a035b3de5db1cad6e2e8d8a960b2d7193dc"))
+    assert std.bytes.eq(sha2_long(sevens(112), START_384)[..48], hex("9455bfd67ca52e213501068fcffb00eec487047d027ac487517d641072a87f47c268fc513e8e17578c2f4149f1be82d2"))
+    assert std.bytes.eq(sha2_long(sevens(112), START_512), hex("9a575c5b522376d98ccf0a6ae515eddc1a77dc7205fe96c4ba253719ed0e82f59d88262a0f4d72dc812fc58769f8871fea534361bf715287dc45cb38130f299a"))
+    assert std.bytes.eq(sha2_long(sevens(300), START_384)[..48], hex("7c3fad0dc215c0971cc637dd390efc62098848fa4852bc56393d8c00a1157b829122298cf60832b0fa7958663d130096"))
+    assert std.bytes.eq(sha2_long(sevens(300), START_512), hex("4c9cd3c04b069ca6117ed0b0f8d30ea6fe7ac19191c3f78d9960d99c8cfb400f161b2e90aeb240db8ecc899187679e777bb32ed382df6952a5cef4a883e1036f"))
 }
 
 test "RC4, RFC 6229 40-bit key" {

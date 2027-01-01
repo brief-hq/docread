@@ -4,6 +4,83 @@ namespace docread.pdf
 /// The most one stream may expand to, so a small file cannot exhaust memory.
 const MAX_STREAM: u64 = 268_435_456
 
+/// One step of decoding a stream.
+@derive(Copy)
+pub enum Filter {
+    Flate { undo: Predictor }
+    Lzw { early: u64, undo: Predictor }
+    Hex
+    Base85
+    Runs
+    /// Already undone, or nothing to do.
+    Same
+    /// An image codec or something unknown: there is no text in it.
+    Opaque
+}
+
+/// How rows were turned into differences before compression.
+@derive(Copy)
+pub struct Predictor {
+    kind: u64
+    colors: u64
+    bits: u64
+    columns: u64
+}
+
+/// A stream's bytes as stored, kept to be decoded only if they turn out to be needed.
+pub struct Stored {
+    bytes: Vec<u8>
+    filters: Vec<Filter>
+}
+
+pub fn Stored.open(s: Stored) -> Vec<u8> { decode(s.bytes, s.filters) }
+
+/// Undoes `filters` in order.
+pub fn decode(raw: [u8], filters: Vec<Filter>) -> Vec<u8> {
+    if filters.is_empty() { return raw.to_vec() }
+    let cur = apply(raw, filters[0])
+    for i in 1..filters.len() { cur = apply(cur, filters[i]) }
+    cur
+}
+
+priv fn apply(raw: [u8], f: Filter) -> Vec<u8> {
+    match f {
+        .Flate { undo } => unpredict(flate(raw), undo),
+        .Lzw { early, undo } => unpredict(lzw(raw, early), undo),
+        .Hex => ascii_hex(raw),
+        .Base85 => ascii85(raw),
+        .Runs => run_length(raw),
+        .Same => raw.to_vec(),
+        .Opaque => [],
+    }
+}
+
+/// The filter called `name`, with the `i`th parameters if there are so many.
+pub fn filter_named(name: str, parms: Vec<Dict>, i: u64) -> Filter {
+    match name {
+        "FlateDecode" | "Fl" => .Flate { undo: Predictor.of(parms, i) },
+        "LZWDecode" | "LZW" => .Lzw { early: std.num.min(parm(parms, i, "EarlyChange") ?? 1, 1), undo: Predictor.of(parms, i) },
+        "ASCIIHexDecode" | "AHx" => .Hex,
+        "ASCII85Decode" | "A85" => .Base85,
+        "RunLengthDecode" | "RL" => .Runs,
+        "Crypt" => .Same,
+        _ => .Opaque,
+    }
+}
+
+priv fn parm(parms: Vec<Dict>, i: u64, key: str) -> Option<u64> {
+    if i < parms.len() { parms[i].at(key).uint() } else { .None }
+}
+
+priv fn Predictor.of(parms: Vec<Dict>, i: u64) -> Predictor {
+    Predictor {
+        kind: parm(parms, i, "Predictor") ?? 1,
+        colors: std.num.clamp(parm(parms, i, "Colors") ?? 1, 1, 32),
+        bits: std.num.clamp(parm(parms, i, "BitsPerComponent") ?? 8, 1, 16),
+        columns: std.num.clamp(parm(parms, i, "Columns") ?? 1, 1, 1_000_000),
+    }
+}
+
 /// Inflates zlib data. A damaged or truncated stream yields the bytes decoded before the fault.
 pub fn flate(raw: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
@@ -159,12 +236,9 @@ pub fn lzw(raw: [u8], early: u64) -> Vec<u8> {
 }
 
 /// Undoes a PNG (10 and up) or TIFF (2) predictor.
-pub fn unpredict(move data: Vec<u8>, parms: Dict) -> Vec<u8> {
-    let predictor = parms.at("Predictor").uint() ?? 1
+pub fn unpredict(move data: Vec<u8>, p: Predictor) -> Vec<u8> {
+    let Predictor { kind: predictor, colors, bits: bpc, columns } = p
     if predictor < 2 { return data }
-    let colors = std.num.clamp(parms.at("Colors").uint() ?? 1, 1, 32)
-    let bpc = std.num.clamp(parms.at("BitsPerComponent").uint() ?? 8, 1, 16)
-    let columns = std.num.clamp(parms.at("Columns").uint() ?? 1, 1, 1_000_000)
     let bpp = std.num.max((colors * bpc + 7) / 8, 1)
     let row = (colors * bpc * columns + 7) / 8
     if predictor == 2 {
@@ -191,21 +265,15 @@ pub fn unpredict(move data: Vec<u8>, parms: Dict) -> Vec<u8> {
             let x = data[at + i]
             let left: u8 = if i >= bpp { out[base + i - bpp] } else { 0 }
             let up: u8 = if base >= row { out[base + i - row] } else { 0 }
-            let v = if kind == 0 {
-                x
-            } else if kind == 1 {
-                x.wrapping_add(left)
-            } else if kind == 2 {
-                x.wrapping_add(up)
-            } else if kind == 3 {
-                x.wrapping_add(((left.to_u64() + up.to_u64()) / 2).to_u8())
-            } else if kind == 4 {
-                let diag: u8 = if i >= bpp && base >= row { out[base + i - row - bpp] } else { 0 }
-                x.wrapping_add(paeth(left, up, diag))
-            } else {
-                x
+            let diag: u8 = if i >= bpp && base >= row { out[base + i - row - bpp] } else { 0 }
+            let guess = match kind {
+                1 => left,
+                2 => up,
+                3 => ((left.to_u64() + up.to_u64()) / 2).to_u8(),
+                4 => paeth(left, up, diag),
+                _ => 0,
             }
-            out.push(v)
+            out.push(x.wrapping_add(guess))
         }
         at += len
     }

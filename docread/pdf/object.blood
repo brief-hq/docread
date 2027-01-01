@@ -62,10 +62,10 @@ pub fn Dict.has(d: Dict, key: str) -> bool {
 
 /// Whether `key` holds exactly the name `want`.
 pub fn Dict.is_name(d: Dict, key: str, want: str) -> bool {
-    match d.at(key) {
-        .Name(n) => n == want,
-        _ => false,
+    for i in 0..d.keys.len() {
+        if d.keys[i] == key { return d.vals[i] is .Name(n) && n == want }
     }
+    false
 }
 
 pub fn Obj.num(o: Obj) -> Option<f64> {
@@ -86,20 +86,35 @@ pub fn Obj.uint(o: Obj) -> Option<u64> {
 }
 
 /// The dictionary of a dictionary or stream; empty for anything else.
-pub fn Obj.to_dict(o: Obj) -> Dict {
-    match o {
-        .Dict(d) => d.clone(),
-        .Stream { dict, .. } => dict.clone(),
+pub fn Obj.to_dict(move o: Obj) -> Dict {
+    match move o {
+        .Dict(d) => d,
+        .Stream { dict, .. } => dict,
         _ => Dict.new(),
     }
 }
 
-pub fn is_ws(c: u8) -> bool {
-    c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 0 || c == 12
+pub fn is_ws(c: u8) -> bool { KIND[c] == 1 }
+
+pub fn is_delim(c: u8) -> bool { KIND[c] == 2 }
+
+/// Moves past the rest of a word.
+pub fn skip_word(d: [u8], mut at: u64) {
+    let p = at
+    let n = d.len()
+    while p < n && KIND[d[p]] == 0 { p += 1 }
+    at = p
 }
 
-pub fn is_delim(c: u8) -> bool {
-    c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%'
+/// 1 for whitespace, 2 for the characters that end a word without it, and 0 for the rest.
+const KIND: [u8; 256] = kinds()
+
+priv fn kinds() -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    for c in [0u64, 9, 10, 12, 13, 32] { out[c] = 1 }
+    let delims: [u8] = "()<>[]{}/%"
+    for c in delims { out[c] = 2 }
+    out
 }
 
 pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
@@ -149,53 +164,62 @@ pub struct Number {
     pub is_int: bool
 }
 
+/// What each decimal place is worth: 0.1 multiplied by itself, rounding as it goes. Exact powers of ten
+/// would move a few coordinates by the last bit, and with them lines that sit right on a spacing limit.
+const PLACE: [f64; 18] = [
+    0.1, 0.010000000000000002, 0.0010000000000000002, 0.00010000000000000003,
+    1.0000000000000004e-05, 1.0000000000000004e-06, 1.0000000000000005e-07, 1.0000000000000005e-08,
+    1.0000000000000005e-09, 1.0000000000000006e-10, 1.0000000000000006e-11, 1.0000000000000006e-12,
+    1.0000000000000007e-13, 1.0000000000000008e-14, 1.0000000000000009e-15, 1.000000000000001e-16,
+    1.000000000000001e-17, 1.000000000000001e-18,
+]
+
 /// Reads a number. Digits past what an `i64` holds only move the float, so nothing overflows.
+@overflow(wrap)
 pub fn read_number(d: [u8], mut at: u64) -> Option<Number> {
     let n = d.len()
-    let start = at
+    let p = at
     let neg = false
-    while at < n && (d[at] == '+' || d[at] == '-') {
-        if d[at] == '-' { neg = true }
-        at += 1
+    while p < n && (d[p] == '-' || d[p] == '+') {
+        if d[p] == '-' { neg = true }
+        p += 1
     }
-    let int: i64 = 0
-    let value: f64 = 0.0
-    let digits: u64 = 0
-    while at < n && is_digit(d[at]) {
-        let v = (d[at] - '0').to_i64()
-        if digits < 18 { int = int * 10 + v }
-        value = value * 10.0 + v.to_f64()
-        digits += 1
-        at += 1
+    let first = p
+    let m: u64 = 0
+    while p < n && p - first < 18 {
+        let v = d[p] - '0'
+        if v > 9 { break }
+        m = m * 10 + v.to_u64()
+        p += 1
     }
+    let int = m.to_i64()
+    let value = m.to_f64()
     let is_int = true
-    if at < n && d[at] == '.' {
+    while p < n && is_digit(d[p]) {
+        value = value * 10.0 + (d[p] - '0').to_f64()
         is_int = false
-        at += 1
-        let scale: f64 = 1.0
-        while at < n && (is_digit(d[at]) || d[at] == '-') {
-            // "12.-34" is a known producer bug; the digits after the stray sign are dropped.
-            if d[at] == '-' {
-                while at < n && (is_digit(d[at]) || d[at] == '-') { at += 1 }
+        p += 1
+    }
+    if p < n && d[p] == '.' {
+        is_int = false
+        p += 1
+        let place: u64 = 0
+        while p < n {
+            let v = d[p] - '0'
+            if v > 9 {
+                // "12.-34" is a known producer bug; the digits after the stray sign are dropped.
+                if d[p] == '-' { while p < n && (is_digit(d[p]) || d[p] == '-') { p += 1 } }
                 break
             }
-            scale = scale * 0.1
-            value = value + (d[at] - '0').to_f64() * scale
-            digits += 1
-            at += 1
+            if place < 18 { value += v.to_f64() * PLACE[place] }
+            place += 1
+            p += 1
         }
-    }
-    if digits == 0 && is_int {
-        at = start
+    } else if p == first {
         return .None
     }
-    // Too long for `int`: only the float is right.
-    if digits > 18 { is_int = false }
-    if neg {
-        int = 0 - int
-        value = 0.0 - value
-    }
-    .Some(Number { value, int, is_int })
+    at = p
+    .Some(if neg { Number { value: 0.0 - value, int: 0 - int, is_int } } else { Number { value, int, is_int } })
 }
 
 /// Reads an unsigned integer after optional whitespace.
@@ -220,50 +244,52 @@ pub fn read_literal(d: [u8], mut at: u64, mut out: Vec<u8>) {
     while at < n {
         let c = d[at]
         at += 1
-        if c == '(' {
-            depth += 1
-            out.push(c)
-        } else if c == ')' {
-            depth -= 1
-            if depth == 0 { return }
-            out.push(c)
-        } else if c == '\r' {
-            // Any end-of-line marker in a string reads as one line feed.
-            if at < n && d[at] == '\n' { at += 1 }
-            out.push('\n')
-        } else if c == '\\' {
-            if at >= n { return }
-            let e = d[at]
-            at += 1
-            if e == 'n' {
-                out.push('\n')
-            } else if e == 'r' {
-                out.push('\r')
-            } else if e == 't' {
-                out.push('\t')
-            } else if e == 'b' {
-                out.push(8)
-            } else if e == 'f' {
-                out.push(12)
-            } else if e == '\r' {
-                if at < n && d[at] == '\n' { at += 1 }
-            } else if e == '\n' {
-                // A backslash at the end of a line joins it to the next.
-            } else if e >= '0' && e <= '7' {
-                let v: u64 = (e - '0').to_u64()
-                let k: u64 = 1
-                while k < 3 && at < n && d[at] >= '0' && d[at] <= '7' {
-                    v = v * 8 + (d[at] - '0').to_u64()
-                    at += 1
-                    k += 1
-                }
-                out.push((v & 255).to_u8())
-            } else {
-                out.push(e)
+        match c {
+            '(' => {
+                depth += 1
+                out.push(c)
             }
-        } else {
-            out.push(c)
+            ')' => {
+                depth -= 1
+                if depth == 0 { return }
+                out.push(c)
+            }
+            // Any end-of-line marker in a string reads as one line feed.
+            '\r' => {
+                if at < n && d[at] == '\n' { at += 1 }
+                out.push('\n')
+            }
+            '\\' => read_escape(d, mut at, mut out),
+            _ => out.push(c),
         }
+    }
+}
+
+/// What a backslash in a string stands for; `at` is just past it.
+priv fn read_escape(d: [u8], mut at: u64, mut out: Vec<u8>) {
+    let n = d.len()
+    if at >= n { return }
+    let e = d[at]
+    at += 1
+    match e {
+        'n' => out.push('\n'),
+        'r' => out.push('\r'),
+        't' => out.push('\t'),
+        'b' => out.push(8),
+        'f' => out.push(12),
+        // At the end of a line it joins it to the next.
+        '\n' => {}
+        '\r' => if at < n && d[at] == '\n' { at += 1 },
+        x if x >= '0' && x <= '7' => {
+            let v = (e - '0').to_u64()
+            let end = std.num.min(at + 2, n)
+            while at < end && d[at] >= '0' && d[at] <= '7' {
+                v = v * 8 + (d[at] - '0').to_u64()
+                at += 1
+            }
+            out.push((v & 255).to_u8())
+        }
+        _ => out.push(e),
     }
 }
 
@@ -381,7 +407,7 @@ pub fn parse_obj(d: [u8], mut at: u64, depth: u64) -> Obj fails { Error } {
         return .Null
     }
     let start = at
-    while at < n && !is_ws(d[at]) && !is_delim(d[at]) { at += 1 }
+    skip_word(d, mut at)
     if at == start {
         fail Error.Malformed { what: "unexpected delimiter", at }
     }
@@ -431,6 +457,7 @@ pub fn parse_dict_body(d: [u8], mut at: u64, depth: u64) -> Dict fails { Error }
 /// An `n g obj` definition.
 pub struct Indirect {
     pub num: u64
+    pub gen: u64
     pub obj: Obj
 }
 
@@ -447,8 +474,8 @@ pub fn read_indirect(d: [u8], from: u64) -> Indirect fails { Error } {
         if eat(d, mut at, "stream") {
             if at < d.len() && d[at] == '\r' { at += 1 }
             if at < d.len() && d[at] == '\n' { at += 1 }
-            return Indirect { num, obj: .Stream { dict: obj.to_dict(), at, id: (num << 16) | (gen & 0xFFFF) } }
+            return Indirect { num, gen, obj: .Stream { dict: (move obj).to_dict(), at, id: (num << 16) | (gen & 0xFFFF) } }
         }
     }
-    Indirect { num, obj }
+    Indirect { num, gen, obj }
 }

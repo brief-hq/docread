@@ -1,0 +1,16 @@
+namespace docread.model
+
+test "marks, escapes and spots" {
+    let b = Builder.new()
+    b.block(.Heading { level: 2 }, Place { part: 1 }, "A\ntitle", [])
+    b.block(.Paragraph, Place { part: 1 }, "# one\n- two", [Spot { from: 0, to: 5, place: Place { part: 1, y0: 10.0 } }, Spot { from: 6, to: 11, place: Place { part: 1, y0: 20.0 } }])
+    b.block(.Item { level: 0, number: 0 }, Place {}, "x\ny", [])
+    b.block(.Item { level: 1, number: 7 }, Place {}, "z", [])
+    b.table(Place {}, [[Cell { text: "a|b", place: Place { row: 1, col: 1 } }, Cell { text: "", place: Place {} }], [Cell { text: "c\nd", place: Place { row: 2, col: 1 } }]])
+    let d = b.finish()
+    assert d.text == "## A title\n\n\\# one\n\\- two\n\n- x\n  y\n   7. z\n\n| a\\|b | |\n| --- | --- |\n| c d | |\n"
+    assert d.text[d.spots[1].from..d.spots[1].to].clone() == "# one"
+    assert d.text[d.spots[2].from..d.spots[2].to].clone() == "- two"
+    assert d.text[d.spots[6].from..d.spots[6].to].clone() == "c d"
+    assert d.blocks.len() == 5
+}

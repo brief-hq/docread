@@ -1,0 +1,629 @@
+/// Excel workbooks (`.xlsx`, `.xlsm`) as Markdown tables whose cells know their address.
+namespace docread.xlsx
+
+/// How many cells a table may have for each one that holds something, before it is written as lines instead.
+const SPARSE: u64 = 32
+const LAST_COLUMN: u64 = 16_384
+const LAST_ROW: u64 = 1_048_576
+/// Work spent on finding the cells under merged ones. Overlapping merges, which Excel never writes, could ask for more.
+const MAX_MERGE_STEPS: u64 = 50_000_000
+
+@derive(Copy)
+struct Cell {
+    row: u32
+    col: u32
+    from: u64
+    to: u64
+    /// 0 when in view, or one more than the index in `REASONS`.
+    gone: u8
+}
+
+const REASONS: [docread.model.Why; 3] = [.Marked, .Faint, .Invisible]
+const MARKED: u8 = 1
+const FAINT: u8 = 2
+const INVISIBLE: u8 = 3
+
+@derive(Copy)
+struct Area { row0: u32, col0: u32, row1: u32, col1: u32 }
+
+@derive(Copy)
+struct Style { format: u64, faint: bool }
+
+struct Styles {
+    formats: Vec<Format>
+    cells: Vec<Style>
+}
+
+/// Strings that cells refer to by number. String `i` ends at `ends[i]`.
+struct Strings {
+    bytes: std.bytes.Bytes
+    ends: Vec<u64>
+}
+
+struct Sheet {
+    cells: Vec<Cell>
+    text: Vec<u8>
+    hidden_rows: Vec<u32>
+    hidden_cols: Vec<(u32, u32)>
+    merges: Vec<Area>
+    /// A table or conditional format may colour cells, so their own colours don't tell what shows.
+    painted: bool
+}
+
+/// Reads every sheet, in the order of the tabs. Each is a part, a heading and its tables.
+///
+/// Blank rows separate tables, and only the columns in use are written. Cells show what Excel shows, and formulas their
+/// last result. Hidden rows, columns and sheets go to `hidden`. Charts, comments, headers and footers are left out.
+pub fn read(data: [u8], limits: docread.opc.Limits) -> docread.opc.Reading fails { docread.opc.Error } {
+    let p = docread.opc.Package.open(data, limits)?
+    let main = docread.opc.of_kind(p.rels("")?, "officeDocument")
+    if main == "" { main = "xl/workbook.xml" }
+    let .Some(body) = p.part(main)? else { fail .WrongFormat }
+    let book = docread.opc.Tree.parse(move body, limits)?
+    if !book.named(0, "workbook") { fail .WrongFormat }
+    let rels = p.rels(main)?
+    let warnings: Vec<docread.opc.Warning> = []
+    let strings = Strings { bytes: std.bytes.Bytes.new(), ends: [] }
+    if p.part(docread.opc.of_kind(rels, "sharedStrings"))? is .Some(d) {
+        read_strings(d, mut strings) catch { _ => docread.opc.warn(mut warnings, .DamagedPart) }
+    }
+    let styles = Styles { formats: [], cells: [] }
+    if p.part(docread.opc.of_kind(rels, "styles"))? is .Some(d) {
+        styles = read_styles(move d, limits) catch { _ => {
+            docread.opc.warn(mut warnings, .DamagedPart)
+            Styles { formats: [], cells: [] }
+        } }
+    }
+    let props = book.root_child(0, "workbookPr")
+    let from_1904 = props != 0 && book.flag(props, "date1904")
+    let b = docread.model.Builder.new()
+    let list = book.root_child(0, "sheets")
+    let n = if list == 0 { 0 } else { book.first(list) }
+    let room = limits.text_bytes
+    while n != 0 {
+        if book.named(n, "sheet") {
+            let state = book.attr(n, "state")
+            let name = book.attr(n, "name")
+            b.parts.push(docread.model.Part { name: name.clone(), width: 0.0, height: 0.0 })
+            let path = docread.opc.with_id(rels, book.prefixed(n, "id"))
+            let sheet = Sheet { cells: [], text: [], hidden_rows: [], hidden_cols: [], merges: [], painted: false }
+            let found = p.part(path) catch { _ => .None }
+            if found is .Some(d) {
+                let whole = read_sheet(d, strings, styles, from_1904, room, limits.depth, mut sheet) catch { _ => {
+                    docread.opc.warn(mut warnings, .DamagedPart)
+                    true
+                } }
+                if !whole { docread.opc.warn(mut warnings, .Truncated) }
+            } else {
+                docread.opc.warn(mut warnings, .DamagedPart)
+            }
+            room -= std.num.min(room, sheet.text.len())
+            let before = b.parts.len()
+            let gone = state == "hidden" || state == "veryHidden"
+            write_sheet(mut b, mut sheet, name, before, gone)
+            if found is .Some(_) { boxes(mut p, path, before, gone, mut b) catch { _ => docread.opc.warn(mut warnings, .DamagedPart) } }
+        }
+        n = book.next(n)
+    }
+    docread.opc.Reading { document: b.finish(), warnings }
+}
+
+/// Collects the text of the shared strings part. Phonetic guides are left out.
+priv fn read_strings(data: [u8], mut out: Strings) fails { docread.opc.Error } {
+    let s = docread.opc.scan(data)
+    let guide: u64 = 0
+    let text = false
+    let start: u64 = 0
+    while docread.opc.step(mut s)? is .Some(t) {
+        let b = s.buffer()
+        match t.kind {
+            .StartTag => if t.named(b, "t") { text = guide == 0 } else if t.named(b, "rPh") { guide += 1 } else if t.named(b, "si") { start = out.bytes.len() },
+            .EmptyTag => if t.named(b, "si") { out.ends.push(out.bytes.len()) },
+            .EndTag => {
+                if t.named(b, "t") { text = false } else if t.named(b, "rPh") { guide -= std.num.min(guide, 1) } else if t.named(b, "si") {
+                    unescape(mut out.bytes, start)
+                    out.ends.push(out.bytes.len())
+                }
+            }
+            .Text => if text { xml.decode_into(t.content(b), mut out.bytes) },
+            .Cdata => if text { out.bytes.push_bytes(t.content(b)) },
+            _ => {}
+        }
+    }
+}
+
+/// Turns `_x000D_` and the like into the character it stands for, from `start` on. XML can't hold all characters.
+priv fn unescape(mut b: std.bytes.Bytes, start: u64) {
+    let at = std.bytes.find(b, start, b.len(), "_x")
+    if at >= b.len() { return }
+    let old = b.view_range(at, b.len()).to_vec()
+    b.truncate(at)
+    let i: u64 = 0
+    while i < old.len() {
+        if old[i] == '_' && i + 6 < old.len() && old[i + 1] == 'x' && old[i + 6] == '_' {
+            let v: u32 = 0
+            let good = true
+            for c in old[i + 2..i + 6] {
+                let low = c | 32
+                let d: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if low >= 'a' && low <= 'f' { (low - 'a').to_u32() + 10 } else { 16 }
+                if d == 16 { good = false } else { v = v << 4 | d }
+            }
+            if good && (v < 0xD800 || v >= 0xE000) {
+                if v >= 32 || v == 9 || v == 10 { let _ = b.push_scalar(v) }
+                i += 7
+                continue
+            }
+        }
+        b.push_byte(old[i])
+        i += 1
+    }
+}
+
+priv fn read_styles(move data: Vec<u8>, limits: docread.opc.Limits) -> Styles fails { docread.opc.Error } {
+    let t = docread.opc.Tree.parse(move data, limits)?
+    let codes: Map<u64, str> = Map.new()
+    let list = t.root_child(0, "numFmts")
+    let n = if list == 0 { 0 } else { t.first(list) }
+    while n != 0 {
+        if t.int(n, "numFmtId") is .Some(id) { if id >= 0 { codes.insert(id.to_u64(), t.attr(n, "formatCode")) } }
+        n = t.next(n)
+    }
+    let fonts: Vec<Option<u32>> = []
+    list = t.root_child(0, "fonts")
+    n = if list == 0 { 0 } else { t.first(list) }
+    while n != 0 {
+        if t.named(n, "font") {
+            let c = t.child(n, "color")
+            fonts.push(if c == 0 { .Some(0) } else { colour(t, c) })
+        }
+        n = t.next(n)
+    }
+    let fills: Vec<Option<u32>> = []
+    list = t.root_child(0, "fills")
+    n = if list == 0 { 0 } else { t.first(list) }
+    while n != 0 {
+        if t.named(n, "fill") {
+            let p = t.child(n, "patternFill")
+            let kind = if p == 0 { "gradient" } else { t.attr(p, "patternType") }
+            let c = t.child(p, "fgColor")
+            fills.push(if kind == "none" || kind == "" && p != 0 { .Some(0xFFFFFF) } else if kind == "solid" && c != 0 { colour(t, c) } else { .None })
+        }
+        n = t.next(n)
+    }
+    let out = Styles { formats: [], cells: [] }
+    let known: Map<u64, u64> = Map.new()
+    list = t.root_child(0, "cellXfs")
+    n = if list == 0 { 0 } else { t.first(list) }
+    while n != 0 {
+        if t.named(n, "xf") {
+            let id = std.num.max(t.int(n, "numFmtId") ?? 0, 0).to_u64()
+            let at = known.lookup(id) ?? out.formats.len()
+            if at == out.formats.len() {
+                // A file may list the formats that follow the reader's settings, in the form its author saw.
+                let fixed = builtin(id)
+                let listed = codes.lookup(id) ?? fixed
+                let plain = id == 22 || id == 14 && (listed == "mm-dd-yy" || listed.starts_with("m/d/yy") || listed.starts_with("mm/dd/yy"))
+                out.formats.push(Format.parse(if plain { fixed } else { listed }))
+                known.insert(id, at)
+            }
+            let ink = pick(fonts, t.int(n, "fontId"))
+            let paper = pick(fills, t.int(n, "fillId"))
+            let faint = false
+            if ink is .Some(a) { if paper is .Some(b) { faint = docread.opc.near(a, b) } }
+            out.cells.push(Style { format: at, faint })
+        }
+        n = t.next(n)
+    }
+    out
+}
+
+priv fn pick(list: Vec<Option<u32>>, at: Option<i64>) -> Option<u32> {
+    let i = std.num.max(at ?? 0, 0).to_u64()
+    if i < list.len() { list[i] } else { .None }
+}
+
+/// A colour as RGB, when the file states it outright. White is the first theme colour in practice every time.
+priv fn colour(t: docread.opc.Tree, n: u64) -> Option<u32> {
+    if t.attr(n, "tint") != "" { return .None }
+    let rgb = t.attr(n, "rgb")
+    if rgb.len() >= 6 {
+        let v: Option<u64> = try std.num.parse_u64_radix(rgb[rgb.len() - 6..].clone(), 16)
+        return if v is .Some(x) { .Some(x.to_u32()) } else { .None }
+    }
+    if t.attr(n, "theme") == "0" || t.attr(n, "indexed") == "9" || t.attr(n, "indexed") == "1" { return .Some(0xFFFFFF) }
+    .None
+}
+
+/// What a cell's `v` holds.
+@derive(Copy, Eq)
+enum Type { Number, Shared, Text, Inline, Bool, Plain }
+
+/// Reads the cells of one sheet. Returns false when it stopped after `room` bytes of text.
+priv fn read_sheet(data: [u8], strings: Strings, styles: Styles, from_1904: bool, room: u64, depth: u64, mut out: Sheet) -> bool fails { docread.opc.Error } {
+    let s = docread.opc.scan(data)
+    let open: Vec<xml.Token> = []
+    let value = std.bytes.Bytes.new()
+    let row: u64 = 0
+    let col: u64 = 0
+    let style: u64 = 0
+    let kind: Type = .Number
+    let in_cell = false
+    let take = false
+    let guide = false
+    while docread.opc.step(mut s)? is .Some(t) {
+        let b = s.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                let name = t.local(b)
+                let empty = t.kind is .EmptyTag
+                if !empty {
+                    if open.len() >= depth { fail .TooDeep }
+                    open.push(t)
+                }
+                if in_cell {
+                    // Some programs write a value next to an inline string, and extensions have a `v` of their own.
+                    if name == b"v" { take = !empty && !guide && kind != .Inline }
+                    else if name == b"t" { take = !empty && !guide && kind is .Inline }
+                    else if name == b"rPh" || name == b"extLst" { guide = !empty }
+                } else if name == b"c" {
+                    col += 1
+                    style = 0
+                    kind = .Number
+                    let attrs = t.attrs(b)
+                    while attrs.next(b) is .Some(a) {
+                        let v = a.raw_value(b)
+                        let key = a.qualified(b)
+                        if key == b"r" {
+                            let (r, c) = address(v)
+                            if c > 0 { col = c }
+                            if r > 0 { row = r }
+                        } else if key == b"s" {
+                            style = number(v)
+                        } else if key == b"t" {
+                            kind = if v == b"s" { .Shared } else if v == b"str" { .Text } else if v == b"inlineStr" { .Inline } else if v == b"b" { .Bool } else if v == b"n" { .Number } else { .Plain }
+                        }
+                    }
+                    value.clear()
+                    in_cell = !empty
+                } else if name == b"row" {
+                    row += 1
+                    col = 0
+                    if t.attr(b, "r") is .Some(a) { if number(a.raw_value(b)) > 0 { row = number(a.raw_value(b)) } }
+                    let gone = is_zero(t, b, "ht")
+                    if t.attr(b, "hidden") is .Some(a) { gone = gone || a.raw_value(b) == b"1" || a.raw_value(b) == b"true" }
+                    if gone && row <= LAST_ROW { out.hidden_rows.push(row.to_u32()) }
+                } else if name == b"col" {
+                    let gone = is_zero(t, b, "width")
+                    if t.attr(b, "hidden") is .Some(a) { gone = gone || a.raw_value(b) == b"1" || a.raw_value(b) == b"true" }
+                    if gone && out.hidden_cols.len() < LAST_COLUMN {
+                        let lo = if t.attr(b, "min") is .Some(a) { number(a.raw_value(b)) } else { 0 }
+                        let hi = if t.attr(b, "max") is .Some(a) { number(a.raw_value(b)) } else { lo }
+                        if lo > 0 { out.hidden_cols.push((std.num.min(lo, LAST_COLUMN).to_u32(), std.num.min(hi, LAST_COLUMN).to_u32())) }
+                    }
+                } else if name == b"mergeCell" {
+                    if t.attr(b, "ref") is .Some(a) {
+                        let v = a.raw_value(b)
+                        let mid = std.bytes.find_byte(v, 0, v.len, ':')
+                        let (r0, c0) = address(v)
+                        if mid < v.len && c0 > 0 && r0 > 0 {
+                            let (r1, c1) = address(v[mid + 1..])
+                            if r1 >= r0 && c1 >= c0 && r1 <= LAST_ROW && c1 <= LAST_COLUMN {
+                                out.merges.push(Area { row0: r0.to_u32(), col0: c0.to_u32(), row1: r1.to_u32(), col1: c1.to_u32() })
+                            }
+                        }
+                    }
+                } else if name == b"tablePart" || name == b"conditionalFormatting" {
+                    out.painted = true
+                }
+            }
+            .EndTag => {
+                let n = open.len()
+                if n == 0 { fail .BadXml }
+                if open[n - 1].qualified(b) != t.qualified(b) { fail .BadXml }
+                open.truncate(n - 1)
+                let name = t.local(b)
+                if !in_cell { continue }
+                if name == b"v" || name == b"t" { take = false } else if name == b"rPh" || name == b"extLst" { guide = false } else if name == b"c" && !guide {
+                    in_cell = false
+                    guide = false
+                    take = false
+                    if row >= 1 && row <= LAST_ROW && col >= 1 && col <= LAST_COLUMN && value.len() > 0 {
+                        let st = if style < styles.cells.len() { styles.cells[style] } else { Style { format: std.u64.MAX, faint: false } }
+                        add_cell(row.to_u32(), col.to_u32(), kind, mut value, st, strings, styles, from_1904, mut out)
+                        if out.text.len() > room { return false }
+                    }
+                }
+            }
+            .Text => if take { xml.decode_into(t.content(b), mut value) },
+            .Cdata => if take { value.push_bytes(t.content(b)) },
+            _ => {}
+        }
+    }
+    if open.len() > 0 { fail .BadXml }
+    true
+}
+
+priv fn is_zero(t: xml.Token, b: [u8], name: str) -> bool {
+    if t.attr(b, name) is .Some(a) { a.raw_value(b) == b"0" } else { false }
+}
+
+priv fn add_cell(row: u32, col: u32, kind: Type, mut value: std.bytes.Bytes, st: Style, strings: Strings, styles: Styles, from_1904: bool, mut out: Sheet) {
+    let from = out.text.len()
+    let has = st.format < styles.formats.len()
+    let blank = false
+    match kind {
+        .Shared => {
+            let i = number(std.bytes.trim_ascii(value))
+            if i >= strings.ends.len() { return }
+            let text = strings.bytes.view_range(if i == 0 { 0 } else { strings.ends[i - 1] }, strings.ends[i])
+            if has { styles.formats[st.format].own(text, mut out.text) } else { out.text.push_bytes(text) }
+            blank = text.len > 0
+        }
+        .Text | .Inline => {
+            unescape(mut value, 0)
+            if has { styles.formats[st.format].own(value, mut out.text) } else { out.text.push_bytes(value) }
+            blank = true
+        }
+        .Bool => out.text.push_str(if std.bytes.trim_ascii(value) == b"1" || value.view_of() == b"true" { "TRUE" } else { "FALSE" }),
+        .Plain => out.text.push_bytes(value),
+        .Number => {
+            let raw = std.bytes.trim_ascii(value)
+            if has { styles.formats[st.format].number(raw, from_1904, mut out.text) } else if Decimal.parse(raw) is .Some(d) { general(d, mut out.text) } else { out.text.push_bytes(raw) }
+            // Zeros are often left blank on purpose, and say nothing.
+            for c in raw { if c >= '1' && c <= '9' { blank = true } }
+        }
+    }
+    let gone: u8 = if st.faint { FAINT } else { 0 }
+    if std.bytes.trim_ascii(out.text.view_of()[from..]).is_empty() {
+        out.text.truncate(from)
+        if !blank { return }
+        // The format shows nothing, as `;;;` does.
+        let raw: Vec<u8> = []
+        if kind is .Shared {
+            let i = number(std.bytes.trim_ascii(value))
+            raw.push_bytes(strings.bytes.view_range(if i == 0 { 0 } else { strings.ends[i - 1] }, strings.ends[i]))
+        } else {
+            raw.push_bytes(value)
+        }
+        if std.bytes.trim_ascii(raw).is_empty() { return }
+        out.text.push_bytes(raw)
+        gone = INVISIBLE
+    }
+    out.cells.push(Cell { row, col, from, to: out.text.len(), gone })
+}
+
+/// The digits at the start of `v`, or 0. Nothing in a sheet is larger than a billion.
+priv fn number(v: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in v {
+        if c < '0' || c > '9' { return 0 }
+        if n > 1_000_000_000 { return 0 }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+/// `B7` as row 7 and column 2. Stops at anything else.
+priv fn address(v: [u8]) -> (u64, u64) {
+    let row: u64 = 0
+    let col: u64 = 0
+    for c in v {
+        let low = c | 32
+        if low >= 'a' && low <= 'z' && row == 0 && col < 100_000 { col = col * 26 + (low - 'a').to_u64() + 1 }
+        else if c >= '0' && c <= '9' && row < 100_000_000 { row = row * 10 + (c - '0').to_u64() }
+        else if c != '$' { break }
+    }
+    (row, col)
+}
+
+priv fn is_hidden_row(s: Sheet, row: u32) -> bool {
+    let lo: u64 = 0
+    let hi = s.hidden_rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.hidden_rows[mid] < row { lo = mid + 1 } else { hi = mid }
+    }
+    lo < s.hidden_rows.len() && s.hidden_rows[lo] == row
+}
+
+priv fn is_hidden_col(hidden: Vec<bool>, col: u32) -> bool { hidden[col.to_u64()] }
+
+/// Marks the cells under merged ones. Excel shows only the first cell of each area.
+priv fn cover(mut s: Sheet) {
+    if s.merges.is_empty() { return }
+    std.sort.sort_by_key(mut s.merges) { m => m.row0 }
+    let active: Vec<Area> = []
+    let next: u64 = 0
+    let row: u32 = 0
+    let steps: u64 = 0
+    for i in 0..s.cells.len() {
+        let c = s.cells[i]
+        if c.row != row {
+            row = c.row
+            let kept: u64 = 0
+            for j in 0..active.len() {
+                if active[j].row1 >= row {
+                    active[kept] = active[j]
+                    kept += 1
+                }
+            }
+            active.truncate(kept)
+            while next < s.merges.len() && s.merges[next].row0 <= row {
+                if s.merges[next].row1 >= row { active.push(s.merges[next]) }
+                next += 1
+            }
+            steps += active.len()
+        }
+        steps += active.len()
+        if steps > MAX_MERGE_STEPS { return }
+        for a in active {
+            if c.col >= a.col0 && c.col <= a.col1 && !(c.row == a.row0 && c.col == a.col0) { s.cells[i].gone = MARKED }
+        }
+    }
+}
+
+priv fn write_sheet(mut b: docread.model.Builder, mut s: Sheet, name: str, part: u64, all_hidden: bool) {
+    let ordered = true
+    for i in 1..std.num.max(s.cells.len(), 1) {
+        let p = s.cells[i - 1]
+        if p.row > s.cells[i].row || p.row == s.cells[i].row && p.col >= s.cells[i].col { ordered = false }
+    }
+    if !ordered { std.sort.sort_by_key(mut s.cells) { c => c.row.to_u64() << 20 | c.col.to_u64() } }
+    s.hidden_rows.sort()
+    cover(mut s)
+    let columns: Vec<bool> = Vec.filled(LAST_COLUMN + 1, false)
+    for r in s.hidden_cols { for c in r.0..=r.1 { columns[c.to_u64()] = true } }
+    let seen: Vec<Cell> = []
+    let row: u32 = 0
+    let row_hidden = false
+    let hide: Vec<Cell> = []
+    for c in s.cells {
+        if c.row != row {
+            row = c.row
+            row_hidden = is_hidden_row(s, row)
+        }
+        let gone = if c.gone == FAINT && s.painted { 0 } else { c.gone }
+        if all_hidden || row_hidden || columns[c.col.to_u64()] { gone = MARKED }
+        if gone == 0 { seen.push(c) } else { hide.push(Cell { gone, ..c }) }
+    }
+    report(mut b, s, hide, part)
+    if seen.is_empty() { return }
+    b.block(.Heading { level: 1 }, docread.model.Place { part }, name, [])
+    let i: u64 = 0
+    while i < seen.len() {
+        // A table ends at a blank row. Hidden rows don't count as blank.
+        let j = i + 1
+        while j < seen.len() && !blank_row(s, seen[j - 1].row, seen[j].row) { j += 1 }
+        write_band(mut b, s, seen.view_of()[i..j], columns, part)
+        i = j
+    }
+}
+
+priv fn blank_row(s: Sheet, above: u32, below: u32) -> bool {
+    for r in above + 1..std.num.max(below, above + 1) { if !is_hidden_row(s, r) { return true } }
+    false
+}
+
+/// Hidden cells, a run of neighbours at a time, so that the place of the first tells the places of all.
+priv fn report(mut b: docread.model.Builder, s: Sheet, cells: Vec<Cell>, part: u64) {
+    let i: u64 = 0
+    while i < cells.len() {
+        let c = cells[i]
+        let text: Vec<u8> = []
+        let j = i
+        while j < cells.len() && cells[j].row == c.row && cells[j].gone == c.gone && (cells[j].col - c.col).to_u64() == j - i {
+            if j > i { text.push('\t') }
+            text.push_bytes(s.text.view_of()[cells[j].from..cells[j].to])
+            j += 1
+        }
+        b.hidden.push(docread.model.Hidden { why: REASONS[c.gone.to_u64() - 1], text: std.text.from_utf8_lossy(text), place: docread.model.Place { part, row: c.row, col: c.col } })
+        i = j
+    }
+}
+
+/// Writes rows that follow each other: a table, or plain lines for one column or for cells far apart.
+priv fn write_band(mut b: docread.model.Builder, s: Sheet, cells: [Cell], hidden: Vec<bool>, part: u64) {
+    let used: Vec<u32> = []
+    for c in cells { used.push(c.col) }
+    used.sort()
+    let columns: Vec<u32> = []
+    for c in used {
+        let n = columns.len()
+        if n > 0 && columns[n - 1] == c { continue }
+        if n > 0 {
+            // Blank columns in between become one.
+            for x in columns[n - 1] + 1..c {
+                if !hidden[x.to_u64()] {
+                    columns.push(x)
+                    break
+                }
+            }
+        }
+        columns.push(c)
+    }
+    let rows: u64 = 1
+    for i in 1..cells.len { if cells[i].row != cells[i - 1].row { rows += 1 } }
+    let place = docread.model.Place { part, row: cells[0].row, col: columns[0] }
+    if columns.len() == 1 || rows * columns.len() > cells.len * SPARSE + 4096 {
+        let text: Vec<u8> = []
+        let spots: Vec<docread.model.Spot> = []
+        for i in 0..cells.len {
+            if i > 0 { text.push(if cells[i].row == cells[i - 1].row { '\t' } else { '\n' }) }
+            let from = text.len()
+            push_clean(s.text.view_of()[cells[i].from..cells[i].to], mut text, mut b, part, cells[i])
+            spots.push(docread.model.Spot { from, to: text.len(), place: docread.model.Place { part, row: cells[i].row, col: cells[i].col } })
+        }
+        b.block(.Paragraph, place, std.text.from_utf8_lossy(text), spots)
+        return
+    }
+    let table: Vec<Vec<docread.model.Cell>> = []
+    let at: u64 = 0
+    while at < cells.len {
+        let row: Vec<docread.model.Cell> = []
+        let r = cells[at].row
+        for c in columns {
+            let text: Vec<u8> = []
+            let here = docread.model.Place { part, row: r, col: c }
+            if at < cells.len && cells[at].row == r && cells[at].col == c {
+                push_clean(s.text.view_of()[cells[at].from..cells[at].to], mut text, mut b, part, cells[at])
+                at += 1
+                // Two cells with one address: the last one wins in Excel, but nothing should vanish.
+                while at < cells.len && cells[at].row == r && cells[at].col == c {
+                    text.push(' ')
+                    text.push_bytes(s.text.view_of()[cells[at].from..cells[at].to])
+                    at += 1
+                }
+            }
+            row.push(docread.model.Cell { text: std.text.from_utf8_lossy(text), place: here })
+        }
+        table.push(row)
+    }
+    b.table(place, table)
+}
+
+priv fn push_clean(text: [u8], mut out: Vec<u8>, mut b: docread.model.Builder, part: u64, c: Cell) {
+    if std.bytes.find(text, 0, text.len, b"\xF3\xA0") >= text.len {
+        out.push_bytes(text)
+        return
+    }
+    let own = text.to_vec()
+    let said = docread.opc.take_shapeless(mut own)
+    if said != "" { b.hidden.push(docread.model.Hidden { why: .Shapeless, text: said, place: docread.model.Place { part, row: c.row, col: c.col } }) }
+    out.push_bytes(own)
+}
+
+/// Text boxes that float over the sheet.
+priv fn boxes(mut p: docread.opc.Package, path: str, part: u64, gone: bool, mut b: docread.model.Builder) fails { docread.opc.Error } {
+    let drawing = docread.opc.of_kind(p.rels(path)?, "drawing")
+    if drawing == "" { return }
+    let .Some(d) = p.part(drawing)? else { return }
+    let t = docread.opc.Tree.parse(move d, p.limits)?
+    let n = t.first(0)
+    while n != 0 {
+        let from = t.child(n, "from")
+        let place = docread.model.Place {
+            part, row: cell_index(t, t.child(from, "row")), col: cell_index(t, t.child(from, "col")),
+        }
+        for body in t.all(n, "txBody") {
+            let text = std.bytes.Bytes.new()
+            for x in t.all(body, "p") {
+                if text.len() > 0 { text.push_byte('\n') }
+                for r in t.all(x, "t") { t.push_text(r, mut text) }
+            }
+            let own = text.into_str_lossy()
+            if gone {
+                if !own.trim().is_empty() { b.hidden.push(docread.model.Hidden { why: .Marked, text: own, place }) }
+            } else {
+                b.block(.Paragraph, place, own, [])
+            }
+        }
+        n = t.next(n)
+    }
+}
+
+priv fn cell_index(t: docread.opc.Tree, n: u64) -> u32 {
+    if n == 0 { return 0 }
+    let v = std.bytes.Bytes.new()
+    t.push_text(n, mut v)
+    std.num.min(number(std.bytes.trim_ascii(v)) + 1, LAST_ROW).to_u32()
+}

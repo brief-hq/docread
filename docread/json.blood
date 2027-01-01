@@ -1,0 +1,141 @@
+/// A document as JSON, with positions counted the way JavaScript counts them.
+namespace docread.model
+
+/// Turns byte offsets into UTF-16 ones. Offsets must come in rising order, or nearly: going back costs a fresh start.
+struct Counter { at: u64, units: u64 }
+
+priv fn Counter.to(mut c: Counter, text: str, byte: u64) -> u64 {
+    if byte < c.at {
+        c.at = 0
+        c.units = 0
+    }
+    let end = std.num.min(byte, text.len())
+    while c.at < end {
+        let b = text.byte(c.at)
+        // Every character counts once at its first byte, and again if it needs a surrogate pair.
+        if b < 0x80 || b >= 0xC0 { c.units += 1 }
+        if b >= 0xF0 { c.units += 1 }
+        c.at += 1
+    }
+    c.units
+}
+
+const HEX: str = "0123456789abcdef"
+
+pub fn push_quoted(s: str, mut out: Vec<u8>) {
+    out.push('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' {
+            out.push('\\')
+            out.push(b)
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            out.push(HEX.byte((b >> 4).to_u64()))
+            out.push(HEX.byte((b & 15).to_u64()))
+        } else {
+            out.push(b)
+        }
+    }
+    out.push('"')
+}
+
+/// To a tenth of a point.
+priv fn push_number(v: f64, mut out: Vec<u8>) {
+    let t = (std.f64.max(std.f64.min(v, 1.0e9), -1.0e9) * 10.0).round().to_i64()
+    if t < 0 { out.push('-') }
+    let t = t.abs()
+    out.push_str("${t / 10}")
+    if t % 10 != 0 { out.push_str(".${t % 10}") }
+}
+
+/// `[part, row, col]` or `[part, row, col, x0, y0, x1, y1]`.
+priv fn push_place(p: Place, mut out: Vec<u8>) {
+    out.push_str("[${p.part},${p.row},${p.col}")
+    if p.x1 != 0.0 || p.y1 != 0.0 {
+        for v in [p.x0, p.y0, p.x1, p.y1] {
+            out.push(',')
+            push_number(v, mut out)
+        }
+    }
+    out.push(']')
+}
+
+/// Appends the fields of the document to an open JSON object: `"text":..,"blocks":[[kind, level, number, from, to, place]..]`,
+/// `"spots":[[from, to, place]..]`, `"parts"`, `"hidden":[[why, text, place]..]` and `"running":[[text, place]..]`.
+pub fn Document.push_json(d: Document, mut out: Vec<u8>) {
+    out.push_str("\"text\":")
+    push_quoted(d.text, mut out)
+    out.push_str(",\"blocks\":[")
+    let c = Counter { at: 0, units: 0 }
+    for i in 0..d.blocks.len() {
+        let b = d.blocks[i]
+        if i > 0 { out.push(',') }
+        let (name, level, number): (str, u8, u32) = match b.kind {
+            .Paragraph => ("paragraph", 0, 0),
+            .Heading { level } => ("heading", level, 0),
+            .Item { level, number } => ("item", level, number),
+            .Table => ("table", 0, 0),
+            .Code => ("code", 0, 0),
+            .Note => ("note", 0, 0),
+        }
+        let from = c.to(d.text, b.from)
+        let to = c.to(d.text, b.to)
+        out.push_str("[\"$name\",$level,$number,$from,$to,")
+        push_place(b.place, mut out)
+        out.push(']')
+    }
+    out.push_str("],\"spots\":[")
+    let c = Counter { at: 0, units: 0 }
+    for i in 0..d.spots.len() {
+        let s = d.spots[i]
+        if i > 0 { out.push(',') }
+        let from = c.to(d.text, s.from)
+        let to = c.to(d.text, s.to)
+        out.push_str("[$from,$to,")
+        push_place(s.place, mut out)
+        out.push(']')
+    }
+    out.push_str("],\"parts\":[")
+    for i in 0..d.parts.len() {
+        if i > 0 { out.push(',') }
+        out.push('[')
+        push_quoted(d.parts[i].name, mut out)
+        out.push(',')
+        push_number(d.parts[i].width, mut out)
+        out.push(',')
+        push_number(d.parts[i].height, mut out)
+        out.push(']')
+    }
+    out.push_str("],\"hidden\":[")
+    for i in 0..d.hidden.len() {
+        let h = d.hidden[i]
+        if i > 0 { out.push(',') }
+        let why = match h.why {
+            .Faint => "faint",
+            .Tiny => "tiny",
+            .OffPage => "off-page",
+            .Invisible => "invisible",
+            .Covered => "covered",
+            .Marked => "marked",
+            .Shapeless => "shapeless",
+        }
+        out.push_str("[\"$why\",")
+        push_quoted(h.text, mut out)
+        out.push(',')
+        push_place(h.place, mut out)
+        out.push(']')
+    }
+    out.push_str("],\"running\":[")
+    for i in 0..d.running.len() {
+        if i > 0 { out.push(',') }
+        out.push('[')
+        push_quoted(d.running[i].text, mut out)
+        out.push(',')
+        push_place(d.running[i].place, mut out)
+        out.push(']')
+    }
+    out.push(']')
+}

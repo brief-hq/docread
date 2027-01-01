@@ -1,0 +1,250 @@
+/// A document as Markdown, with the place each piece of it came from.
+namespace docread.model
+
+@derive(Copy, Eq)
+pub enum BlockKind {
+    Paragraph
+    /// `level` runs from 1 to 6.
+    Heading { level: u8 }
+    /// `level` is 0 for the outermost list. `number` is 0 for a bullet.
+    Item { level: u8, number: u32 }
+    Table
+    Code
+    /// A footnote, an endnote or a speaker note.
+    Note
+}
+
+/// Where something is in the file. Whatever the format does not have is 0.
+@derive(Copy)
+pub struct Place {
+    /// The page, slide or sheet, counted from 1.
+    pub part: u64 = 0
+    /// The table or sheet cell, counted from 1.
+    pub row: u32 = 0
+    pub col: u32 = 0
+    /// A box in points, measured from the top left corner of the page as it is shown.
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub x1: f64 = 0.0
+    pub y1: f64 = 0.0
+}
+
+/// Bytes `from..to` of the text come from `place`. In a PDF that is one line, in a table one cell.
+@derive(Copy)
+pub struct Spot {
+    pub from: u64
+    pub to: u64
+    pub place: Place
+}
+
+/// `from..to` is the block's own text, without the Markdown mark in front of it.
+@derive(Copy)
+pub struct Block {
+    pub kind: BlockKind
+    pub from: u64
+    pub to: u64
+    pub place: Place
+}
+
+/// Why a person reading the document would not see the text.
+@derive(Copy, Eq)
+pub enum Why {
+    /// The same colour as what is behind it, or nearly.
+    Faint
+    Tiny
+    /// Outside the visible page.
+    OffPage
+    /// Drawn with no ink, and not the text layer of a scan.
+    Invisible
+    /// Something opaque was drawn over it, as in a redaction that only looks like one.
+    Covered
+    /// The file marks it as hidden: hidden text, rows, columns, slides or sheets.
+    Marked
+    /// Characters that have no shape, such as Unicode tags, which can spell out a message.
+    Shapeless
+}
+
+/// Text that is in the file but not in view. It is never part of `Document.text`.
+pub struct Hidden {
+    pub why: Why
+    pub text: str
+    pub place: Place
+}
+
+/// A page, slide or sheet. `width` and `height` are in points, or 0.
+pub struct Part {
+    pub name: str
+    pub width: f64
+    pub height: f64
+}
+
+pub struct Document {
+    /// Markdown.
+    pub text: str
+    pub blocks: Vec<Block>
+    /// In text order.
+    pub spots: Vec<Spot>
+    pub parts: Vec<Part>
+    pub hidden: Vec<Hidden>
+    /// Page headers, footers and page numbers, which are in view but would interrupt `text`.
+    pub running: Vec<Cell>
+}
+
+/// A piece of text and where it is. As a table cell, its line breaks become spaces.
+pub struct Cell {
+    pub text: str
+    pub place: Place
+}
+
+/// Collects blocks in reading order and writes the Markdown.
+pub struct Builder {
+    out: Vec<u8>
+    blocks: Vec<Block>
+    spots: Vec<Spot>
+    pub parts: Vec<Part>
+    pub hidden: Vec<Hidden>
+    pub running: Vec<Cell>
+}
+
+pub fn Builder.new() -> Builder { Builder { out: [], blocks: [], spots: [], parts: [], hidden: [], running: [] } }
+
+/// Bytes of Markdown so far.
+pub fn Builder.size(b: Builder) -> u64 { b.out.len() }
+
+/// Adds a block. `spots` are offsets into `text`, in order. Without any, the whole text is one spot at `place`.
+pub fn Builder.block(mut b: Builder, kind: BlockKind, place: Place, text: str, spots: Vec<Spot>) {
+    if text.trim().is_empty() { return }
+    b.gap(kind)
+    let indent: u64 = 0
+    match kind {
+        .Heading { level } => {
+            for _ in 0..level { b.out.push('#') }
+            b.out.push(' ')
+        }
+        .Item { level, number } => {
+            for _ in 0..level { b.out.push_str("   ") }
+            if number == 0 { b.out.push_str("- ") } else { b.out.push_str("${number}. ") }
+            indent = level.to_u64() * 3 + (if number == 0 { 2 } else { 3 })
+        }
+        .Code => b.out.push_str("```\n"),
+        _ => {}
+    }
+    let from = b.out.len()
+    let d = std.bytes.of_str(text)
+    let next: u64 = 0
+    let first = b.spots.len()
+    let start = true
+    for i in 0..d.len() {
+        if start && !(kind is .Code) {
+            if is_item(kind) && i > 0 { for _ in 0..indent { b.out.push(' ') } }
+            if needs_escape(d, i, kind) { b.out.push('\\') }
+            start = false
+        }
+        while next < spots.len() && spots[next].from <= i {
+            b.spots.push(Spot { from: b.out.len(), ..spots[next] })
+            next += 1
+        }
+        // A heading is one line.
+        let c = if d[i] == '\n' && kind is .Heading(_) { 32u8 } else { d[i] }
+        b.out.push(c)
+        if c == '\n' { start = true }
+        // Spots do not overlap, so only the last one can end here.
+        let n = b.spots.len()
+        if n > first && spots[next - 1].to == i + 1 { b.spots[n - 1].to = b.out.len() }
+    }
+    let to = b.out.len()
+    if spots.is_empty() { b.spots.push(Spot { from, to, place }) }
+    b.blocks.push(Block { kind, from, to, place })
+    if kind is .Code {
+        if b.out[to - 1] != '\n' { b.out.push('\n') }
+        b.out.push_str("```")
+    }
+}
+
+/// Tables with more cells than this, counting the empty ones at the end of short rows, leave those out.
+const MAX_CELLS: u64 = 1_000_000
+
+/// Adds a table. The first row becomes the Markdown header row.
+pub fn Builder.table(mut b: Builder, place: Place, rows: Vec<Vec<Cell>>) {
+    let columns: u64 = 0
+    for r in rows { columns = std.num.max(columns, r.len()) }
+    if columns == 0 { return }
+    // Rows may end early in Markdown, which one absurdly wide row among very many depends on.
+    let fill = columns * rows.len() <= MAX_CELLS
+    b.gap(.Table)
+    let from = b.out.len()
+    for r in 0..rows.len() {
+        if r > 0 { b.out.push('\n') }
+        b.out.push('|')
+        for c in 0..(if fill || r == 0 { columns } else { rows[r].len() }) {
+            b.out.push(' ')
+            if c < rows[r].len() {
+                let at = b.out.len()
+                for x in std.bytes.of_str(rows[r][c].text.trim()) {
+                    if x == '|' { b.out.push('\\') }
+                    b.out.push(if x == '\n' || x == '\t' || x == '\r' { 32u8 } else { x })
+                }
+                if b.out.len() > at {
+                    b.spots.push(Spot { from: at, to: b.out.len(), place: rows[r][c].place })
+                    b.out.push(' ')
+                }
+            }
+            b.out.push('|')
+        }
+        if r == 0 {
+            b.out.push_str("\n|")
+            for _ in 0..columns { b.out.push_str(" --- |") }
+        }
+    }
+    b.blocks.push(Block { kind: .Table, from, to: b.out.len(), place })
+}
+
+priv fn is_item(k: BlockKind) -> bool {
+    match k {
+        .Item { level, number } => true,
+        _ => false,
+    }
+}
+
+/// The separator before a block: items of one list follow each other directly.
+priv fn Builder.gap(mut b: Builder, kind: BlockKind) {
+    let n = b.blocks.len()
+    if n == 0 { return }
+    b.out.push('\n')
+    if !(is_item(kind) && is_item(b.blocks[n - 1].kind)) { b.out.push('\n') }
+}
+
+/// Text that would read as a Markdown mark at the start of a line.
+priv fn needs_escape(d: [u8], i: u64, kind: BlockKind) -> bool {
+    let c = d[i]
+    let after = if i + 1 < d.len() { d[i + 1] } else { 32u8 }
+    if c == '#' {
+        let j = i
+        while j < d.len() && d[j] == '#' { j += 1 }
+        return j - i <= 6 && (j == d.len() || d[j] == ' ')
+    }
+    if c == '>' || c == '|' { return true }
+    if c == '-' || c == '+' || c == '*' { return after == ' ' }
+    c == '`' && i + 2 < d.len() && d[i + 1] == '`' && d[i + 2] == '`'
+}
+
+pub fn Builder.finish(move b: Builder) -> Document {
+    if b.out.len() > 0 { b.out.push('\n') }
+    Document { text: std.text.from_utf8_lossy(b.out), blocks: b.blocks, spots: b.spots, parts: b.parts, hidden: b.hidden, running: b.running }
+}
+
+/// The text without Markdown: a line for each piece with a place, tabs between the cells of a row, and a form feed
+/// between parts.
+pub fn Document.plain(d: Document) -> str {
+    let out: Vec<u8> = []
+    let last = Place {}
+    for s in d.spots {
+        if out.len() > 0 {
+            let p = s.place
+            if p.part != last.part { out.push_str("\n\x0c") } else if p.row != 0 && p.row == last.row && p.col > last.col { out.push('\t') } else { out.push('\n') }
+        }
+        last = s.place
+        out.push_str(d.text[s.from..s.to])
+    }
+    std.text.from_utf8_lossy(out)
+}

@@ -1,0 +1,309 @@
+/// Writes a document from the structure its file declares.
+namespace docread.pdf
+
+struct Told {
+    sheets: Vec<PageText>
+    nodes: Vec<Node>
+    /// The spans of each marked piece, by page and number.
+    lists: Vec<Vec<u64>>
+    marks: Map<u64, u64>
+    /// The level of each text that looks like a heading, as many files tag only some of theirs.
+    looks: Map<str, u8>
+}
+
+/// What a reader without tags would take for headings.
+priv fn likely(flow: Flow) -> Map<str, u8> {
+    let chunks: Vec<Chunk> = []
+    let cur: Vec<u64> = []
+    for i in 0..flow.lines.len() {
+        if cur.len() > 0 && breaks(flow, cur, i) {
+            chunks.push(Chunk { guess: .Text, lines: cur.clone() })
+            cur.clear()
+        }
+        cur.push(i)
+    }
+    let heads = find_headings(flow, chunks)
+    let styles = heading_styles(flow, chunks, heads)
+    let levels = style_levels(flow, chunks, heads, styles)
+    let out: Map<str, u8> = Map.new()
+    for i in 0..chunks.len() {
+        if !heads[i] { continue }
+        let s = style_of(flow.lines[chunks[i].lines[0]])
+        for k in 0..styles.len() { if styles[k] == s { out.insert(bare(text_of(flow, chunks[i].lines)), levels[k]) } }
+    }
+    out
+}
+
+priv fn Told.spans(t: Told, key: u64) -> Vec<u64> {
+    match t.marks.lookup(key) {
+        .Some(at) => t.lists[at].clone(),
+        .None => [],
+    }
+}
+
+priv fn mark_key(page: u64, id: u32) -> u64 { page << 32 | id.to_u64() }
+
+/// Writes the blocks and returns true, or writes nothing if the tags leave out text or make no sense.
+fn use_tags(sheets: Vec<PageText>, nodes: Vec<Node>, mut flow: Flow, mut b: docread.model.Builder) -> bool {
+    let t = Told { sheets: sheets.clone(), nodes: nodes.clone(), lists: [], marks: Map.new(), looks: Map.new() }
+    let all: u64 = 0
+    for p in 0..sheets.len() {
+        for i in 0..sheets[p].spans.len() {
+            let s = sheets[p].spans[i]
+            all += s.to - s.from
+            if s.mark == UNMARKED { continue }
+            let k = mark_key(p, s.mark)
+            match t.marks.lookup(k) {
+                .Some(at) => t.lists[at].push(i),
+                .None => {
+                    t.marks.insert(k, t.lists.len())
+                    t.lists.push([i])
+                }
+            }
+        }
+    }
+    let covered: u64 = 0
+    let headings: u64 = 0
+    let used: Set<u64> = Set.new()
+    for n in nodes {
+        for k in n.kids {
+            if k is .Mark { page, id } {
+                if !used.insert(mark_key(page, id)) { continue }
+                let size: u64 = 0
+                for i in t.spans(mark_key(page, id)) { size += sheets[page].spans[i].to - sheets[page].spans[i].from }
+                covered += size
+                if n.role is .Heading(_) { headings += size }
+            }
+        }
+    }
+    if all == 0 || covered * 10 < all * 9 || headings * 3 > all { return false }
+    for p in 0..sheets.len() {
+        for l in cut_lines(sheets[p], sheets[p].spans, false) {
+            flow.lines.push(l.clone())
+            flow.page.push(p)
+        }
+    }
+    measure(mut flow)
+    learn_words(mut flow)
+    t.looks = likely(flow)
+    flow.lines.clear()
+    flow.page.clear()
+    tell(t, 0, 0, 0, mut flow, mut b)
+    // What no tag mentions still belongs in the text.
+    for p in 0..sheets.len() {
+        let rest: Vec<Span> = []
+        for s in sheets[p].spans { if s.mark == UNMARKED || !used.contains(mark_key(p, s.mark)) { rest.push(s) } }
+        if rest.is_empty() { continue }
+        let set = add_lines(t, p, rest, mut flow)
+        write_loose(flow, set, mut b)
+    }
+    true
+}
+
+priv fn add_lines(t: Told, page: u64, spans: Vec<Span>, mut flow: Flow) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for l in cut_lines(t.sheets[page], spans, false) {
+        out.push(flow.lines.len())
+        flow.lines.push(l.clone())
+        flow.page.push(page)
+    }
+    out
+}
+
+/// Writes lines that no block claims, as paragraphs.
+priv fn write_loose(flow: Flow, set: Vec<u64>, mut b: docread.model.Builder) {
+    let cur: Vec<u64> = []
+    for i in set {
+        if cur.len() > 0 && breaks(flow, cur, i) {
+            write_plain(flow, cur, mut b)
+            cur.clear()
+        }
+        cur.push(i)
+    }
+    write_plain(flow, cur, mut b)
+}
+
+priv fn write_plain(flow: Flow, set: Vec<u64>, mut b: docread.model.Builder) {
+    if set.is_empty() { return }
+    let (text, spots) = join(flow, set)
+    b.block(.Paragraph, place_all(flow, set), text, spots)
+}
+
+priv fn is_block(r: Role) -> bool { !(r is .Inline || r is .Label) }
+
+/// The marks under a node, in order, leaving out nested blocks.
+priv fn gather(t: Told, at: u64, mut out: Vec<(u64, u32)>, depth: u64) {
+    if depth > 60 { return }
+    for k in t.nodes[at].kids {
+        match k {
+            .Mark { page, id } => out.push((page, id)),
+            .Node(n) => if !is_block(t.nodes[n].role) { gather(t, n, mut out, depth + 1) },
+        }
+    }
+}
+
+priv fn lines_of(t: Told, marks: Vec<(u64, u32)>, mut flow: Flow) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < marks.len() {
+        let page = marks[i].0
+        let spans: Vec<Span> = []
+        while i < marks.len() && marks[i].0 == page {
+            if page < t.sheets.len() {
+                for s in t.spans(mark_key(page, marks[i].1)) { spans.push(t.sheets[page].spans[s]) }
+            }
+            i += 1
+        }
+        if spans.len() > 0 { out.append_copy(add_lines(t, page, spans, mut flow)) }
+    }
+    out
+}
+
+/// Everything under a node as lines, blocks included: for a table cell.
+priv fn all_marks(t: Told, at: u64, mut out: Vec<(u64, u32)>, depth: u64) {
+    if depth > 60 { return }
+    for k in t.nodes[at].kids {
+        match k {
+            .Mark { page, id } => out.push((page, id)),
+            .Node(n) => all_marks(t, n, mut out, depth + 1),
+        }
+    }
+}
+
+priv fn tell(t: Told, at: u64, level: u8, depth: u64, mut flow: Flow, mut b: docread.model.Builder) {
+    if depth > 60 { return }
+    let role = t.nodes[at].role
+    if role is .Table {
+        tell_table(t, at, mut flow, mut b)
+        return
+    }
+    if role is .Item {
+        tell_item(t, at, level, depth, mut flow, mut b)
+        return
+    }
+    if !(role is .Group || role is .List || role is .Row || role is .Cell) {
+        let marks: Vec<(u64, u32)> = []
+        gather(t, at, mut marks, 0)
+        let set = lines_of(t, marks, mut flow)
+        if set.len() > 0 {
+            let place = place_all(flow, set)
+            if role is .Code && set.len() > 1 && !flows_on(flow.lines, set) {
+                write_code(flow, set, place, mut b)
+            } else {
+                let (text, spots) = join(flow, set)
+                let kind: docread.model.BlockKind = match role {
+                    // Whole sentences tagged as headings were only meant to look like one.
+                    .Heading(n) => if text.len() > 250 || text.len() > 120 && text.ends_with(".") { .Paragraph } else { .Heading(if n == 0 { std.num.clamp(depth, 1, 6).to_u8() } else { n }) },
+                    .Note => .Note,
+                    _ => if text.len() < 400 && t.looks.contains(bare(text)) { .Heading(t.looks.lookup(bare(text)) ?? 1) } else { .Paragraph },
+                }
+                b.block(kind, place, text, spots)
+            }
+        }
+        for k in t.nodes[at].kids { if k is .Node(n) { if is_block(t.nodes[n].role) { tell(t, n, level, depth + 1, mut flow, mut b) } } }
+        return
+    }
+    // A group can hold text directly, between its blocks.
+    let loose: Vec<(u64, u32)> = []
+    for k in t.nodes[at].kids {
+        match k {
+            .Mark { page, id } => loose.push((page, id)),
+            .Node(n) => {
+                if !is_block(t.nodes[n].role) {
+                    gather(t, n, mut loose, 0)
+                } else {
+                    write_loose(flow, lines_of(t, loose, mut flow), mut b)
+                    loose.clear()
+                    tell(t, n, level, depth + 1, mut flow, mut b)
+                }
+            }
+        }
+    }
+    write_loose(flow, lines_of(t, loose, mut flow), mut b)
+}
+
+priv fn tell_item(t: Told, at: u64, level: u8, depth: u64, mut flow: Flow, mut b: docread.model.Builder) {
+    let marks: Vec<(u64, u32)> = []
+    let inner: Vec<u64> = []
+    item_marks(t, at, mut marks, mut inner, 0)
+    let set = lines_of(t, marks, mut flow)
+    if set.len() > 0 {
+        let (text, spots) = join(flow, set)
+        let m = marker(text) ?? Marker { len: 0, number: 0 }
+        write_item(text, spots, m, level, place_all(flow, set), mut b)
+    }
+    for n in inner { tell(t, n, std.num.min(level + 1, 8), depth + 1, mut flow, mut b) }
+}
+
+/// The text of an item, and the lists and tables inside it.
+priv fn item_marks(t: Told, at: u64, mut out: Vec<(u64, u32)>, mut inner: Vec<u64>, depth: u64) {
+    if depth > 60 { return }
+    for k in t.nodes[at].kids {
+        match k {
+            .Mark { page, id } => out.push((page, id)),
+            .Node(n) => {
+                let r = t.nodes[n].role
+                if r is .List || r is .Table || r is .Item { inner.push(n) } else { item_marks(t, n, mut out, mut inner, depth + 1) }
+            }
+        }
+    }
+}
+
+priv fn find_rows(t: Told, at: u64, mut out: Vec<u64>, depth: u64) {
+    if depth > 60 { return }
+    for k in t.nodes[at].kids {
+        if k is .Node(n) { if t.nodes[n].role is .Row { out.push(n) } else { find_rows(t, n, mut out, depth + 1) } }
+    }
+}
+
+priv fn tell_table(t: Told, at: u64, mut flow: Flow, mut b: docread.model.Builder) {
+    let rows: Vec<u64> = []
+    find_rows(t, at, mut rows, 0)
+    let out: Vec<Vec<docread.model.Cell>> = []
+    let most: u64 = 0
+    let filled: u64 = 0
+    // Rows still to go in each column for cells that span several.
+    let held: Vec<u64> = []
+    let all: Vec<u64> = []
+    for r in 0..rows.len() {
+        let row: Vec<docread.model.Cell> = []
+        for k in t.nodes[rows[r]].kids {
+            let .Node(n) = k else { continue }
+            while row.len() < held.len() && held[row.len()] > 0 {
+                held[row.len()] -= 1
+                row.push(docread.model.Cell { text: "", place: docread.model.Place {} })
+            }
+            let marks: Vec<(u64, u32)> = []
+            all_marks(t, n, mut marks, 0)
+            let set = lines_of(t, marks, mut flow)
+            let col = row.len()
+            if set.is_empty() {
+                row.push(docread.model.Cell { text: "", place: docread.model.Place {} })
+            } else {
+                let (text, _) = join(flow, set)
+                let place = place_all(flow, set)
+                place.row = (r + 1).to_u32()
+                place.col = (col + 1).to_u32()
+                all.append_copy(set)
+                filled += 1
+                row.push(docread.model.Cell { text, place })
+            }
+            let wide = std.num.min(t.nodes[n].cols, 200)
+            for _ in 1..std.num.max(wide, 1) { row.push(docread.model.Cell { text: "", place: docread.model.Place {} }) }
+            if t.nodes[n].rows > 1 {
+                while held.len() < col + wide { held.push(0) }
+                for c in col..col + wide { held[c] = t.nodes[n].rows - 1 }
+            }
+            if row.len() > 1000 { break }
+        }
+        most = std.num.max(most, row.len())
+        out.push(row)
+    }
+    if all.is_empty() { return }
+    if most < 2 || out.len() < 2 && filled < 2 {
+        // A frame around text, not a table.
+        write_loose(flow, all, mut b)
+        return
+    }
+    b.table(place_all(flow, all), out)
+}

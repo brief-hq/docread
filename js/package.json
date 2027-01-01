@@ -1,1 +1,27 @@
-{ "name": "docread", "version": "0.1.0", "private": true, "type": "module", "exports": { ".": "./index.mjs", "./docread.wasm": "./docread.wasm", "./docread-cjk.wasm": "./docread-cjk.wasm" }, "license": "MIT" }
+{
+  "name": "docread",
+  "version": "0.2.0",
+  "private": true,
+  "description": "PDF, Word, PowerPoint and Excel files as Markdown, with the place of every line and the text a reader would not see. Alpha.",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.mts",
+      "default": "./index.mjs"
+    },
+    "./docread.wasm": "./docread.wasm",
+    "./docread-cjk.wasm": "./docread-cjk.wasm"
+  },
+  "types": "./index.d.mts",
+  "files": [
+    "index.mjs",
+    "index.d.mts",
+    "docread.wasm",
+    "docread-cjk.wasm"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": "github:brief-hq/docread",
+  "license": "MIT"
+}

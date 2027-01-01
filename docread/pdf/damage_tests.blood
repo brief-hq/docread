@@ -1,0 +1,284 @@
+/// Damaged and hostile files, and how much work reading takes. Work is counted in the compiler's own steps and in
+/// allocations, never in time, so these tests pass or fail the same way on every machine.
+namespace docread.pdf
+
+// How much work. When a change makes reading cheaper, lower the numbers to match.
+
+/// A report of `pages` pages, each with forty lines in two fonts.
+priv fn report(pages: u64) -> Maker {
+    let m = Maker.new()
+    let plain = m.add("<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding<</Differences[39/quotesingle 96/grave]>>>>")
+    let map = m.stream("", "1 begincodespacerange <0000> <ffff> endcodespacerange 1 beginbfrange <0000> <00ff> <0000> endbfrange")
+    let inner = m.add("<</Type/Font/Subtype/CIDFontType2/BaseFont/Made/DW 500/W[65[600 610 620 630 640]]>>")
+    let wide = m.add("<</Type/Font/Subtype/Type0/BaseFont/Made/Encoding/Identity-H/DescendantFonts[$inner 0 R]/ToUnicode $map 0 R>>")
+    for p in 0..pages {
+        let c: Vec<u8> = []
+        for i in 0..40 {
+            let y = 760 - i * 18
+            c.push_str("q 1 0 0 1 0 0 cm BT /F 10 Tf 1 0 0 1 50.25 $y Tm [(Line $i of) -250 (page $p, as )] TJ /W 10 Tf <0041004200430044> Tj ET Q\n")
+        }
+        m.page("/Resources<</Font<</F $plain 0 R/W $wide 0 R>>>>", c)
+    }
+    m
+}
+
+/// Traps if reading ten pages takes a tenth more work than it did when this was written.
+@budget(max_steps: 10_000_000, max_heap_allocs: 3_000)
+priv fn read_ten(data: [u8]) -> str { said(data) }
+
+test "ten pages cost no more than they used to" {
+    assert read_ten(report(10).build(Shape {})).ends_with("Line 39 of page 9, as ABCD")
+}
+
+/// The same for a page of fonts that only their own programs explain.
+@budget(max_steps: 950_000, max_heap_allocs: 400)
+priv fn read_fonts(data: [u8]) -> str { said(data) }
+
+test "reading font programs costs no more than it used to" {
+    assert read_fonts(fonts_sample().build(Shape {})).len() > 0
+}
+
+priv fn allocs(data: [u8]) -> u64 {
+    let before = std.perf.heap_allocs()
+    let _ = said(data)
+    std.perf.heap_allocs() - before
+}
+
+test "allocations grow no faster than the pages do" {
+    for packed in [false, true] {
+        let shape = Shape { packed, deflate: packed }
+        let few = allocs(report(10).build(shape))
+        assert allocs(report(40).build(shape)) <= few * 4
+        // The same file costs exactly the same again.
+        assert allocs(report(10).build(shape)) == few
+    }
+}
+
+/// Traps if a small file asks for an unreasonable amount of work.
+@budget(max_steps: 2_000_000_000)
+fn bounded(data: [u8]) -> str { said(data) }
+
+// Files made to use up time or memory.
+
+priv fn repeat(s: str, n: u64) -> str {
+    let v: Vec<u8> = []
+    for _ in 0..n { v.push_str(s) }
+    std.text.from_utf8_lossy(v)
+}
+
+@budget(max_steps: 1_900_000_000)
+priv fn read_forms(data: [u8]) -> str { said(data) }
+
+test "forms that multiply run out of work, not time" {
+    let m = Maker.new()
+    let first = m.parts.len() + 1
+    let depth: u64 = 10
+    for i in 0..depth {
+        let _ = m.stream("/Type/XObject/Subtype/Form/Resources<</XObject<</X ${first + i + 1} 0 R>>>>", repeat("/X Do ", 10))
+    }
+    let _ = m.stream("/Type/XObject/Subtype/Form", "BT ET")
+    m.page("/Resources<</XObject<</X $first 0 R>>>>", "/X Do")
+    let data = m.build(Shape {})
+    // Drawing a form has a price of its own, or fifty million operators would be allowed.
+    assert read_forms(data) == ""
+    let t = (try text(data, Limits {})).ok() ?? Text { text: "failed", pages: 0, warnings: [] }
+    assert t.warnings.len() == 1 && t.warnings[0] is .Truncated
+}
+
+test "character maps that claim every code, over and over" {
+    let m = Maker.new()
+    let map = m.stream("", repeat("1 beginbfrange <0000><ffff><0041> endbfrange ", 2000))
+    let codes = m.stream("/Type/CMap", "begincidrange ${repeat("<0000><ffff> 0 ", 2000)} endcidrange")
+    let inner = m.add("<</Type/Font/Subtype/CIDFontType2/BaseFont/Made/W[${repeat("0 65535 500 ", 2000)}]>>")
+    let f = m.add("<</Type/Font/Subtype/Type0/BaseFont/Made/Encoding $codes 0 R/DescendantFonts[$inner 0 R]/ToUnicode $map 0 R>>")
+    m.show(f, "<0001>")
+    assert bounded(m.build(Shape {})) == "B"
+}
+
+test "one code that stands for hundreds of letters" {
+    let m = Maker.new()
+    let map = m.stream("", "1 beginbfrange <00> <ff> <${repeat("0041", 2000)}> endbfrange")
+    let f = m.add("<</Type/Font/Subtype/Type1/BaseFont/F/ToUnicode $map 0 R>>")
+    m.show(f, "(${repeat("a", 2000)})")
+    // 512 bytes at most, which is 256 letters; the last one has counted up to one that takes two bytes.
+    assert bounded(m.build(Shape {})).len() == 2000 * 257
+}
+
+test "brackets nested without end" {
+    for open in ["[", "<</A", "("] {
+        let m = Maker.new()
+        m.page("/Resources${repeat(open, 50_000)}", repeat(open, 50_000))
+        assert bounded(m.build(Shape {})).len() < 30
+    }
+}
+
+test "objects that refer to themselves and to each other" {
+    let m = Maker.new()
+    let f = m.add("4 0 R")
+    let _ = m.add("3 0 R")
+    m.show(f, "(Loop)")
+    assert bounded(m.build(Shape {})) == "" || bounded(m.build(Shape {})) == "Loop"
+    let t = Maker.new()
+    t.parts[1] = Part { head: "<</Type/Pages/Kids[${repeat("2 0 R ", 20_000)}]>>", data: .None }
+    let _ = bounded(t.build(Shape {}))
+}
+
+test "a stream packed twice, ten million blanks in a few hundred bytes" {
+    let m = Maker.new()
+    let z = zlib(Vec.filled(10_000_000, 32u8))
+    let font = m.add(HELVETICA_FONT)
+    let c = m.stream("/Filter[/FlateDecode/FlateDecode]", zlib(z))
+    let p = m.add("<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents[$c 0 R $c 0 R]/Resources<</Font<</F $font 0 R>>>>>>")
+    m.kids = "$p 0 R"
+    assert bounded(m.build(Shape {})) == ""
+}
+
+// Damage that real files have.
+
+test "an encryption dictionary with an entry cut short is refused" {
+    for lock in 1..LOCKS + 1 {
+        let data = std.text.from_utf8_lossy(sample().build(Shape { lock }))
+        for entry in ["/U<", "/O<", "/UE<"] {
+            let at = std.bytes.find(data, 0, data.len(), entry) + entry.len()
+            if at >= data.len() { continue }
+            for keep in [0u64, 2, 32, 40, 62] {
+                let end = std.bytes.find_byte(data, at, data.len(), '>')
+                let got = bounded("${data[..at]}${data[at..std.num.min(at + keep, end)]}${data[end..]}")
+                if !(got == "(needs a password)" || got == "") { std.test.fail_msg("lock $lock, $entry, $keep digits: $got") }
+            }
+        }
+    }
+}
+
+test "junk around the file" {
+    let data: Vec<u8> = []
+    data.push_str("HTTP/1.1 200 OK\r\n\r\n")
+    data.push_bytes(sample().build(Shape {}))
+    data.push_str("\n</html>\n")
+    assert said(data) == SAMPLE_TEXT
+}
+
+test "a wrong table, or none, is made again from the objects" {
+    for packed in [false, true] {
+        let data = sample().build(Shape { packed })
+        // Every offset is out by the same amount, as after a careless edit.
+        let moved: Vec<u8> = []
+        moved.push_str("%PDF-1.7\n% one more line, which moves everything\n")
+        moved.push_bytes(data.view_of()[9..])
+        assert said(moved) == SAMPLE_TEXT
+        // The end of the file is missing, along with the table and the trailer.
+        let cut = std.bytes.rfind(data, if packed { "/Type/XRef" } else { "xref\n0" }) ?? 0
+        if !packed { assert said(data.view_of()[..cut]) == SAMPLE_TEXT }
+    }
+}
+
+test "a table that points at the wrong objects is not believed" {
+    let data = std.text.from_utf8_lossy(sample().build(Shape {}))
+    let table = std.bytes.rfind(data, "xref\n0") ?? 0
+    // Swap the places of the first two fonts: both are objects, but not the ones asked for.
+    let rows = (std.bytes.find_byte(data, table + 5, data.len(), '\n')) + 1
+    let (a, b) = (rows + 20 * 5, rows + 20 * 6)
+    let swapped = "${data[..a]}${data[b..b + 20]}${data[a..a + 20]}${data[b + 20..]}"
+    assert said(swapped) == SAMPLE_TEXT
+}
+
+test "a wrong stream length is put right" {
+    let data = std.text.from_utf8_lossy(sample().build(Shape { lost: true }))
+    for wrong in ["/Length 1", "/Length 99999", "/Length -5", "/Length 9 9 R", "/Len"] {
+        assert bounded(data.replace("/Length ", "$wrong ")) == SAMPLE_TEXT
+    }
+}
+
+// Random damage, the same each time: eight seeds, and a fixed number of files for each. Revision 6 encryption is left
+// out, because its password hash is slow by design.
+
+/// Fonts of every kind that carries a program, on one page.
+fn fonts_sample() -> Maker {
+    let m = Maker.new()
+    let names: Vec<str> = ["eacute", "uni4E2D", "s_t"]
+    let list = ""
+    let use = ""
+    let programs = [
+        m.stream("", sfnt(["cmap", "post"], [cmap(3, 0, 4, 0xF041, 3), post(names)])),
+        m.stream("", sfnt(["cmap", "post"], [cmap(1, 0, 0, 65, 3), post(names)])),
+        m.stream("", sfnt(["cmap"], [cmap(3, 10, 12, 65, 3)])),
+        m.stream("/Subtype/Type1C", cff(names, [34, 109, 391, 393], [65, 66, 67, 68])),
+        m.stream("", "%!PS\n/Encoding 256 array\ndup 65 /H put\ndup 66 /eacute put\nreadonly def\ncurrentdict end"),
+    ]
+    for i in 0..programs.len() {
+        let key = if i == 3 { "FontFile3" } else if i == 4 { "FontFile" } else { "FontFile2" }
+        let about = m.add("<</Type/FontDescriptor/FontName/Made/Flags 4/$key ${programs[i]} 0 R>>")
+        let f = m.add("<</Type/Font/Subtype/${if i < 3 { "TrueType" } else { "Type1" }}/BaseFont/Made/FontDescriptor $about 0 R>>")
+        let inner = m.add("<</Type/Font/Subtype/CIDFontType2/BaseFont/Made/FontDescriptor $about 0 R/W[1[500 600] 3 9 700]>>")
+        let wide = m.add("<</Type/Font/Subtype/Type0/BaseFont/Made/Encoding/Identity-H/DescendantFonts[$inner 0 R]>>")
+        list = "$list/F$i $f 0 R/W$i $wide 0 R"
+        use = "$use/F$i 10 Tf (ABC) Tj 0 -20 Td /W$i 10 Tf <000100020003> Tj 0 -20 Td "
+    }
+    m.page("/Resources<</Font<<$list>>>>", "BT 50 700 Td $use ET")
+    m
+}
+
+const WORDS: [str; 18] = [
+    "/Length 999999999", "/Kids", "<<", ">>", "endobj", "stream", "/W [1 65535 9]", "-1", "99999999999999999999",
+    "/Predictor 15", "/Columns 1000000", "0 0 R", "BT", "Tj", "[", "(", "/CropBox [0 0 0 0]", "/Encrypt",
+]
+
+fn spoil(mut d: Vec<u8>, mut seed: u64) {
+    for _ in 0..1 + below(mut seed, 6) {
+        if d.is_empty() { return }
+        let at = below(mut seed, d.len())
+        let most = d.len() - at
+        match below(mut seed, 6) {
+            0 => { d[at] = below(mut seed, 256).to_u8() }
+            1 => { d[at] = d[at] ^ (1 << below(mut seed, 8).to_u8()) }
+            2 => if below(mut seed, 8) == 0 { d.truncate(at) },
+            3 => {
+                let w: [u8] = WORDS[below(mut seed, WORDS.len())]
+                for i in 0..std.num.min(w.len(), most) { d[at + i] = w[i] }
+            }
+            4 => {
+                let from = below(mut seed, d.len())
+                let n = std.num.min(below(mut seed, 300), std.num.min(most, d.len() - from))
+                let part = d.view_of()[from..from + n].to_vec()
+                for i in 0..n { d[at + i] = part[i] }
+            }
+            _ => {
+                let fill: u8 = if below(mut seed, 2) == 0 { 0 } else { 255 }
+                for i in 0..std.num.min(1 + below(mut seed, 6), most) { d[at + i] = fill }
+            }
+        }
+    }
+}
+
+test "files damaged at random are read or refused, never more" (seed: u64) {
+    let s = seed * 1000 + 1
+    let bases = [
+        sample().build(Shape {}),
+        sample().build(Shape { packed: true }),
+        sample().build(Shape { packed: true, deflate: true, lock: 1 + seed % 4 }),
+        fonts_sample().build(Shape {}),
+    ]
+    for i in 0..200 {
+        let d = bases[i % bases.len()].clone()
+        spoil(mut d, mut s)
+        let got = bounded(d)
+        if i % 10 == 0 { assert said(d) == got }
+    }
+}
+
+test "damage inside compressed and encrypted streams" (seed: u64) {
+    let s = seed * 1000 + 501
+    for i in 0..60 {
+        let m = if i % 2 == 0 { fonts_sample() } else { sample() }
+        for k in 0..m.parts.len() {
+            if below(mut s, 3) > 0 { continue }
+            if m.parts[k].data is .Some(data) {
+                let d = data.clone()
+                spoil(mut d, mut s)
+                m.parts[k].data = .Some(d)
+            }
+        }
+        let data = m.build(Shape { packed: i % 4 < 2, deflate: true, lock: i % 5 })
+        assert bounded(data) == said(data)
+    }
+}

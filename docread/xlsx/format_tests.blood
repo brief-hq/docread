@@ -1,0 +1,52 @@
+namespace docread.xlsx
+
+priv fn shown(raw: str, code: str) -> str {
+    let out: Vec<u8> = []
+    Format.parse(code).number(std.bytes.of_str(raw), false, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "General keeps Excel's digits" {
+    assert shown("0.30000000000000004", "General") == "0.3"
+    assert shown("1234567.891234", "General") == "1234567.891"
+    assert shown("0.33333333333333331", "General") == "0.333333333"
+    assert shown("-5", "General") == "-5"
+    assert shown("1E-3", "General") == "0.001"
+    assert shown("1.2345678E-10", "General") == "1.23457E-10"
+    assert shown("123456789012345", "General") == "123456789012345"
+    assert shown("1E+20", "General") == "1E+20"
+    assert shown("0", "General") == "0"
+    assert shown("0.000010000000000166668", "General") == "0.00001"
+    assert shown("0.0000123456789", "General") == "1.23457E-05"
+}
+
+test "digits, groups, percent and currency" {
+    assert shown("1234.5", "#,##0.00") == "1,234.50"
+    assert shown("-1234.5", "#,##0.00;(#,##0.00)") == "(1,234.50)"
+    assert shown("1.005", "0.00") == "1.01"
+    assert shown("0.256", "0%") == "26%"
+    assert shown("0.5", "#.##") == ".5"
+    assert shown("7", "000") == "007"
+    assert shown("1234567", "0.0,,\" M\"") == "1.2 M"
+    assert shown("12", "[$€-407] #,##0") == "€ 12"
+    assert shown("0", "0;-0;\"none\"") == "none"
+    assert shown("12345", "0.00E+00") == "1.23E+04"
+    assert shown("99999", "0.0E+0") == "1.0E+5"
+    assert shown("1.25", "# ?/?") == "1 1/4"
+    assert shown("-3.14159265358979", "0;\\-# #/#####") == "-3 14093/99532"
+    assert shown("0.75", "?/4") == "3/4"
+    assert shown("5551234567", "(000) 000-0000") == "(555) 123-4567"
+    assert shown("150", "[>=100]\"high\";\"low\"") == "high"
+    assert shown("999999.5", "#,##0") == "1,000,000"
+}
+
+test "dates and times" {
+    assert shown("45292", "yyyy-mm-dd") == "2024-01-01"
+    assert shown("45292.75", "m/d/yyyy h:mm AM/PM") == "1/1/2024 6:00 PM"
+    assert shown("60", "d mmm yyyy") == "29 Feb 1900"
+    assert shown("1", "dddd") == "Sunday"
+    assert shown("1.5", "[h]:mm") == "36:00"
+    assert shown("0.000011574", "mm:ss.0") == "00:01.0"
+    assert shown("45291.999999", "yyyy-mm-dd hh:mm:ss") == "2024-01-01 00:00:00"
+    assert shown("-1", "yyyy") == "-1"
+}

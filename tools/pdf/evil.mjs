@@ -1,5 +1,5 @@
-// evil.mjs WASM: PDFs built to exhaust memory or time
-import fs from 'fs';import zlib from 'zlib';const{run}=await import('/work/ev/call.mjs');const mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+// evil.mjs [PART/PARTS]: PDFs built to exhaust memory or time, through `read` with every option and through `text`
+import fs from 'fs';import zlib from 'zlib';import{load}from'../../js/index.mjs';const docread=await load();
 const pdf=o=>{let s='%PDF-1.7\n';const b=[Buffer.from(s)];let at=s.length;const x=[];o.forEach((v,i)=>{x.push(at);const h=Buffer.from(`${i+1} 0 obj\n`),t=Buffer.from('\nendobj\n');const B=Buffer.isBuffer(v)?v:Buffer.from(v);b.push(h,B,t);at+=h.length+B.length+t.length});b.push(Buffer.from(`xref\n0 ${o.length+1}\n0000000000 65535 f \n${x.map(a=>String(a).padStart(10,'0')+' 00000 n \n').join('')}trailer<</Size ${o.length+1}/Root 1 0 R>>\nstartxref\n${at}\n%%EOF`));return Buffer.concat(b)};
 const st=(d,e='')=>{d=Buffer.from(d);return Buffer.concat([Buffer.from(`<<${e}/Length ${d.length}>>stream\n`),d,Buffer.from('\nendstream')])};
 const page=(c,res='<</Font<</F 5 0 R>>>>')=>['<</Type/Catalog/Pages 2 0 R>>','<</Type/Pages/Count 1/Kids[3 0 R]>>',`<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Resources ${res}/Contents 4 0 R>>`,c,'<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>'];
@@ -18,4 +18,18 @@ T['cmap ranges']=()=>pdf([...page(st('BT /F 9 Tf <0041> Tj ET')).slice(0,4),'<</
 T['cid ranges']=()=>pdf([...page(st('BT /F 9 Tf <0041> Tj ET')).slice(0,4),'<</Type/Font/Subtype/Type0/BaseFont/X/Encoding 6 0 R>>',st('begincidrange '+'<0000><ffff> 0 '.repeat(1e5)+'endcidrange','/Type/CMap')]);
 T['wide widths']=()=>pdf([...page(st('BT /F 9 Tf <0041> Tj ET')).slice(0,4),'<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/Identity-H/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/W['+'0 65535 500 '.repeat(1e5)+']>>]>>']);
 T['codes of 500 letters']=()=>pdf([...page(st('BT /F 9 Tf '+('('+'a'.repeat(1000)+') Tj ').repeat(4000)+'ET')).slice(0,4),'<</Type/Font/Subtype/Type1/BaseFont/X/ToUnicode 6 0 R>>',st('1 beginbfrange <00><ff><'+'0041'.repeat(3000)+'> endbfrange')]);
-const only=process.argv[3];for(const k in T){if(only&&!k.includes(only))continue;const D=T[k]();const t=Date.now();let r;try{const o=run(mod,D);r=o===null?'refused':'ok, '+o.length+' characters'}catch(e){r='TRAP '+e.message}console.log(k.padEnd(20),String((D.length/1e6).toFixed(2)).padStart(6)+' MB',String(Date.now()-t).padStart(6)+' ms',r)}
+const at=(x,y,t)=>`1 0 0 1 ${x} ${y} Tm (${t}) Tj `,N=(n,f)=>Array.from({length:n},(_,i)=>f(i)).join(' ');
+T['grid of 200k lines']=()=>pdf(page(st(N(1e5,i=>`0 ${i%800}.${i%97} m 600 ${i%800}.${i%97} l S ${i%600}.${i%89} 0 m ${i%600}.${i%89} 800 l S`)+' BT /F 2 Tf '+N(20000,i=>at(i%600,i%799,'a'))+'ET')));
+T['20k words in columns']=()=>pdf(page(st('BT /F 3 Tf '+N(20000,i=>at((i%40)*15,800-(i/40|0)*1.5,i%7?'12':'word'))+'ET')));
+T['text under 100k boxes']=()=>pdf(page(st('BT /F 5 Tf '+N(50000,i=>at(i%590,i%797,'secret'))+'ET '+N(1e5,i=>`${i%300} ${i%400} 300 400 re f`))));
+T['100k clips']=()=>pdf(page(st(N(1e5,i=>`q ${i%9} 0 500 700 re W n BT /F 5 Tf 9 ${i%797} Td (a) Tj ET`))));
+T['300k headings']=()=>pdf(page(st('BT '+N(3e5,i=>`/F ${i%2?20:9} Tf ${at(9,i%797,i%2?'Title '+i:'some text under it '+i)}`)+'ET')));
+T['bookmarks in a ring']=()=>pdf([page('')[0].replace('/Pages','/Outlines 6 0 R/Pages'),...page(st('BT /F 9 Tf (a) Tj ET')).slice(1),'<</First 7 0 R>>','<</Title(a)/Next 8 0 R/First 7 0 R>>','<</Title(b)/Next 7 0 R/First 6 0 R>>']);
+T['200k bookmarks']=()=>pdf([page('')[0].replace('/Pages','/Outlines 6 0 R/Pages'),...page(st('BT /F 9 Tf '+N(20000,i=>at(9,i%797,'Title '+i))+'ET')).slice(1),'<</First 7 0 R>>',...Array.from({length:2e5},(_,i)=>`<</Title(Title ${i})/Next ${8+i} 0 R>>`)]);
+const tagged=(...o)=>pdf(['<</Type/Catalog/Pages 2 0 R/MarkInfo<</Marked true>>/StructTreeRoot 6 0 R>>',...page(st(N(20000,i=>`/P <</MCID ${i}>> BDC BT /F 5 Tf ${at(9,i%797,'word '+i)}ET EMC`))).slice(1),...o]);
+T['tags in a ring']=()=>tagged('<</Type/StructTreeRoot/K 7 0 R>>','<</S/Sect/Pg 3 0 R/K[8 0 R 7 0 R 0]>>','<</S/Table/Pg 3 0 R/K[7 0 R 8 0 R 1]>>');
+T['tags 10^20']=()=>tagged('<</Type/StructTreeRoot/K 7 0 R>>',...Array.from({length:20},(_,i)=>`<</S/Sect/Pg 3 0 R/K[${`${8+i} 0 R `.repeat(10)}]>>`),'<</S/P/Pg 3 0 R/K 0>>');
+T['tagged table, one wide row']=()=>tagged('<</Type/StructTreeRoot/K 7 0 R>>',`<</S/Table/K[<</S/TR/K[${'<</S/TD/Pg 3 0 R/K 1/A<</ColSpan 60000/RowSpan 60000>>>>'.repeat(300)}]>>${'<</S/TR/K[<</S/TD/Pg 3 0 R/K 2>>]>>'.repeat(20000)}]>>`);
+T['20k tagged pieces']=()=>tagged('<</Type/StructTreeRoot/K 7 0 R>>',`<</S/Document/K[${N(20000,i=>`<</S/${['P','H1','LI'][i%3]}/Pg 3 0 R/K ${i}>>`)}]>>`);
+const[part,parts]=(process.argv[2]??'0/1').split('/').map(Number);let n=0;
+for(const k in T){if(n++%parts!==part)continue;const D=T[k]();const out=[];for(const[name,f]of[['text',()=>docread.text(D).text],['read',()=>docread.read(D).markdown],['guessing',()=>docread.read(D,{guessHeadings:true}).markdown]]){const t=Date.now();let r;try{r=f().length}catch(e){r=e.code??'TRAP '+e.message}out.push(`${name} ${Date.now()-t} ms ${r}`)}console.log(k.padEnd(28),(D.length/1e6).toFixed(2).padStart(6)+' MB ',out.join(' | '))}

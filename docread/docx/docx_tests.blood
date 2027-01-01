@@ -9,7 +9,7 @@ priv fn packed(parts: [(str, str)]) -> Vec<u8> {
 }
 
 /// The text of a document with this body.
-priv fn read(body: str) -> str fails { Error } {
+priv fn plain(body: str) -> str fails { Error } {
     let xml = "<w:document $W><w:body>$body</w:body></w:document>"
     let file = packed([("word/document.xml", xml)])
     text(file, Limits {})?.text
@@ -18,7 +18,7 @@ priv fn read(body: str) -> str fails { Error } {
 priv fn p(t: str) -> str { "<w:p><w:r><w:t>$t</w:t></w:r></w:p>" }
 
 test "tracked changes read as accepted, and a deleted paragraph mark joins two paragraphs" {
-    assert read("<w:p><w:pPr><w:rPr><w:del/></w:rPr></w:pPr><w:r><w:t>a</w:t></w:r><w:del><w:r><w:delText>x</w:delText></w:r></w:del></w:p><w:p><w:ins><w:r><w:t>b</w:t></w:r></w:ins><w:moveFrom><w:r><w:t>y</w:t></w:r></w:moveFrom></w:p>")? == "ab\n"
+    assert plain("<w:p><w:pPr><w:rPr><w:del/></w:rPr></w:pPr><w:r><w:t>a</w:t></w:r><w:del><w:r><w:delText>x</w:delText></w:r></w:del></w:p><w:p><w:ins><w:r><w:t>b</w:t></w:r></w:ins><w:moveFrom><w:r><w:t>y</w:t></w:r></w:moveFrom></w:p>")? == "ab\n"
 }
 
 test "a table inside a cell leaves the rest of the outer row in place" {
@@ -26,7 +26,7 @@ test "a table inside a cell leaves the rest of the outer row in place" {
     let two = p("2")
     let end = p("end")
     let inner = "<w:tbl><w:tr><w:tc>$one</w:tc><w:tc>$two</w:tc></w:tr></w:tbl>"
-    assert read("<w:tbl><w:tr><w:tc>$inner$end</w:tc><w:tc>$two</w:tc></w:tr></w:tbl>")? == "1\t2\nend\t2\n"
+    assert plain("<w:tbl><w:tr><w:tc>$inner$end</w:tc><w:tc>$two</w:tc></w:tr></w:tbl>")? == "1\t2\nend\t2\n"
 }
 
 test "a field shows its result, and one that never ends loses no text" {
@@ -35,23 +35,23 @@ test "a field shows its result, and one that never ends loses no text" {
     let end = "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
     let code = "<w:r><w:t>code</w:t></w:r>"
     let shown = "<w:r><w:t>shown</w:t></w:r>"
-    assert read("<w:p>$begin$code$begin$code$split$shown$end$split$shown$end</w:p>")? == "shown\n"
-    assert read("<w:p>$begin$shown</w:p>")? == "shown\n"
+    assert plain("<w:p>$begin$code$begin$code$split$shown$end$split$shown$end</w:p>")? == "shown\n"
+    assert plain("<w:p>$begin$shown</w:p>")? == "shown\n"
 }
 
 test "a text box is read once, after the paragraph it is anchored in" {
     let compat = "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\""
     let inside = p("box")
     let both = "<mc:AlternateContent $compat><mc:Choice><w:txbxContent>$inside</w:txbxContent></mc:Choice><mc:Fallback><w:txbxContent>$inside</w:txbxContent></mc:Fallback></mc:AlternateContent>"
-    assert read("<w:p><w:r><w:t>be</w:t>$both<w:t>fore</w:t></w:r></w:p>")? == "before\nbox\n"
+    assert plain("<w:p><w:r><w:t>be</w:t>$both<w:t>fore</w:t></w:r></w:p>")? == "before\nbox\n"
 }
 
 test "properties in the wrong place neither hide text nor trap" {
-    assert read("<w:p><w:r><w:pPr><w:rPr><w:del/></w:rPr></w:pPr><w:t>a</w:t></w:r></w:p>")? == "a\n"
+    assert plain("<w:p><w:r><w:pPr><w:rPr><w:del/></w:rPr></w:pPr><w:t>a</w:t></w:r></w:p>")? == "a\n"
 }
 
 test "symbol fonts read as Unicode, as a symbol and as text" {
-    assert read("<w:p><w:r><w:sym w:font=\"Wingdings\" w:char=\"F0FE\"/></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Symbol\"/></w:rPr><w:t>abp</w:t></w:r><w:r><w:t>abp</w:t></w:r></w:p>")? == "🗹αβπabp\n"
+    assert plain("<w:p><w:r><w:sym w:font=\"Wingdings\" w:char=\"F0FE\"/></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Symbol\"/></w:rPr><w:t>abp</w:t></w:r><w:r><w:t>abp</w:t></w:r></w:p>")? == "🗹αβπabp\n"
 }
 
 test "hidden text is left out with a warning" {
@@ -81,8 +81,8 @@ test "text over the limit is cut between characters, with a warning" {
 test "too deep, badly nested, damaged and foreign files are refused" {
     let many = ""
     for _ in 0..600 { many = "$many<w:p>" }
-    assert (try read(many)) is .Err(.TooDeep)
-    assert (try read("<w:p></w:r>")) is .Err(.BadXml { .. })
+    assert (try plain(many)) is .Err(.TooDeep)
+    assert (try plain("<w:p></w:r>")) is .Err(.BadXml { .. })
     assert (try text(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1 doc", Limits {})) is .Err(.LegacyDoc)
     assert (try text(b"%PDF-1.7", Limits {})) is .Err(.NotDocx)
     let file = packed([("word/document.xml", "<w:document $W/>")])
