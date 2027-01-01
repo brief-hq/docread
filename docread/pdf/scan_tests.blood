@@ -59,6 +59,15 @@ test "a fax and its cover keep what it takes to read them" {
 
 priv fn line(text: str, y: f64) -> Found { Found { page: 1, text: text.clone(), x0: 50.0, y0: y, x1: 90.0, y1: y + 10.0 } }
 
+test "a JPEG picture in four inks is reversed unless the page reverses it" {
+    for (decode, reversed) in [("", 1u32), ("/Decode[1 0 1 0 1 0 1 0]", 0u32)] {
+        let m = Maker.new()
+        let x = m.stream("/Subtype/Image/Width 2/Height 1/BitsPerComponent 8/ColorSpace/DeviceCMYK/Filter/DCTDecode$decode", "ab")
+        m.with_picture(x, "/X Do")
+        assert [nth(packed(m, 1), i) for i in [14u64, 19]] == [1, reversed]
+    }
+}
+
 test "text from a picture takes its place on the page, but not that of text which is there" {
     let m = Maker.new()
     let x = m.gray("")

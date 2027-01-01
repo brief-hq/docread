@@ -212,6 +212,11 @@ priv fn Doc.picture(mut doc: Doc, dict: Dict, at: u64, id: u64, stencil: bool) -
         }
     }
     if doc.get(dict, "Decode") is .Arr(d) { if d.len() > 1 { if d[0].num() is .Some(first) && d[1].num() is .Some(last) { if first > last { p.flipped = !p.flipped } } } }
+    // JPEG programs take samples of four inks to be reversed, as they mostly are in files of their own. Here they are what the page says.
+    if codec is .Jpeg && !stencil {
+        let space = doc.get(dict, "ColorSpace")
+        if space_parts(mut doc, space) == 4 { p.flipped = !p.flipped }
+    }
     if codec is .Fax { .. } && doc.get(parms, "BlackIs1") is .Bool(true) { p.flipped = !p.flipped }
     if codec is .Jbig2 && doc.get(parms, "JBIG2Globals") is .Stream { dict: d, at, id } { p.common = doc.stream_data(d, at, id) }
     .Some(p)
