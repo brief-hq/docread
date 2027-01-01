@@ -1,0 +1,61 @@
+/// Plain text from PDF files.
+namespace docread.pdf
+
+pub struct Limits {
+    /// The most text to return, in bytes. Reading stops at the page that passes it.
+    pub max_text: u64 = 67_108_864
+    /// Tables for Chinese, Japanese and Korean fonts that do not carry their own: `docread.cjk.tables()`.
+    /// Without them such text comes out as unknown characters. They add about 180 KB compressed.
+    pub cjk: Option<Cjk> = .None
+}
+
+@derive(Eq)
+pub enum Warning {
+    /// Pages that draw an image but hold no text: most likely scans.
+    Scanned { pages: u64 }
+    /// Characters whose font does not say what letter they are. Each is U+FFFD in the text, or missing.
+    Unknown { count: u64 }
+    /// Reading stopped early: at `max_text`, or because the file asks for an unreasonable amount of work.
+    Truncated
+}
+
+pub struct Text {
+    /// One line for each line on the page. A form feed separates pages.
+    pub text: str
+    pub pages: u64
+    pub warnings: Vec<Warning>
+}
+
+pub fn text(data: [u8], limits: Limits) -> Text fails { Error } {
+    let copy: Vec<u8> = []
+    copy.push_bytes(data)
+    let doc = Doc.open(move copy)?
+    let fonts = FontSet.new(move limits.cjk.clone())
+    let pages = doc.pages()?
+    let lines: Vec<Vec<Line>> = []
+    let warnings: Vec<Warning> = []
+    let scanned: u64 = 0
+    let size: u64 = 0
+    let ops = MAX_OPS
+    for page in pages {
+        let found = page_text(mut doc, mut fonts, page, mut ops)
+        if found.spans.is_empty() && found.image { scanned += 1 }
+        size += found.bytes.len()
+        lines.push(page_lines(found))
+        if size > limits.max_text || ops == 0 {
+            warnings.push(.Truncated)
+            break
+        }
+    }
+    let unknown: u64 = 0
+    for f in fonts.fonts { unknown += f.unknown }
+    if scanned > 0 { warnings.push(.Scanned(scanned)) }
+    if unknown > 0 { warnings.push(.Unknown(unknown)) }
+    let leading = usual_leading(lines)
+    let out: Vec<u8> = []
+    for i in 0..lines.len() {
+        if i > 0 { out.push(12) }
+        out.push_str(to_text(lines[i], leading))
+    }
+    Text { text: std.text.from_utf8_lossy(out), pages: pages.len(), warnings }
+}

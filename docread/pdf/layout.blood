@@ -1,0 +1,212 @@
+/// Groups positioned spans into lines, and lines into plain text.
+namespace docread.pdf
+
+/// One visual line of text.
+pub struct Line {
+    pub text: str
+    pub x0: f64
+    pub x1: f64
+    pub y: f64
+    pub size: f64
+    pub turn: u8
+    pub bold: bool
+    pub mono: bool
+    /// Set in columns, like a table row.
+    pub columns: bool
+}
+
+/// A gap wider than this many ems between two runs is a space.
+const SPACE_EM: f64 = 0.16
+
+/// Joins a page's spans into lines, keeping the order the page draws them in.
+pub fn page_lines(page: PageText) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let n = page.spans.len()
+    let i: u64 = 0
+    while i < n {
+        let base = page.spans[i]
+        let j = i + 1
+        while j < n && joins(base, page.spans[j]) {
+            // The largest text sets the baseline, so a leading superscript does not.
+            if page.spans[j].size > base.size * 1.05 { base = page.spans[j] }
+            j += 1
+        }
+        push_line(page, i, j, base, mut out)
+        i = j
+    }
+    out
+}
+
+priv fn joins(base: Span, s: Span) -> bool {
+    if s.turn != base.turn { return false }
+    let big = std.f64.max(base.size, s.size)
+    let small = std.f64.min(base.size, s.size)
+    // Only smaller text may sit off the baseline: that is a superscript or subscript.
+    let slack = if small < big * 0.85 { 0.5 } else { 0.25 }
+    (s.v - base.v).abs() <= big * slack
+}
+
+/// Orders finite floats.
+priv fn order(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn push_line(page: PageText, from: u64, to: u64, base: Span, mut out: Vec<Line>) {
+    let row: Vec<Span> = []
+    let ordered = true
+    for i in from..to {
+        let s = page.spans[i]
+        if row.len() > 0 && s.u0 < row[row.len() - 1].u0 { ordered = false }
+        row.push(s)
+    }
+    if !ordered { row.sort_by { a, b => order(a.u0, b.u0) } }
+    drop_overprint(page, mut row)
+    let text: Vec<u8> = []
+    let mono = true
+    let bold = true
+    // The line's size is that of most of its characters.
+    let best: u64 = 0
+    let size = base.size
+    let x1 = row[0].u1
+    let columns = false
+    for i in 0..row.len() {
+        let s = row[i]
+        let bytes = page.bytes.view_of()[s.from..s.to]
+        let blank = std.bytes.trim_ascii(bytes).is_empty()
+        if !blank {
+            if !s.mono { mono = false }
+            if !s.bold { bold = false }
+        }
+        if s.to - s.from > best && !blank {
+            best = s.to - s.from
+            size = s.size
+        }
+        if i > 0 {
+            let gap = s.u0 - x1
+            let em = std.f64.min(s.size, row[i - 1].size)
+            if gap > em * 1.5 { columns = true }
+            if s.mono && row[i - 1].mono {
+                // Columns matter in code, so a wide gap keeps its width.
+                let cells = std.f64.min((gap / (em * 0.6)).round(), 200.0).to_u64()
+                for _ in 0..cells { text.push(' ') }
+            } else if gap > em * SPACE_EM && !ends_space(text) && !(bytes.len() > 0 && bytes[0] == ' ') {
+                text.push(' ')
+            }
+        }
+        text.push_bytes(bytes)
+        x1 = std.f64.max(x1, s.u1)
+    }
+    if std.bytes.trim_ascii(text).is_empty() { return }
+    let lead: f64 = 0.0
+    if mono {
+        // Leading spaces become indentation, measured from where the text really starts.
+        for c in text {
+            if c != ' ' { break }
+            lead += 1.0
+        }
+    }
+    if has_right(text) { text = read_order(text) }
+    let clean = if mono { std.text.from_utf8_lossy(std.bytes.trim_ascii(text)) } else { squeeze(text) }
+    out.push(Line { text: clean, x0: row[0].u0 + lead * size * 0.6, x1, y: base.v, size, turn: base.turn, bold, mono, columns })
+}
+
+/// Text drawn again almost on top of itself, to look bold or cast a shadow, is read once.
+priv fn drop_overprint(page: PageText, mut row: Vec<Span>) {
+    let kept: u64 = 0
+    for i in 0..row.len() {
+        let s = row[i]
+        let near = std.f64.min(s.size * 0.12, (s.u1 - s.u0) * 0.5)
+        let again = false
+        for back in 1..5 {
+            if back > kept { break }
+            let p = row[kept - back]
+            if s.u0 - p.u0 <= near && (s.v - p.v).abs() <= s.size * 0.12 && (s.size - p.size).abs() < s.size * 0.05 && std.bytes.eq(page.bytes.view_of()[s.from..s.to], page.bytes.view_of()[p.from..p.to]) {
+                again = true
+            }
+        }
+        if again { continue }
+        row[kept] = s
+        kept += 1
+    }
+    row.truncate(kept)
+}
+
+priv fn ends_space(b: Vec<u8>) -> bool { b.len() > 0 && b[b.len() - 1] == ' ' }
+
+/// Trims and collapses runs of spaces.
+priv fn squeeze(b: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for c in b {
+        if c == ' ' && (out.is_empty() || ends_space(out)) { continue }
+        out.push(c)
+    }
+    if ends_space(out) { out.truncate(out.len() - 1) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The usual baseline distance within a paragraph, in ems.
+pub fn usual_leading(pages: Vec<Vec<Line>>) -> f64 {
+    // Distances in twentieths of an em, from 0.8 up to 3 em.
+    let gaps: Vec<u64> = Vec.filled(61, 0)
+    for lines in pages {
+        for i in 1..std.num.max(lines.len(), 1) {
+            let p = lines[i - 1]
+            let l = lines[i]
+            if p.turn != l.turn || (p.size - l.size).abs() > l.size * 0.05 { continue }
+            let em = (p.y - l.y) / l.size
+            if em >= 0.8 && em <= 3.0 { gaps[(em * 20.0).to_u64()] += 1 }
+        }
+    }
+    let top: u64 = 0
+    for g in gaps { top = std.num.max(top, g) }
+    if top == 0 { return 1.2 }
+    // The tightest common distance: a page of one-line paragraphs also has a common wide one.
+    for i in 0..gaps.len() {
+        if gaps[i] * 4 >= top { return (i + 1).to_f64() / 20.0 }
+    }
+    1.2
+}
+
+/// Plain text: one output line per visual line, with a blank line between blocks.
+pub fn to_text(lines: Vec<Line>, leading: f64) -> str {
+    let out: Vec<u8> = []
+    for i in 0..lines.len() {
+        if i > 0 {
+            out.push('\n')
+            let a = lines[i - 1]
+            let drop = (a.y - lines[i].y) / std.f64.max(a.size, lines[i].size)
+            if a.turn != lines[i].turn || drop <= 0.0 || drop > std.f64.max(leading, 1.2) * 1.25 + 0.05 { out.push('\n') }
+        }
+        if lines[i].mono {
+            let left = mono_left(lines, i)
+            push_indent(lines[i], left, mut out)
+        }
+        out.push_str(lines[i].text)
+    }
+    if out.len() > 0 { out.push('\n') }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The leftmost edge of the monospaced block around line `i`.
+priv fn mono_left(lines: Vec<Line>, i: u64) -> f64 {
+    let left = lines[i].x0
+    let j = i
+    let steps: u64 = 0
+    while j > 0 && lines[j - 1].mono && steps < 200 {
+        j -= 1
+        steps += 1
+        left = std.f64.min(left, lines[j].x0)
+    }
+    j = i + 1
+    while j < lines.len() && lines[j].mono && steps < 400 {
+        left = std.f64.min(left, lines[j].x0)
+        j += 1
+        steps += 1
+    }
+    left
+}
+
+priv fn push_indent(l: Line, left: f64, mut out: Vec<u8>) {
+    let cells = std.f64.min(((l.x0 - left) / (l.size * 0.6)).round(), 120.0).to_u64()
+    for _ in 0..cells { out.push(' ') }
+}

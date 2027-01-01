@@ -1,0 +1,88 @@
+/// Plain text from a PDF or Word file, whichever `data` holds.
+namespace docread
+
+pub struct Limits {
+    pub pdf: pdf.Limits = pdf.Limits {}
+    pub docx: docx.Limits = docx.Limits {}
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Pdf
+    Docx
+}
+
+pub enum Error {
+    /// Neither a PDF nor a Word file.
+    UnknownFormat
+    /// Opens only with a password.
+    NeedsPassword
+    /// A Word 97-2003 `.doc` file.
+    LegacyDoc
+    /// Too damaged to read, or over a limit.
+    Damaged
+}
+
+/// What a reader of the text should know about it.
+pub struct Notes {
+    /// PDF pages that are only an image: most likely scans, which need OCR.
+    pub scanned_pages: u64
+    /// Characters the file does not identify. They are U+FFFD in the text, or missing.
+    pub unknown_characters: u64
+    /// Reading stopped at a limit, so the end is missing.
+    pub truncated: bool
+    /// Text marked as hidden, or a document embedded in place, was left out.
+    pub left_out: bool
+}
+
+pub struct Text {
+    pub kind: Kind
+    pub text: str
+    /// 0 for Word files, which do not store page breaks.
+    pub pages: u64
+    pub notes: Notes
+}
+
+pub fn text(data: [u8], limits: Limits) -> Text fails { Error } {
+    let notes = Notes { scanned_pages: 0, unknown_characters: 0, truncated: false, left_out: false }
+    // Junk before the PDF header is common and allowed.
+    let head = std.num.min(data.len(), 1024)
+    if std.bytes.find(data, 0, head, "%PDF-") < head {
+        let t = pdf.text(data, limits.pdf) catch {
+            pdf.Error.Encrypted => fail Error.NeedsPassword
+            _ => fail Error.Damaged
+        }
+        for w in t.warnings {
+            match w {
+                .Scanned { pages } => { notes.scanned_pages = pages }
+                .Unknown { count } => { notes.unknown_characters = count }
+                .Truncated => { notes.truncated = true }
+            }
+        }
+        return Text { kind: .Pdf, text: t.text.clone(), pages: t.pages, notes }
+    }
+    let t = docx.text(data, limits.docx) catch {
+        docx.Error.NotDocx => fail Error.UnknownFormat
+        docx.Error.Encrypted => fail Error.NeedsPassword
+        docx.Error.LegacyDoc => fail Error.LegacyDoc
+        _ => fail Error.Damaged
+    }
+    for w in t.warnings {
+        match w {
+            .HiddenText => { notes.left_out = true }
+            .EmbeddedDocument => { notes.left_out = true }
+            .Truncated => { notes.truncated = true }
+            .UnknownSymbol => { notes.unknown_characters = count_unknown(t.text) }
+        }
+    }
+    Text { kind: .Docx, text: t.text.clone(), pages: 0, notes }
+}
+
+fn count_unknown(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 0xFFFD { n += 1 }
+    }
+    n
+}

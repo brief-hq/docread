@@ -1,0 +1,1 @@
+export function run(mod,d){const x=new WebAssembly.Instance(mod,{}).exports;const p=x.blood_alloc(d.length,1)>>>0;new Uint8Array(x.memory.buffer,p,d.length).set(d);const cap=1<<24,o=x.blood_alloc(cap,1)>>>0;const n=x.doc_text(p,d.length,o,cap);return n<0?null:Buffer.from(x.memory.buffer,o,n).toString()}

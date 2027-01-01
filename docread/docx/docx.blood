@@ -1,0 +1,175 @@
+/// The visible text of a Word document (`.docx`).
+namespace docread.docx
+
+@derive(Copy)
+pub struct Limits {
+    /// Most files inside the document.
+    pub entries: u64 = 16_384
+    /// Most bytes one XML part may unpack to. At most five parts are unpacked.
+    pub part_bytes: u64 = 67_108_864
+    /// Most bytes of text returned. Longer text is cut and gets a warning.
+    pub text_bytes: u64 = 67_108_864
+    /// Most XML elements inside one another.
+    pub depth: u64 = 512
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not a ZIP file, or one that holds no Word document.
+    NotDocx
+    /// Needs a password.
+    Encrypted
+    /// A Word 97-2003 `.doc` or another OLE file.
+    LegacyDoc
+    /// The ZIP container is damaged or over a limit.
+    Zip { error: zip.Error }
+    /// A part isn't well-formed XML in UTF-8 or UTF-16. `at` is in the part as UTF-8.
+    BadXml { at: u64 }
+    TooDeep
+}
+
+/// What the text leaves out or couldn't show. Each kind is listed once.
+@derive(Copy, Eq, Show)
+pub enum Warning {
+    /// Text marked as hidden was left out.
+    HiddenText
+    /// A symbol font character without a Unicode equivalent became U+FFFD.
+    UnknownSymbol
+    /// Another document is embedded in place (`w:altChunk`). Its text was left out.
+    EmbeddedDocument
+    /// The text reached `Limits.text_bytes`.
+    Truncated
+}
+
+pub struct Text {
+    pub text: str
+    pub warnings: Vec<Warning>
+}
+
+/// The text of the document body, then its footnotes and endnotes in the order they are cited.
+///
+/// Every paragraph and table row ends with a newline, and a tab separates the cells of a row.
+/// Tracked changes are read as accepted. Headers, footers, comments and list numbers are left out.
+pub fn text(data: [u8], limits: Limits) -> Text fails { Error } {
+    if data.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
+        let name = b"E\0n\0c\0r\0y\0p\0t\0e\0d\0P\0a\0c\0k\0a\0g\0e\0"
+        if std.bytes.find(data, 0, data.len, name) < data.len { fail .Encrypted }
+        fail .LegacyDoc
+    }
+    if !data.starts_with(b"PK") { fail .NotDocx }
+    // Only the parts below are unpacked, so the size of the others doesn't matter.
+    let options = zip.Options {
+        max_entries: limits.entries, max_archive_bytes: std.u64.MAX, max_entry_bytes: std.u64.MAX,
+        max_inflated_bytes: std.u64.MAX, max_inflate_bytes: limits.part_bytes, validate_paths: false,
+    }
+    let archive = zip.Archive.from_bytes_with(data, options) catch { e => fail Error.Zip { error: e } }
+    let main = "word/document.xml"
+    if part(archive, "_rels/.rels", options)? is .Some(rels) {
+        if target(move rels, "", "/officeDocument", limits)? is .Some(t) { main = t }
+    }
+    let .Some(body) = part(archive, main, options)? else { fail .NotDocx }
+    let story = Story.new()
+    story.read(move body, "document", limits)?
+    if story.foot.len() + story.end.len() > 0 {
+        let cut = main.len()
+        while cut > 0 && main.byte(cut - 1) != '/' { cut -= 1 }
+        let dir: str = main[..cut].clone()
+        let rels_name = "${dir}_rels/${main[cut..]}.rels"
+        if part(archive, rels_name, options)? is .Some(rels) {
+            if target(rels.clone(), dir, "/footnotes", limits)? is .Some(t) {
+                if part(archive, t, options)? is .Some(p) { story.notes(move p, "footnotes", limits)? }
+            }
+            if target(move rels, dir, "/endnotes", limits)? is .Some(t) {
+                if part(archive, t, options)? is .Some(p) { story.notes(move p, "endnotes", limits)? }
+            }
+        }
+    }
+    let out = story.out
+    if out.len() > limits.text_bytes {
+        out.truncate(std.bytes.utf8_safe_prefix_len(out, limits.text_bytes))
+        warn(mut story.warnings, .Truncated)
+    }
+    Text { text: out.into_str_lossy(), warnings: story.warnings }
+}
+
+fn warn(mut list: Vec<Warning>, w: Warning) {
+    if !list.contains(w) { list.push(w) }
+}
+
+/// The part called `name` as UTF-8, or `.None`. Part names ignore ASCII case.
+priv fn part(archive: zip.Archive, name: str, options: zip.Options) -> Option<Vec<u8>> fails { Error } {
+    let found = archive.find(name)
+    if found is .None {
+        let entries = archive.entries()
+        for i in 0..entries.len {
+            if std.text.eq_ignore_ascii_case(entries[i].path, name) {
+                found = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(i) = found else { return .None }
+    let raw = archive.bytes_at(i, options) catch { e => fail Error.Zip { error: e } }
+    .Some(to_utf8(move raw)?)
+}
+
+/// Turns UTF-16 into UTF-8 and drops a byte order mark.
+priv fn to_utf8(move raw: Vec<u8>) -> Vec<u8> fails { Error } {
+    if raw.len() < 4 { return raw }
+    if raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { return raw[3..].to_vec() }
+    let high: u64 = if (raw[0] == 0xFE && raw[1] == 0xFF) || (raw[0] == 0 && raw[1] == '<') { 0 }
+        else if (raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == '<' && raw[1] == 0) { 1 }
+        else { return raw }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let lead: u32 = 0
+    let i: u64 = if raw[0] >= 0xFE { 2 } else { 0 }
+    while i + 1 < raw.len() {
+        let unit = raw[i + high].to_u32() << 8 | raw[i + 1 - high].to_u32()
+        let is_low = unit >= 0xDC00 && unit < 0xE000
+        if is_low != (lead != 0) { fail Error.BadXml { at: out.len() } }
+        if is_low {
+            let _ = out.push_scalar(0x10000 + ((lead - 0xD800) << 10) + (unit - 0xDC00))
+            lead = 0
+        } else if unit >= 0xD800 && unit < 0xDC00 {
+            lead = unit
+        } else {
+            let _ = out.push_scalar(unit)
+        }
+        i += 2
+    }
+    if lead != 0 || i != raw.len() { fail Error.BadXml { at: out.len() } }
+    out.into_vec()
+}
+
+/// The part that the first relationship whose type ends in `kind` points to, seen from `dir`.
+priv fn target(move rels: Vec<u8>, dir: str, kind: str, limits: Limits) -> Option<str> fails { Error } {
+    let s = Source.new(move rels)
+    while s.next()? is .Some(t) {
+        if (t.kind is .StartTag || t.kind is .EmptyTag) && t.named(s.buffer(), "Relationship") {
+            let b = s.buffer()
+            if value(t, b, "Type").ends_with(kind) && value(t, b, "TargetMode") != "External" {
+                return .Some(resolve(dir, value(t, b, "Target")))
+            }
+        }
+    }
+    .None
+}
+
+/// Joins `target` to `dir` and removes `.` and `..`.
+priv fn resolve(dir: str, target: str) -> str {
+    let full = if target.starts_with("/") { target.clone() } else { "$dir$target" }
+    let kept: Vec<str> = []
+    for s in full.split("/") {
+        if s == ".." {
+            let _ = kept.pop() catch { _ => "" }
+        } else if s != "" && s != "." {
+            kept.push(s.clone())
+        }
+    }
+    std.text.join(kept, "/")
+}
+
+/// The attribute with local name `name`, or "".
+fn value(t: xml.Token, buf: [u8], name: str) -> str {
+    if t.attr(buf, name) is .Some(a) { a.value(buf) } else { "" }
+}

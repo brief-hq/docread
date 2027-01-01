@@ -1,0 +1,23 @@
+namespace docread_wasm_cjk
+
+/// Writes a JSON line about the document, then its text. Returns the length written.
+/// -1 unknown format, -2 needs a password, -3 old .doc file, -4 damaged. If `out` is too small, -100 less the length needed.
+@export("docread_text")
+pub fn docread_text(data: [u8], mut out: [u8]) -> i32 {
+    let t = docread.text(data, docread.Limits { pdf: docread.pdf.Limits { cjk: .Some(docread.cjk.tables()) } }) catch {
+        docread.Error.UnknownFormat => return -1
+        docread.Error.NeedsPassword => return -2
+        docread.Error.LegacyDoc => return -3
+        docread.Error.Damaged => return -4
+    }
+    let kind = if t.kind is .Pdf { "pdf" } else { "docx" }
+    let n = t.notes
+    let v: Vec<u8> = []
+    v.push_str("{\"kind\":\"${kind}\",\"pages\":${t.pages},\"scannedPages\":${n.scanned_pages},\"unknownCharacters\":${n.unknown_characters},\"truncated\":${n.truncated},\"leftOut\":${n.left_out}}\n")
+    v.push_str(t.text)
+    if v.len() > out.len() { return (0 - 100 - v.len().to_i64()).to_i32() }
+    for i in 0..v.len() { out[i] = v[i] }
+    v.len().to_i32()
+}
+
+pub fn root() -> u8 { 0 }

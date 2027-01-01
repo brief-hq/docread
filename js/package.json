@@ -1,0 +1,1 @@
+{ "name": "docread", "version": "0.1.0-beta.1", "private": true, "type": "module", "exports": { ".": "./index.mjs", "./docread.wasm": "./docread.wasm", "./docread-cjk.wasm": "./docread-cjk.wasm" }, "license": "MIT" }

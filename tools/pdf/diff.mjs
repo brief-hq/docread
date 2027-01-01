@@ -1,0 +1,4 @@
+// diff.mjs FILE: words PDFium has that we lack, and the reverse, with a little context
+import fs from 'fs';const rd=x=>fs.readFileSync(x,'utf8').trim().split('\n').map(JSON.parse);const P=rd('/work/ref/pdfium.jsonl'),N=rd('/work/cur/now.jsonl');
+for(const p of process.argv.slice(2)){const a=P.find(o=>o.f.includes(p))?.t||'',b=N.find(o=>o.f.includes(p))?.t||'';const w=s=>s.normalize('NFKC').split(/\s+/).filter(Boolean);const A=w(a),B=w(b);const c=new Map();for(const x of B)c.set(x,(c.get(x)||0)+1);const miss=[];for(const x of A){if(c.get(x))c.set(x,c.get(x)-1);else miss.push(x)}const extra=[...c].filter(([,n])=>n>0).map(([x,n])=>n>1?x+'*'+n:x);
+console.log('##',p,'chars',a.length,b.length,'\n missing',miss.length,miss.slice(0,40).join(' ').slice(0,420),'\n extra',extra.length,extra.slice(0,40).join(' ').slice(0,420))}

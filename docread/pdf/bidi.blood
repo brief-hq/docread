@@ -1,0 +1,165 @@
+/// Right-to-left text. A page places Hebrew and Arabic letters from left to right as they look, so a line
+/// sorted by position reads backwards. This puts such lines back in the order they are spoken.
+namespace docread.pdf
+
+@derive(Copy, Eq)
+enum Way {
+    Left
+    Right
+    Digit
+    Neutral
+}
+
+priv fn way(c: u32) -> Way {
+    if c >= 0x590 && c < 0x8FF {
+        if c >= 0x660 && c <= 0x669 || c >= 0x6F0 && c <= 0x6F9 { .Digit } else { .Right }
+    } else if c >= 0x30 && c <= 0x39 {
+        .Digit
+    } else if c < 0x41 || c > 0x5A && c < 0x61 || c > 0x7A && c < 0xC0 || c >= 0x2000 && c < 0x2C00 || c >= 0x3000 && c < 0x3003 || c == 0xFFFD {
+        .Neutral
+    } else {
+        .Left
+    }
+}
+
+/// Whether UTF-8 text can hold a right-to-left letter (U+0590 to U+07FF).
+pub fn has_right(b: [u8]) -> bool {
+    for c in b {
+        if c >= 0xD6 && c <= 0xDF { return true }
+    }
+    false
+}
+
+priv fn scalars(b: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let text = std.text.from_utf8_lossy(b)
+    for c in text.chars() {
+        let u: u32 = c
+        out.push(u)
+    }
+    out
+}
+
+/// Reverses a glyph's own text, so that reversing the line later puts it right.
+pub fn flip(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !has_right(b) {
+        out.push_bytes(b)
+        return out
+    }
+    let s = scalars(b)
+    for i in 0..s.len() { let _ = out.push_scalar(s[s.len() - 1 - i]) }
+    out
+}
+
+/// Reorders one line from how it looks to how it reads.
+pub fn read_order(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !has_right(b) {
+        out.push_bytes(b)
+        return out
+    }
+    let s = scalars(b)
+    let kinds: Vec<Way> = []
+    let right: u64 = 0
+    let left: u64 = 0
+    for c in s {
+        let k = way(c)
+        if k is .Right { right += 1 }
+        if k is .Left { left += 1 }
+        kinds.push(k)
+    }
+    let base: Way = if right >= left { .Right } else { .Left }
+    let n = s.len()
+    // Numbers keep their own order, along with the points and slashes inside them.
+    for i in 1..std.num.max(n, 2) - 1 {
+        let c = s[i]
+        let inner = c == 0x2e || c == 0x2c || c == 0x3a || c == 0x2f || c == 0x2d
+        if inner && kinds[i - 1] is .Digit && kinds[i + 1] is .Digit { kinds[i] = .Digit }
+    }
+    for i in 0..n { if kinds[i] is .Digit { kinds[i] = .Left } }
+    // Anything else between two runs of one direction belongs to them; the rest follows the line.
+    let i: u64 = 0
+    while i < n {
+        if !(kinds[i] is .Neutral) {
+            i += 1
+            continue
+        }
+        let j = i
+        while j < n && kinds[j] is .Neutral { j += 1 }
+        let fill = if i > 0 && j < n && kinds[i - 1] == kinds[j] { kinds[j] } else { base }
+        while i < j {
+            kinds[i] = fill
+            i += 1
+        }
+    }
+    let runs: Vec<(u64, u64)> = []
+    i = 0
+    while i < n {
+        let j = i
+        while j < n && kinds[j] == kinds[i] { j += 1 }
+        runs.push((i, j))
+        i = j
+    }
+    for r in 0..runs.len() {
+        let (from, to) = if base is .Right { runs[runs.len() - 1 - r] } else { runs[r] }
+        if kinds[from] is .Right {
+            // A vowel mark sits over the letter before it, so a space cannot come between them.
+            for k in from..to - 1 {
+                if is_mark(s[k]) && s[k + 1] == 32 {
+                    let m = s[k]
+                    s[k] = 32
+                    s[k + 1] = m
+                }
+            }
+            for k in 0..to - from { let _ = out.push_scalar(mirror(s[to - 1 - k])) }
+        } else {
+            for k in from..to { let _ = out.push_scalar(s[k]) }
+        }
+    }
+    out
+}
+
+priv fn is_mark(c: u32) -> bool { c >= 0x64B && c <= 0x65F || c == 0x670 || c >= 0x591 && c <= 0x5BD }
+
+priv fn mirror(c: u32) -> u32 {
+    match c {
+        0x28 => 0x29,
+        0x29 => 0x28,
+        0x5B => 0x5D,
+        0x5D => 0x5B,
+        0x7B => 0x7D,
+        0x7D => 0x7B,
+        0x3C => 0x3E,
+        0x3E => 0x3C,
+        0xAB => 0xBB,
+        0xBB => 0xAB,
+        _ => c,
+    }
+}
+
+/// How many joining forms each letter from U+FE81 on has, in order.
+const FORMS: [(u16, u8); 36] = [
+    (0x622, 2), (0x623, 2), (0x624, 2), (0x625, 2), (0x626, 4), (0x627, 2), (0x628, 4), (0x629, 2), (0x62A, 4),
+    (0x62B, 4), (0x62C, 4), (0x62D, 4), (0x62E, 4), (0x62F, 2), (0x630, 2), (0x631, 2), (0x632, 2), (0x633, 4),
+    (0x634, 4), (0x635, 4), (0x636, 4), (0x637, 4), (0x638, 4), (0x639, 4), (0x63A, 4), (0x641, 4), (0x642, 4),
+    (0x643, 4), (0x644, 4), (0x645, 4), (0x646, 4), (0x647, 4), (0x648, 2), (0x649, 2), (0x64A, 4), (0x644, 8),
+]
+
+/// The plain letter behind an Arabic joining form (U+FB56 to U+FEFC); `c` itself if there is none.
+pub fn plain_arabic(c: u32) -> u32 {
+    if c >= 0xFE81 && c <= 0xFEFC {
+        let at: u32 = 0xFE81
+        for (letter, count) in FORMS {
+            at += count.to_u32()
+            if c < at { return letter.to_u32() }
+        }
+    }
+    if c >= 0xFB56 && c <= 0xFB59 { return 0x67E }
+    if c >= 0xFB7A && c <= 0xFB7D { return 0x686 }
+    if c == 0xFB8A || c == 0xFB8B { return 0x698 }
+    if c >= 0xFB8E && c <= 0xFB91 { return 0x6A9 }
+    if c >= 0xFB92 && c <= 0xFB95 { return 0x6AF }
+    if c >= 0xFBFC && c <= 0xFBFF { return 0x6CC }
+    c
+}

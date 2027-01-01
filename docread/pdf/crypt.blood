@@ -1,0 +1,325 @@
+/// Decryption for PDFs that open without a password: RC4, AES-128 and AES-256 (ISO 32000-2, 7.6).
+/// A file whose user password is not empty is refused.
+namespace docread.pdf
+
+const PAD: [u8; 32] = [
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+]
+
+@derive(Copy, Eq)
+enum Cipher {
+    Plain
+    Rc4
+    /// The object number is mixed into the key.
+    Aes128
+    Aes256
+}
+
+pub struct Lock {
+    key: Vec<u8>
+    cipher: Cipher
+}
+
+priv fn bytes_of(o: Obj) -> Vec<u8> {
+    match o {
+        .Str(b) => b.clone(),
+        _ => [],
+    }
+}
+
+/// The key for streams, if the empty password opens the file.
+priv fn unlock(mut doc: Doc) -> Lock fails { Error } {
+    let trailer = doc.trailer.clone()
+    let enc = doc.get(trailer, "Encrypt").to_dict()
+    if !enc.is_name("Filter", "Standard") { fail Error.Encrypted }
+    let v = doc.get(enc, "V").uint() ?? 0
+    let r = doc.get(enc, "R").uint() ?? 0
+    let bits = doc.get(enc, "Length").uint() ?? 40
+    let cipher: Cipher = .Rc4
+    if v >= 4 {
+        cipher = .Plain
+        let name = match doc.get(enc, "StmF") { .Name(n) => n.clone(), _ => "Identity" }
+        if name != "Identity" {
+            let all = doc.get(enc, "CF").to_dict()
+            let cf = doc.get(all, name).to_dict()
+            if cf.is_name("CFM", "V2") {
+                cipher = .Rc4
+            } else if cf.is_name("CFM", "AESV2") {
+                cipher = .Aes128
+            } else if cf.is_name("CFM", "AESV3") {
+                cipher = .Aes256
+            } else if !cf.is_name("CFM", "None") {
+                fail Error.Encrypted
+            }
+            bits = 128
+        }
+    }
+    let owner = bytes_of(doc.get(enc, "O"))
+    let user = bytes_of(doc.get(enc, "U"))
+    if v >= 5 { return Lock { key: key_256(doc.get(enc, "UE"), user, r)?, cipher } }
+    if v == 0 || owner.len() < 32 || user.len() < 16 { fail Error.Encrypted }
+    let size = if v == 1 || r < 3 { 5 } else { std.num.clamp(bits / 8, 5, 16) }
+    let id: Vec<u8> = []
+    if doc.get(trailer, "ID") is .Arr(items) {
+        if items.len() > 0 { id = bytes_of(doc.resolve(items[0].clone())) }
+    }
+    let m: Vec<u8> = []
+    m.push_bytes(PAD[0..])
+    m.push_bytes(owner.view_of()[..32])
+    let p: i64 = match doc.get(enc, "P") {
+        .Int(x) => x,
+        .Real(x) => x.to_i64(),
+        _ => 0,
+    }
+    let word = (p & 0xFFFFFFFF).to_u64()
+    for i in 0..4 { m.push(((word >> (i * 8)) & 255).to_u8()) }
+    m.push_bytes(id)
+    if r >= 4 && doc.get(enc, "EncryptMetadata") is .Bool(false) {
+        for _ in 0..4 { m.push(255) }
+    }
+    let h = std.crypto.md5(m)
+    if r >= 3 {
+        for _ in 0..50 { h = std.crypto.md5(h[0..size]) }
+    }
+    let key: Vec<u8> = []
+    key.push_bytes(h[0..size])
+    // The stored value only comes out right if the empty password is the right one.
+    if r < 3 {
+        if !std.bytes.eq(rc4(key, PAD[0..]), user.view_of()[..32]) { fail Error.Encrypted }
+    } else {
+        let t: Vec<u8> = []
+        t.push_bytes(PAD[0..])
+        t.push_bytes(id)
+        let c: Vec<u8> = []
+        c.push_bytes(std.crypto.md5(t)[0..])
+        for i in 0..20 {
+            let k: Vec<u8> = []
+            for b in key { k.push(b ^ i.to_u8()) }
+            c = rc4(k, c)
+        }
+        if !std.bytes.eq(c, user.view_of()[..16]) { fail Error.Encrypted }
+    }
+    Lock { key, cipher }
+}
+
+priv fn key_256(ue: Obj, user: Vec<u8>, r: u64) -> Vec<u8> fails { Error } {
+    let wrapped = bytes_of(ue)
+    if user.len() < 48 || wrapped.len() < 32 { fail Error.Encrypted }
+    let u = user.view_of()
+    if !std.bytes.eq(hash_256(u[32..40], r), u[..32]) { fail Error.Encrypted }
+    let k = Aes.new(hash_256(u[40..48], r))
+    let iv: [u8; 16] = [0; 16]
+    k.decrypt(wrapped.view_of()[..32], iv)
+}
+
+/// The password hash for an empty password: SHA-256, and for revision 6 the rounds of algorithm 2.B.
+priv fn hash_256(salt: [u8], r: u64) -> Vec<u8> {
+    let k: Vec<u8> = []
+    k.push_bytes(std.crypto.sha256(salt)[0..])
+    if r < 6 { return k }
+    let round: u64 = 0
+    while true {
+        let block: Vec<u8> = []
+        for _ in 0..64 { block.push_bytes(k) }
+        let e = Aes.new(k.view_of()[..16]).encrypt(block, k.view_of()[16..32])
+        let sum: u64 = 0
+        for i in 0..16 { sum += e[i].to_u64() }
+        k.clear()
+        if sum % 3 == 0 {
+            k.push_bytes(std.crypto.sha256(e)[0..])
+        } else if sum % 3 == 1 {
+            k.push_bytes(std.crypto.sha384(e)[0..])
+        } else {
+            k.push_bytes(std.crypto.sha512(e)[0..])
+        }
+        round += 1
+        if round >= 64 && e[e.len() - 1].to_u64() + 32 <= round { break }
+    }
+    k.truncate(32)
+    k
+}
+
+/// The plain bytes of a stream belonging to object `id` (number * 65536 + generation).
+pub fn Lock.open(l: Lock, data: [u8], id: u64) -> Vec<u8> {
+    let key: Vec<u8> = []
+    key.push_bytes(l.key)
+    if l.cipher is .Rc4 || l.cipher is .Aes128 {
+        let num = id >> 16
+        for i in 0..3 { key.push(((num >> (i * 8)) & 255).to_u8()) }
+        key.push((id & 255).to_u8())
+        key.push(((id >> 8) & 255).to_u8())
+        if l.cipher is .Aes128 { key.push_bytes(b"sAlT") }
+        let size = std.num.min(l.key.len() + 5, 16)
+        let h = std.crypto.md5(key)
+        key.clear()
+        key.push_bytes(h[0..size])
+    }
+    match l.cipher {
+        .Plain => {
+            let out: Vec<u8> = []
+            out.push_bytes(data)
+            out
+        }
+        .Rc4 => rc4(key, data),
+        _ => {
+            if data.len() < 32 { return [] }
+            let out = Aes.new(key).decrypt(data[16..], data[..16])
+            // The last byte says how many padding bytes there are. Ignore it if it cannot be right.
+            let pad = if out.is_empty() { 0 } else { out[out.len() - 1].to_u64() }
+            if pad >= 1 && pad <= 16 && pad <= out.len() { out.truncate(out.len() - pad) }
+            out
+        }
+    }
+}
+
+pub fn rc4(key: [u8], data: [u8]) -> Vec<u8> {
+    let s: Vec<u8> = []
+    for i in 0..256 { s.push(i.to_u8()) }
+    let j: u64 = 0
+    for i in 0..256 {
+        j = (j + s[i].to_u64() + key[i % key.len()].to_u64()) & 255
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+    }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let a: u64 = 0
+    let b: u64 = 0
+    for c in data {
+        a = (a + 1) & 255
+        b = (b + s[a].to_u64()) & 255
+        let t = s[a]
+        s[a] = s[b]
+        s[b] = t
+        out.push(c ^ s[(s[a].to_u64() + s[b].to_u64()) & 255])
+    }
+    out
+}
+
+/// AES in CBC mode, with its tables worked out when a key is set up.
+pub struct Aes {
+    round_keys: Vec<u8>
+    rounds: u64
+    sbox: Vec<u8>
+    inverse: Vec<u8>
+    /// Products by 9, 11, 13 and 14, one after the other.
+    times: Vec<u8>
+}
+
+priv fn double(x: u8) -> u8 {
+    let w = x.to_u32() << 1
+    ((if w > 255 { w ^ 0x11B } else { w }) & 255).to_u8()
+}
+
+priv fn mul(x: u8, by: u64) -> u8 {
+    let out: u8 = 0
+    let p = x
+    let k = by
+    while k > 0 {
+        if (k & 1) == 1 { out = out ^ p }
+        p = double(p)
+        k = k >> 1
+    }
+    out
+}
+
+/// `key` is 16 or 32 bytes.
+pub fn Aes.new(key: [u8]) -> Aes {
+    let sbox: Vec<u8> = Vec.filled(256, 0x63)
+    let inverse: Vec<u8> = Vec.filled(256, 0)
+    // 3 generates every non-zero element, and its inverse walks the other way round.
+    let p: u8 = 1
+    let q: u8 = 1
+    while true {
+        p = mul(p, 3)
+        q = mul(q, 0xF6)
+        let x = q.to_u32()
+        let y = x ^ (x << 1) ^ (x << 2) ^ (x << 3) ^ (x << 4)
+        sbox[p.to_u64()] = (((y ^ (y >> 8)) & 255) ^ 0x63).to_u8()
+        if p == 1 { break }
+    }
+    for i in 0..256 { inverse[sbox[i].to_u64()] = i.to_u8() }
+    let times: Vec<u8> = Vec.with_capacity(1024)
+    for by in [9u64, 11, 13, 14] {
+        for i in 0..256 { times.push(mul(i.to_u8(), by)) }
+    }
+    let n = key.len() / 4
+    let rounds = n + 6
+    let w: Vec<u8> = []
+    w.push_bytes(key)
+    let rcon: u8 = 1
+    for i in n..(rounds + 1) * 4 {
+        let t: [u8; 4] = [w[i * 4 - 4], w[i * 4 - 3], w[i * 4 - 2], w[i * 4 - 1]]
+        if i % n == 0 {
+            t = [sbox[t[1].to_u64()] ^ rcon, sbox[t[2].to_u64()], sbox[t[3].to_u64()], sbox[t[0].to_u64()]]
+            rcon = double(rcon)
+        } else if n > 6 && i % n == 4 {
+            t = [sbox[t[0].to_u64()], sbox[t[1].to_u64()], sbox[t[2].to_u64()], sbox[t[3].to_u64()]]
+        }
+        for k in 0..4 { w.push(w[(i - n) * 4 + k] ^ t[k]) }
+    }
+    Aes { round_keys: w, rounds, sbox, inverse, times }
+}
+
+/// Whole blocks only; a partial last block is dropped.
+pub fn Aes.decrypt(a: Aes, data: [u8], iv: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let s: [u8; 16] = [0; 16]
+    let t: [u8; 16] = [0; 16]
+    let at: u64 = 0
+    while at + 16 <= data.len() {
+        for i in 0..16 { s[i] = data[at + i] ^ a.round_keys[a.rounds * 16 + i] }
+        let r = a.rounds
+        while r > 0 {
+            r -= 1
+            for i in 0..16 { t[(i + (i % 4) * 4) % 16] = a.inverse[s[i].to_u64()] }
+            for i in 0..16 { s[i] = t[i] ^ a.round_keys[r * 16 + i] }
+            if r == 0 { break }
+            for c in 0..4 {
+                let b0 = s[c * 4].to_u64()
+                let b1 = s[c * 4 + 1].to_u64()
+                let b2 = s[c * 4 + 2].to_u64()
+                let b3 = s[c * 4 + 3].to_u64()
+                s[c * 4] = a.times[768 + b0] ^ a.times[256 + b1] ^ a.times[512 + b2] ^ a.times[b3]
+                s[c * 4 + 1] = a.times[b0] ^ a.times[768 + b1] ^ a.times[256 + b2] ^ a.times[512 + b3]
+                s[c * 4 + 2] = a.times[512 + b0] ^ a.times[b1] ^ a.times[768 + b2] ^ a.times[256 + b3]
+                s[c * 4 + 3] = a.times[256 + b0] ^ a.times[512 + b1] ^ a.times[b2] ^ a.times[768 + b3]
+            }
+        }
+        for i in 0..16 { out.push(s[i] ^ (if at == 0 { iv[i] } else { data[at - 16 + i] })) }
+        at += 16
+    }
+    out
+}
+
+pub fn Aes.encrypt(a: Aes, data: [u8], iv: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let s: [u8; 16] = [0; 16]
+    let t: [u8; 16] = [0; 16]
+    for i in 0..16 { s[i] = iv[i] }
+    let at: u64 = 0
+    while at + 16 <= data.len() {
+        for i in 0..16 { s[i] = s[i] ^ data[at + i] ^ a.round_keys[i] }
+        for r in 1..a.rounds + 1 {
+            for i in 0..16 { t[i] = a.sbox[s[(i + (i % 4) * 4) % 16].to_u64()] }
+            for c in 0..4 {
+                let b0 = t[c * 4]
+                let b1 = t[c * 4 + 1]
+                let b2 = t[c * 4 + 2]
+                let b3 = t[c * 4 + 3]
+                if r < a.rounds {
+                    let all = b0 ^ b1 ^ b2 ^ b3
+                    t[c * 4] = b0 ^ all ^ double(b0 ^ b1)
+                    t[c * 4 + 1] = b1 ^ all ^ double(b1 ^ b2)
+                    t[c * 4 + 2] = b2 ^ all ^ double(b2 ^ b3)
+                    t[c * 4 + 3] = b3 ^ all ^ double(b3 ^ b0)
+                }
+            }
+            for i in 0..16 { s[i] = t[i] ^ a.round_keys[r * 16 + i] }
+        }
+        out.push_bytes(s[0..])
+        at += 16
+    }
+    out
+}

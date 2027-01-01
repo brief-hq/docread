@@ -1,0 +1,38 @@
+namespace docread.docx
+
+priv const CHUNK: u64 = 65_536
+
+/// The tokens of one XML part.
+struct Source {
+    scanner: xml.Scanner
+    data: Vec<u8>
+    at: u64
+}
+
+fn Source.new(move data: Vec<u8>) -> Source {
+    // Duplicate attributes are an error in XML, and no limit is needed on a part of bounded size.
+    let options = xml.Options { max_token_bytes: std.u64.MAX, max_attributes: 4_096 }
+    Source { scanner: xml.Scanner.with_options(options), data: data, at: 0 }
+}
+
+/// The bytes that the last token's spans point into.
+fn Source.buffer(s: Source) -> [u8] { s.scanner.buffer() }
+
+fn Source.next(mut s: Source) -> Option<xml.Token> fails { Error } {
+    loop {
+        let step = s.scanner.next() catch { _ => fail Error.BadXml { at: s.scanner.offset() } }
+        match step {
+            .Token { token } => return .Some(token),
+            .Eof => return .None,
+            .NeedMore => {
+                if s.at == s.data.len() {
+                    s.scanner.finish()
+                } else {
+                    let to = std.num.min(s.at + CHUNK, s.data.len())
+                    s.scanner.push(s.data[s.at..to])
+                    s.at = to
+                }
+            }
+        }
+    }
+}

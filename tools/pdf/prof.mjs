@@ -1,0 +1,1 @@
+import fs from 'fs';const{run}=await import('/work/ev/call.mjs');const m=new WebAssembly.Module(fs.readFileSync('/work/cjk.wasm'));const t=Date.now();const r=run(m,fs.readFileSync(process.argv[2]));console.log(Date.now()-t,'ms',r===null?'refused':r.length+' chars')

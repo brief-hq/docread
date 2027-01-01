@@ -1,0 +1,5 @@
+// Chinese, Japanese and Korean letters: overlap of letter pairs with PDFium, for us and for PDF.js
+import fs from 'fs';const rd=x=>new Map(fs.readFileSync(x,'utf8').trim().split('\n').map(JSON.parse).map(o=>[o.f,o.t||'']));const P=rd('pdfium.jsonl'),J=rd('pdfjs.jsonl'),N=rd('pdf-now.jsonl');
+const R=/[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/gu;const g=s=>{const a=s.normalize('NFKC').match(/[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]{2,}/gu)||[];const m=new Map();for(const w of a)for(let i=0;i+1<w.length;i++){const k=w.slice(i,i+2);m.set(k,(m.get(k)||0)+1)}return m};
+let n=0,t=0,a=0,b=0,ze=0,z2=0;for(const[f,p]of P){if((p.match(R)||[]).length<100)continue;const G=g(p),A=g(N.get(f)),B=g(J.get(f));let T=0,x=0,y=0;for(const[k,v]of G){T+=v;x+=Math.min(v,A.get(k)||0);y+=Math.min(v,B.get(k)||0)}if(!T)continue;n++;t+=T;a+=x;b+=y;if(x<T*.5){ze++;console.log('we miss',f.slice(-50),x,T,y)}if(y<T*.5)z2++}
+console.log('files',n,'pairs',t,'ours',(a/t).toFixed(3),'pdfjs',(b/t).toFixed(3),'files mostly missing: ours',ze,'pdfjs',z2)

@@ -1,0 +1,135 @@
+/// Works out what text a TrueType or OpenType font's glyphs stand for, from its `cmap` and `post` tables.
+namespace docread.pdf
+
+/// Glyph number to code point (0 is unknown), and the font's own code maps.
+pub struct Sfnt {
+    pub glyph_text: Vec<u32>
+    /// Byte code to glyph, from the symbol (3,0) map; empty if there is none.
+    pub symbol: Vec<u32>
+    /// Byte code to glyph, from the Macintosh (1,0) map.
+    pub mac: Vec<u32>
+}
+
+priv fn table_at(d: [u8], tag: str) -> Option<u64> {
+    let n = be(d, 4, 2)?
+    let w: [u8] = tag
+    for i in 0..n {
+        let at = 12 + i * 16
+        if at + 16 > d.len() { return .None }
+        if std.bytes.eq(d[at..at + 4], w) { return be(d, at + 8, 4) }
+    }
+    .None
+}
+
+/// Adds every (code, glyph) pair of the cmap subtable at `at` to `out`, taking at most `steps` steps.
+priv fn read_subtable(d: [u8], at: u64, mut steps: u64, mut out: Vec<(u32, u32)>) {
+    let kind = be(d, at, 2) ?? 99
+    if kind == 0 {
+        for c in 0..256 { push_pair(c, be(d, at + 6 + c, 1) ?? 0, mut out) }
+    } else if kind == 4 {
+        let segs = (be(d, at + 6, 2) ?? 0) / 2
+        for s in 0..segs {
+            let end = be(d, at + 14 + s * 2, 2) ?? 0
+            let start = be(d, at + 16 + (segs + s) * 2, 2) ?? 1
+            let delta = be(d, at + 16 + (segs * 2 + s) * 2, 2) ?? 0
+            let slot = at + 16 + (segs * 3 + s) * 2
+            let offset = be(d, slot, 2) ?? 0
+            let c = start
+            while c <= end && c < 0xFFFF && steps > 0 {
+                steps -= 1
+                let g = if offset == 0 { (c + delta) & 0xFFFF } else {
+                    let raw = be(d, slot + offset + (c - start) * 2, 2) ?? 0
+                    if raw == 0 { 0 } else { (raw + delta) & 0xFFFF }
+                }
+                push_pair(c, g, mut out)
+                c += 1
+            }
+        }
+    } else if kind == 6 {
+        let first = be(d, at + 6, 2) ?? 0
+        for i in 0..(be(d, at + 8, 2) ?? 0) { push_pair(first + i, be(d, at + 10 + i * 2, 2) ?? 0, mut out) }
+    } else if kind == 12 {
+        for i in 0..std.num.min(be(d, at + 12, 4) ?? 0, 100_000) {
+            let g = at + 16 + i * 12
+            let start = be(d, g, 4) ?? 1
+            let end = be(d, g + 4, 4) ?? 0
+            let first = be(d, g + 8, 4) ?? 0
+            let c = start
+            while c <= end && c <= 0x10FFFF && steps > 0 {
+                steps -= 1
+                push_pair(c, first + (c - start), mut out)
+                c += 1
+            }
+        }
+    }
+}
+
+priv fn push_pair(c: u64, g: u64, mut out: Vec<(u32, u32)>) {
+    if g != 0 && g < 65536 { out.push((c.to_u32(), g.to_u32())) }
+}
+
+pub fn read_sfnt(d: [u8], mut glyphs: Map<str, u32>) -> Sfnt {
+    let out = Sfnt { glyph_text: [], symbol: [], mac: [] }
+    let steps: u64 = 1_000_000
+    if table_at(d, "cmap") is .Some(cmap) {
+        for i in 0..std.num.min(be(d, cmap + 2, 2) ?? 0, 64) {
+            let rec = cmap + 4 + i * 8
+            let platform = be(d, rec, 2) ?? 9
+            let encoding = be(d, rec + 2, 2) ?? 9
+            let pairs: Vec<(u32, u32)> = []
+            read_subtable(d, cmap + (be(d, rec + 4, 4) ?? d.len()), mut steps, mut pairs)
+            if platform == 3 && encoding == 0 {
+                out.symbol = byte_map(pairs)
+            } else if platform == 1 {
+                out.mac = byte_map(pairs)
+            } else if platform == 0 || platform == 3 && (encoding == 1 || encoding == 10) {
+                for (c, g) in pairs { set_glyph(mut out.glyph_text, g, c) }
+            }
+        }
+    }
+    if table_at(d, "post") is .Some(post) {
+        if (be(d, post, 4) ?? 0) == 0x20000 { read_post(d, post, mut glyphs, mut out.glyph_text) }
+    }
+    out
+}
+
+/// Symbol fonts put their codes at F000 to F0FF.
+priv fn byte_map(pairs: Vec<(u32, u32)>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(256, 0)
+    for (c, g) in pairs {
+        let low = if c >= 0xF000 && c < 0xF100 { c - 0xF000 } else { c }
+        if low < 256 { out[low.to_u64()] = g }
+    }
+    out
+}
+
+/// The first code point wins, except that one a reader would type beats a compatibility form.
+priv fn set_glyph(mut out: Vec<u32>, g: u32, c: u32) {
+    if c < 32 || c >= 0xE000 && c < 0xF900 { return }
+    let i = g.to_u64()
+    while out.len() <= i { out.push(0) }
+    if out[i] == 0 || out[i] == 0xA0 || out[i] == 0xAD { out[i] = c }
+}
+
+/// Glyph names, for glyphs the cmap does not cover.
+priv fn read_post(d: [u8], post: u64, mut glyphs: Map<str, u32>, mut out: Vec<u32>) {
+    let count = be(d, post + 32, 2) ?? 0
+    let names: Vec<(u64, u64)> = []
+    let at = post + 34 + count * 2
+    while names.len() < 65536 && at < d.len() {
+        let n = d[at].to_u64()
+        if at + 1 + n > d.len() { break }
+        names.push((at + 1, n))
+        at += 1 + n
+    }
+    if glyphs.is_empty() { glyphs = glyph_table() }
+    for g in 0..count {
+        let k = be(d, post + 34 + g * 2, 2) ?? 0
+        if k >= 3 && k <= 97 {
+            set_glyph(mut out, g.to_u32(), (k + 29).to_u32())
+        } else if k >= 258 && k - 258 < names.len() {
+            let (from, len) = names[k - 258]
+            set_glyph(mut out, g.to_u32(), glyph_char(glyphs, std.text.from_utf8_lossy(d[from..from + len])))
+        }
+    }
+}

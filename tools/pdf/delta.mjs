@@ -1,0 +1,3 @@
+// delta.mjs A B: files whose text changed between two runs, with the first changed line of each
+import fs from 'fs';const[,,a,b,n=25]=process.argv;const rd=x=>new Map(fs.readFileSync(`/work/cur/${x}.jsonl`,'utf8').trim().split('\n').map(JSON.parse).map(o=>[o.f,o.t??'ERR']));const A=rd(a),B=rd(b);let k=0;
+for(const[f,t]of B){const o=A.get(f);if(o===t)continue;if(k++<+n){const x=o.split('\n'),y=t.split('\n');const i=y.findIndex((l,i)=>l!==x[i]);console.log(f.replace('/corpus/','').slice(-60),JSON.stringify((x[i]||'').slice(0,90)),'=>',JSON.stringify((y[i]||'').slice(0,90)))}}console.log(k,'files changed')

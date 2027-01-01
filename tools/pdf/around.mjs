@@ -1,0 +1,3 @@
+// around.mjs FILE...: where our text has unknown letters, and the same neighbourhood in PDFium
+import fs from 'fs';const rd=x=>fs.readFileSync(x,'utf8').trim().split('\n').map(JSON.parse);const P=rd('/work/ref/pdfium.jsonl'),N=rd('/work/cur/now.jsonl'),J=rd('/work/ref/pdfjs.jsonl');
+for(const p of process.argv.slice(2)){const g=A=>(A.find(o=>o.f.includes(p))?.t||'');const b=g(N);const i=Math.max(0,b.search(/\ufffd/)-60);console.log('##',p,'\n ours  ',JSON.stringify(b.slice(i,i+230)));const key=b.slice(Math.max(0,b.search(/\ufffd/)-25),b.search(/\ufffd/)).trim();for(const[n,A]of[['pdfium',P],['pdfjs ',J]]){const a=g(A);const k=key?a.indexOf(key.split('\n').pop()):0;const s=Math.max(0,(k<0?0:k)-10);console.log(' '+n,JSON.stringify(a.slice(s,s+230)))}}

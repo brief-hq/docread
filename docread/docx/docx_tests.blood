@@ -1,0 +1,90 @@
+namespace docread.docx
+
+priv const W: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\""
+
+priv fn packed(parts: [(str, str)]) -> Vec<u8> {
+    let z = zip.Archive.new()
+    for p in parts { z.put(p.0, p.1, .Deflated) catch { _ => {} } }
+    zip.Archive.to_bytes(z)
+}
+
+/// The text of a document with this body.
+priv fn read(body: str) -> str fails { Error } {
+    let xml = "<w:document $W><w:body>$body</w:body></w:document>"
+    let file = packed([("word/document.xml", xml)])
+    text(file, Limits {})?.text
+}
+
+priv fn p(t: str) -> str { "<w:p><w:r><w:t>$t</w:t></w:r></w:p>" }
+
+test "tracked changes read as accepted, and a deleted paragraph mark joins two paragraphs" {
+    assert read("<w:p><w:pPr><w:rPr><w:del/></w:rPr></w:pPr><w:r><w:t>a</w:t></w:r><w:del><w:r><w:delText>x</w:delText></w:r></w:del></w:p><w:p><w:ins><w:r><w:t>b</w:t></w:r></w:ins><w:moveFrom><w:r><w:t>y</w:t></w:r></w:moveFrom></w:p>")? == "ab\n"
+}
+
+test "a table inside a cell leaves the rest of the outer row in place" {
+    let one = p("1")
+    let two = p("2")
+    let end = p("end")
+    let inner = "<w:tbl><w:tr><w:tc>$one</w:tc><w:tc>$two</w:tc></w:tr></w:tbl>"
+    assert read("<w:tbl><w:tr><w:tc>$inner$end</w:tc><w:tc>$two</w:tc></w:tr></w:tbl>")? == "1\t2\nend\t2\n"
+}
+
+test "a field shows its result, and one that never ends loses no text" {
+    let begin = "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>"
+    let split = "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>"
+    let end = "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
+    let code = "<w:r><w:t>code</w:t></w:r>"
+    let shown = "<w:r><w:t>shown</w:t></w:r>"
+    assert read("<w:p>$begin$code$begin$code$split$shown$end$split$shown$end</w:p>")? == "shown\n"
+    assert read("<w:p>$begin$shown</w:p>")? == "shown\n"
+}
+
+test "a text box is read once, after the paragraph it is anchored in" {
+    let compat = "xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\""
+    let inside = p("box")
+    let both = "<mc:AlternateContent $compat><mc:Choice><w:txbxContent>$inside</w:txbxContent></mc:Choice><mc:Fallback><w:txbxContent>$inside</w:txbxContent></mc:Fallback></mc:AlternateContent>"
+    assert read("<w:p><w:r><w:t>be</w:t>$both<w:t>fore</w:t></w:r></w:p>")? == "before\nbox\n"
+}
+
+test "properties in the wrong place neither hide text nor trap" {
+    assert read("<w:p><w:r><w:pPr><w:rPr><w:del/></w:rPr></w:pPr><w:t>a</w:t></w:r></w:p>")? == "a\n"
+}
+
+test "symbol fonts read as Unicode, as a symbol and as text" {
+    assert read("<w:p><w:r><w:sym w:font=\"Wingdings\" w:char=\"F0FE\"/></w:r><w:r><w:rPr><w:rFonts w:ascii=\"Symbol\"/></w:rPr><w:t>abp</w:t></w:r><w:r><w:t>abp</w:t></w:r></w:p>")? == "🗹αβπabp\n"
+}
+
+test "hidden text is left out with a warning" {
+    let xml = "<w:document $W><w:body><w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>x</w:t></w:r><w:r><w:rPr><w:vanish w:val=\"0\"/></w:rPr><w:t>a</w:t></w:r></w:p></w:body></w:document>"
+    let t = text(packed([("word/document.xml", xml)]), Limits {})?
+    assert t.text == "a\n" && t.warnings == [Warning.HiddenText]
+}
+
+test "notes follow the body in the order they are cited, each once" {
+    let ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let rels = "<Relationships><Relationship Type=\"$ns/footnotes\" Target=\"/word/Notes.xml\"/></Relationships>"
+    let main = "<w:document $W><w:body><w:p><w:r><w:footnoteReference w:id=\"2\"/><w:footnoteReference w:id=\"1\"/><w:footnoteReference w:id=\"2\"/></w:r></w:p></w:body></w:document>"
+    let one = p("one")
+    let two = p("two")
+    let notes = "<w:footnotes $W><w:footnote w:id=\"1\">$one</w:footnote><w:footnote w:id=\"2\">$two</w:footnote><w:footnote w:id=\"3\">$one</w:footnote></w:footnotes>"
+    let file = packed([("word/document.xml", main), ("word/_rels/document.xml.rels", rels), ("word/notes.xml", notes)])
+    assert text(file, Limits {})?.text == "\ntwo\none\n"
+}
+
+test "text over the limit is cut between characters, with a warning" {
+    let body = p("ééé")
+    let file = packed([("word/document.xml", "<w:document $W><w:body>$body</w:body></w:document>")])
+    let t = text(file, Limits { text_bytes: 3 })?
+    assert t.text == "é" && t.warnings == [Warning.Truncated]
+}
+
+test "too deep, badly nested, damaged and foreign files are refused" {
+    let many = ""
+    for _ in 0..600 { many = "$many<w:p>" }
+    assert (try read(many)) is .Err(.TooDeep)
+    assert (try read("<w:p></w:r>")) is .Err(.BadXml { .. })
+    assert (try text(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1 doc", Limits {})) is .Err(.LegacyDoc)
+    assert (try text(b"%PDF-1.7", Limits {})) is .Err(.NotDocx)
+    let file = packed([("word/document.xml", "<w:document $W/>")])
+    assert (try text(file[..file.len() - 9], Limits {})) is .Err(.Zip { .. })
+}

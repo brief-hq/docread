@@ -1,0 +1,9 @@
+/// The WebAssembly build of `docread`. Not part of the library.
+Package {
+    name: "docread_wasm"
+    src: "."
+    entry: "docread_wasm.root"
+    caps: []
+    ffi: Ffi { symbols: ["docread_text"] }
+    deps: [Dep { name: "docread", caps: [] }]
+}

@@ -1,0 +1,471 @@
+namespace docread.docx
+
+/// An XML vocabulary this reader knows.
+@derive(Copy, Eq)
+enum Space { Other, Word, Math, Compat }
+
+/// Every tag may have to look through all of them.
+priv const MAX_BINDINGS: u64 = 64
+
+struct Binding { prefix: Vec<u8>, space: Space }
+
+/// What an open element means for the text.
+@derive(Copy, Eq)
+enum Kind {
+    Plain
+    /// Everything inside is left out.
+    Skip
+    Para
+    ParaProps
+    ParaMark
+    Run
+    RunProps
+    /// `w:t` or `m:t`, whose character data is text.
+    Chars
+    Row
+    RowProps
+    Cell
+    /// A text box. Its text moves to the end of the paragraph it is anchored in.
+    Box
+    /// `mc:AlternateContent`, until `done` is set by a branch with text in it.
+    Alternate
+    Branch
+    /// Brackets in a formula.
+    Brackets { open: u32, close: u32, between: u32, used: bool }
+    BracketProps
+    /// An operator such as a sum or an integral.
+    Operator { sign: u32 }
+    Note { id: i64, separator: bool }
+}
+
+@derive(Copy)
+struct Frame {
+    kind: Kind
+    /// Where the tag name starts in `Story.names`.
+    name: u64
+    /// Length of `Story.out` at the start.
+    at: u64
+    /// Length of `Story.boxes` at the start.
+    boxes: u64
+    bindings: u64
+    preserve: bool
+    /// The symbol font of a run, or 0.
+    font: u8
+    /// Directly in a table row, not in one of its cells.
+    row: bool
+    /// Deleted paragraph mark, dropped capital, deleted row, hidden run, or a finished `mc:AlternateContent`.
+    done: bool
+}
+
+@derive(Copy)
+struct Field {
+    at: u64
+    /// Before the separator, where the field's instruction is.
+    code: bool
+}
+
+@derive(Copy)
+struct NoteSpan { id: i64, from: u64, to: u64 }
+
+/// Reads parts of a document and collects their text.
+struct Story {
+    out: std.bytes.Bytes
+    warnings: Vec<Warning>
+    /// Ids of the cited footnotes and endnotes, in order.
+    foot: Vec<i64>
+    end: Vec<i64>
+    frames: Vec<Frame>
+    /// The names of the open elements, to check the end tags.
+    names: std.bytes.Bytes
+    bindings: Vec<Binding>
+    /// One more than the index in `bindings` that the last prefix was found at, or 0. Most tags have the same prefix.
+    recent: u64
+    fields: Vec<Field>
+    /// Text boxes that wait for the end of their paragraph.
+    boxes: std.bytes.Bytes
+    chars: std.bytes.Bytes
+    hidden: u64
+    /// How much text has been written, including text that moved or was removed since.
+    written: u64
+    spans: Vec<NoteSpan>
+}
+
+fn Story.new() -> Story {
+    Story {
+        out: std.bytes.Bytes.new(), warnings: [], foot: [], end: [], frames: [], names: std.bytes.Bytes.new(), bindings: [], recent: 0, fields: [],
+        boxes: std.bytes.Bytes.new(), chars: std.bytes.Bytes.new(), hidden: 0, written: 0, spans: [],
+    }
+}
+
+/// Reads one part whose root element is `w:root`.
+fn Story.read(mut s: Story, move data: Vec<u8>, root: str, limits: Limits) fails { Error } {
+    let src = Source.new(move data)
+    let seen = false
+    while src.next()? is .Some(t) {
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                let buf = src.buffer()
+                let empty = t.kind is .EmptyTag
+                if s.frames.len() == 0 {
+                    if seen { fail Error.BadXml { at: src.scanner.offset() } }
+                    seen = true
+                    s.open(t, buf)
+                    if !(s.frames[0].kind is .Plain && t.named(buf, root)) || s.space(t.prefix(buf)) != .Word { fail .NotDocx }
+                } else {
+                    s.open(t, buf)
+                }
+                if s.frames.len() > limits.depth || s.bindings.len() > MAX_BINDINGS { fail .TooDeep }
+                if empty { s.close() }
+            }
+            .EndTag => {
+                let n = s.frames.len()
+                if n == 0 || s.names.view_range(s.frames[n - 1].name, s.names.len()) != t.qualified(src.buffer()) {
+                    fail Error.BadXml { at: src.scanner.offset() }
+                }
+                s.close()
+            }
+            .Text => if s.in_chars() { xml.decode_into(t.content(src.buffer()), mut s.chars) },
+            .Cdata => if s.in_chars() { s.chars.push_bytes(t.content(src.buffer())) },
+            _ => {}
+        }
+        // Text boxes wait in `boxes`, so this is a little late but still bounds the memory.
+        if s.out.len() > limits.text_bytes { break }
+    }
+    if s.frames.len() > 0 && s.out.len() <= limits.text_bytes || !seen { fail Error.BadXml { at: src.scanner.offset() } }
+    s.out.push_bytes(s.boxes)
+    s.boxes.clear()
+    s.frames.clear()
+    s.names.clear()
+    s.bindings.clear()
+    s.recent = 0
+    s.fields.clear()
+    s.hidden = 0
+}
+
+/// Reads a notes part and keeps the cited notes, in the order they are cited.
+fn Story.notes(mut s: Story, move data: Vec<u8>, root: str, limits: Limits) fails { Error } {
+    let body = std.mem.take(mut s.out)
+    let room = Limits { text_bytes: std.num.max(limits.text_bytes, body.len()) - body.len(), depth: limits.depth }
+    s.spans.clear()
+    s.read(move data, root, room)?
+    let all = std.mem.take(mut s.out)
+    s.out = body
+    std.sort.sort_by_key(mut s.spans) { n => n.id }
+    let cited = if root == "footnotes" { s.foot.clone() } else { s.end.clone() }
+    for id in cited {
+        let lo: u64 = 0
+        let hi = s.spans.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if s.spans[mid].id < id { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < s.spans.len() && s.spans[lo].id == id {
+            s.out.push_bytes(all.view_range(s.spans[lo].from, s.spans[lo].to))
+            // A note that is cited twice is listed once.
+            s.spans[lo].to = s.spans[lo].from
+        }
+    }
+}
+
+priv fn Story.in_chars(s: Story) -> bool {
+    s.frames.len() > 0 && s.frames[s.frames.len() - 1].kind is .Chars
+}
+
+priv fn Story.space(mut s: Story, prefix: [u8]) -> Space {
+    if s.recent > 0 && s.bindings[s.recent - 1].prefix.view_of() == prefix { return s.bindings[s.recent - 1].space }
+    let i = s.bindings.len()
+    while i > 0 {
+        i -= 1
+        if s.bindings[i].prefix.view_of() == prefix {
+            s.recent = i + 1
+            return s.bindings[i].space
+        }
+    }
+    .Other
+}
+
+priv fn space_of(uri: str) -> Space {
+    match uri {
+        "http://schemas.openxmlformats.org/wordprocessingml/2006/main" | "http://purl.oclc.org/ooxml/wordprocessingml/main" => .Word,
+        "http://schemas.openxmlformats.org/officeDocument/2006/math" | "http://purl.oclc.org/ooxml/officeDocument/math" => .Math,
+        "http://schemas.openxmlformats.org/markup-compatibility/2006" => .Compat,
+        _ => .Other,
+    }
+}
+
+priv fn Story.open(mut s: Story, t: xml.Token, buf: [u8]) {
+    let n = s.frames.len()
+    let f = Frame {
+        kind: .Skip, name: s.names.len(), at: s.out.len(), boxes: s.boxes.len(), bindings: s.bindings.len(),
+        preserve: false, font: 0, row: false, done: false,
+    }
+    s.names.push_bytes(t.qualified(buf))
+    let parent: Kind = .Plain
+    if n > 0 {
+        let up = s.frames[n - 1]
+        parent = up.kind
+        f.preserve = up.preserve
+        f.font = up.font
+        f.row = up.row
+    }
+    if parent is .Skip || parent is .Chars {
+        s.frames.push(f)
+        return
+    }
+    let attrs = t.attrs(buf)
+    while attrs.next(buf) is .Some(a) {
+        if buf[a.name_start] != 'x' { continue }
+        let name = a.qualified(buf)
+        if name.starts_with(b"xmlns") && (name.len == 5 || name[5] == ':') {
+            let prefix: [u8] = if name.len == 5 { [] } else { name[6..] }
+            let space = space_of(a.value(buf))
+            // Only names this reader knows matter, and what hides them.
+            if space != .Other || s.space(prefix) != .Other {
+                s.bindings.push(Binding { prefix: prefix.to_vec(), space: space })
+                s.recent = 0
+            }
+        } else if name == b"xml:space" {
+            f.preserve = a.raw_value(buf) == b"preserve"
+        }
+    }
+    let local = std.text.from_utf8_slice(t.local(buf)) ?? ""
+    f.kind = match s.space(t.prefix(buf)) {
+        .Word => s.word(t, buf, local, parent),
+        .Math => s.math(t, buf, local, parent),
+        .Compat => {
+            if local == "AlternateContent" { .Alternate }
+            else if parent is .Alternate { if s.frames[n - 1].done { .Skip } else { .Branch } }
+            else { .Plain }
+        }
+        .Other => .Plain,
+    }
+    // `written` at the start of a branch tells whether it has text.
+    if f.kind is .Branch { f.boxes = s.written }
+    if f.kind is .Row { f.row = true }
+    if f.kind is .Cell || f.kind is .Box { f.row = false }
+    if f.kind is .Chars { s.chars.clear() }
+    s.frames.push(f)
+}
+
+/// Whether an on/off property is on: it is unless its value says otherwise.
+priv fn is_on(t: xml.Token, buf: [u8]) -> bool {
+    match value(t, buf, "val") { "0" | "false" | "off" => false, _ => true }
+}
+
+priv fn Story.word(mut s: Story, t: xml.Token, buf: [u8], local: str, parent: Kind) -> Kind {
+    // Inside properties only a few flags matter.
+    let flag = match parent {
+        // A dropped capital is a paragraph of its own, but reads as part of the next one.
+        .ParaProps => if local == "rPr" { return .ParaMark } else {
+            local == "framePr" && value(t, buf, "dropCap") != "" && value(t, buf, "dropCap") != "none"
+        },
+        .ParaMark => local == "del" || local == "moveFrom",
+        .RunProps => {
+            if local == "rFonts" { s.frames[s.frames.len() - 1].font = docread.symbols.symbol_font(value(t, buf, "ascii")) }
+            local == "vanish" && is_on(t, buf)
+        }
+        .RowProps => {
+            let hides = local == "hidden" && is_on(t, buf)
+            if hides { warn(mut s.warnings, .HiddenText) }
+            hides || local == "del"
+        }
+        _ => {
+            match local {
+                "p" => return .Para,
+                "r" => return .Run,
+                "t" => return .Chars,
+                "pPr" => return .ParaProps,
+                "rPr" => return .RunProps,
+                "trPr" => return .RowProps,
+                "tr" => return .Row,
+                "tc" => return if s.frames[s.frames.len() - 1].row { .Cell } else { .Plain },
+                "txbxContent" => return .Box,
+                "br" | "cr" => s.put('\n'),
+                "tab" | "ptab" => s.put('\t'),
+                "noBreakHyphen" => s.put(0x2011),
+                "sym" => s.symbol(value(t, buf, "font"), value(t, buf, "char")),
+                "fldChar" => s.field(value(t, buf, "fldCharType")),
+                "footnoteReference" => s.foot.push(id_of(t, buf)),
+                "endnoteReference" => s.end.push(id_of(t, buf)),
+                "altChunk" => warn(mut s.warnings, .EmbeddedDocument),
+                "footnote" | "endnote" => {
+                    let kind = value(t, buf, "type")
+                    return Kind.Note { id: id_of(t, buf), separator: kind != "" && kind != "normal" }
+                }
+                "del" | "moveFrom" | "delText" | "instrText" | "delInstrText" | "rt" | "tblPr" | "tcPr" | "sectPr" => return .Skip,
+                _ => {}
+            }
+            return .Plain
+        }
+    }
+    if flag { s.frames[s.frames.len() - 1].done = true }
+    .Skip
+}
+
+priv fn id_of(t: xml.Token, buf: [u8]) -> i64 { std.num.parse_i64(value(t, buf, "id")) ?? 0 }
+
+/// Formulas are written on one line, with the brackets, operators, roots and fraction bars that are
+/// stored as properties.
+priv fn Story.math(mut s: Story, t: xml.Token, buf: [u8], local: str, parent: Kind) -> Kind {
+    let top = s.frames.len() - 1
+    match parent {
+        .Brackets { open, close, between, used } => if local == "e" {
+            s.put(if used { between } else { open })
+            s.frames[top].kind = Kind.Brackets { open, close, between, used: true }
+        },
+        .BracketProps => if s.frames[top - 1].kind is .Brackets { open, close, between, used } {
+            let c = first_char(value(t, buf, "val"))
+            match local {
+                "begChr" => s.frames[top - 1].kind = Kind.Brackets { open: c, close, between, used },
+                "endChr" => s.frames[top - 1].kind = Kind.Brackets { open, close: c, between, used },
+                "sepChr" => s.frames[top - 1].kind = Kind.Brackets { open, close, between: c, used },
+                _ => {}
+            }
+        },
+        .Operator { .. } => if local == "chr" {
+            s.frames[top].kind = Kind.Operator { sign: first_char(value(t, buf, "val")) }
+        },
+        _ => {}
+    }
+    match local {
+        "t" => return .Chars,
+        "r" => return .Run,
+        "d" => return Kind.Brackets { open: '(', close: ')', between: '|', used: false },
+        "dPr" => if parent is .Brackets { .. } { return .BracketProps },
+        "naryPr" => return Kind.Operator { sign: 0x222B },
+        "den" => s.put('/'),
+        "rad" => s.put(0x221A),
+        _ => {}
+    }
+    .Plain
+}
+
+priv fn first_char(v: str) -> u32 {
+    for c in v.chars() {
+        let u: u32 = c
+        return u
+    }
+    0
+}
+
+/// Writes one character, unless it is 0 or hidden.
+priv fn Story.put(mut s: Story, c: u32) {
+    if s.hidden == 0 && c != 0 { let _ = s.out.push_scalar(c) }
+}
+
+priv fn Story.symbol(mut s: Story, font: str, hex: str) {
+    if s.hidden > 0 { return }
+    let code = (std.num.parse_u64_radix(hex, 16) ?? 0).to_u32()
+    let c = docread.symbols.symbol(docread.symbols.symbol_font(font), code)
+    if c == 0xFFFD { warn(mut s.warnings, .UnknownSymbol) }
+    s.put(c)
+    s.written += 1
+}
+
+/// A field is an instruction, a separator and a result. Only the result is shown.
+priv fn Story.field(mut s: Story, kind: str) {
+    if kind == "begin" { s.fields.push(Field { at: s.out.len(), code: true }) }
+    if s.fields.len() == 0 { return }
+    let top = s.fields.len() - 1
+    if kind == "separate" || kind == "end" {
+        // Results of fields inside the instruction are in `out` and have to go.
+        if s.fields[top].code { s.cut(s.fields[top].at) }
+        s.fields[top].code = false
+    }
+    if kind == "end" { s.fields.truncate(top) }
+}
+
+priv fn Story.cut(mut s: Story, at: u64) {
+    if at < s.out.len() { s.out.truncate(at) }
+}
+
+priv fn Story.close(mut s: Story) {
+    let .Ok(f) = try s.frames.pop() else { return }
+    let top = s.frames.len()
+    match f.kind {
+        .Para => {
+            let waiting = s.boxes.len() > f.boxes
+            // Without its mark a paragraph runs on into the next one.
+            if !f.done || waiting { s.out.push_byte('\n') }
+            if waiting {
+                s.out.push_bytes(s.boxes.view_range(f.boxes, s.boxes.len()))
+                s.boxes.truncate(f.boxes)
+            }
+        }
+        .Run => if f.done { s.hidden -= 1 },
+        .RunProps => if s.frames[top - 1].kind is .Run {
+            s.frames[top - 1].font = f.font
+            if f.done && !s.frames[top - 1].done {
+                s.frames[top - 1].done = true
+                s.hidden += 1
+            }
+        },
+        .ParaMark => if f.done { s.frames[top - 1].done = true },
+        .ParaProps => if f.done && s.frames[top - 1].kind is .Para { s.frames[top - 1].done = true },
+        .RowProps => if f.done && s.frames[top - 1].kind is .Row { s.frames[top - 1].done = true },
+        .Chars => s.characters(f.preserve, f.font),
+        .Cell => {
+            if s.out.len() > f.at && s.out.byte(s.out.len() - 1) == '\n' { s.cut(s.out.len() - 1) }
+            s.out.push_byte('\t')
+        }
+        .Row => if f.done { s.cut(f.at) } else {
+            // The tab after the last cell.
+            if s.out.len() > f.at && s.out.byte(s.out.len() - 1) == '\t' { s.cut(s.out.len() - 1) }
+            s.out.push_byte('\n')
+        },
+        .Box => if f.at < s.out.len() {
+            let inside = s.out.view_range(f.at, s.out.len())
+            if !is_blank(inside) { s.boxes.push_bytes(inside) }
+            s.cut(f.at)
+        },
+        .Branch => if s.written > f.boxes { s.frames[top - 1].done = true },
+        .Brackets { close, used, .. } => if used { s.put(close) },
+        .Operator { sign } => s.put(sign),
+        .Note { id, separator } => if !separator && f.at < s.out.len() {
+            s.spans.push(NoteSpan { id: id, from: f.at, to: s.out.len() })
+        },
+        _ => {}
+    }
+    s.names.truncate(f.name)
+    if s.bindings.len() > f.bindings {
+        s.bindings.truncate(f.bindings)
+        s.recent = 0
+    }
+}
+
+priv fn is_blank(b: [u8]) -> bool {
+    for i in 0..b.len { if b[i] > ' ' { return false } }
+    true
+}
+
+/// Writes the collected character data as Word shows it.
+priv fn Story.characters(mut s: Story, preserve: bool, font: u8) {
+    let from: u64 = 0
+    let to = s.chars.len()
+    if !preserve {
+        while from < to && s.chars.byte(from) <= ' ' { from += 1 }
+        while to > from && s.chars.byte(to - 1) <= ' ' { to -= 1 }
+    }
+    if s.hidden > 0 {
+        if !is_blank(s.chars) { warn(mut s.warnings, .HiddenText) }
+        return
+    }
+    s.written += to - from
+    if font > 0 {
+        let typed = s.chars.to_str_range(from, to) ?? ""
+        for ch in typed.chars() {
+            let c: u32 = ch
+            // Characters outside the symbol font come from another one.
+            let of_font = (c > 0x20 && c <= 0xFF) || (c >= 0xF020 && c <= 0xF0FF)
+            if of_font { c = docread.symbols.symbol(font, c) }
+            if of_font && c == 0xFFFD { warn(mut s.warnings, .UnknownSymbol) }
+            s.put(c)
+        }
+        return
+    }
+    let at = s.out.len()
+    s.out.push_bytes(s.chars.view_range(from, to))
+    for i in at..s.out.len() {
+        if s.out.byte(i) == '\n' || s.out.byte(i) == '\r' { s.out.set(i, ' ') }
+    }
+}
