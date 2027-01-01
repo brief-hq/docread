@@ -1,0 +1,262 @@
+/// Pages that are pictures: which ones, what they show, and the text that someone else read from them.
+namespace docread.pdf
+
+/// A line that was read from the picture of a page, by OCR of any make.
+pub struct Found {
+    /// From 1 on.
+    pub page: u64
+    pub text: str
+    /// Around the line in points, from the upper left corner of the page as it is shown.
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    /// Quarter turns against the clock from text that runs to the right.
+    pub turn: u8 = 0
+}
+
+/// How the samples of a picture are stored.
+@derive(Copy)
+enum Codec {
+    Plain
+    Jpeg
+    Jpeg2000
+    Jbig2
+    Fax { k: i64, columns: u64, rows: u64, align: bool }
+}
+
+struct Picture {
+    codec: Codec
+    width: u64
+    height: u64
+    bits: u64
+    /// How many numbers make a colour: 1, 3 or 4. With `palette`, 1.
+    parts: u64
+    /// The samples mean the opposite of what they usually do.
+    flipped: bool
+    /// Red, green and blue of each numbered colour.
+    palette: Vec<u8>
+    /// What several JBIG2 pictures share.
+    common: Vec<u8>
+    bytes: Vec<u8>
+}
+
+/// Where a page draws a picture.
+struct Drawn {
+    dict: Dict
+    at: u64
+    id: u64
+    ctm: Mat
+    clip: [f64; 4]
+    /// The colour that a stencil is filled with.
+    ink: u32
+}
+
+/// The most pictures to keep of a page. Some scans come in strips of a few rows each.
+const MAX_PICTURES: u64 = 4000
+/// A page is read anew if its pictures cover this share of it, and it has less text than this, in bytes.
+priv const PICTURED: f64 = 0.4
+priv const LITTLE_TEXT: u64 = 200
+
+/// The numbers of the pages that are pictures with no text behind them, from 1 on.
+pub fn scanned(data: [u8]) -> Vec<u64> fails { Error } {
+    let doc = Doc.open(data.to_vec())?
+    let fonts = FontSet.new(.None)
+    let out: Vec<u64> = []
+    let pages = doc.pages()?
+    for i in 0..pages.len() {
+        if doc.work == 0 { break }
+        let p = page_text(mut doc, mut fonts, pages[i], true)
+        judge(mut p, mut doc.work)
+        if is_scan(p) { out.push(i + 1) }
+    }
+    out
+}
+
+priv fn is_scan(p: PageText) -> bool {
+    if p.pictures.is_empty() || p.scan > 0 { return false }
+    let text: u64 = 0
+    for s in p.spans { if s.unseen is .None { text += s.to - s.from } }
+    if text >= LITTLE_TEXT { return false }
+    let covered: f64 = 0.0
+    for d in p.pictures {
+        let a = overlap(overlap(moved(d.ctm, [0.0, 0.0, 1.0, 1.0]), d.clip), p.crop)
+        if !empty(a) { covered += (a[2] - a[0]) * (a[3] - a[1]) }
+    }
+    covered > (p.crop[2] - p.crop[0]) * (p.crop[3] - p.crop[1]) * PICTURED
+}
+
+/// The pictures of page `number`, from 1 on, and where they go, packed for an OCR program. `None` if there is no such page.
+///
+/// All numbers have 32 bits, lowest byte first. First comes "scan", the width and height of the page in points (as floats, like all
+/// measures) and how many pictures follow, the lowest one first. For each: six measures that take a place in the picture, from 0 to 1
+/// to the right and down, to points from the upper left corner of the page; the left, top, right and bottom of what shows of it; the
+/// colour that a stencil is filled with, as 0xRRGGBB, or 0xFFFFFFFF if it is not one; the picture; and 1 and another picture if that
+/// says how much shows of each place (2 if it is a stencil), or 0.
+/// A picture is its codec (0 plain, 1 JPEG, 2 JPEG 2000, 3 JBIG2, 4 fax), width, height, bits of a sample, samples of a pixel, 1 if
+/// the samples are reversed; `K`, columns, rows and byte alignment for fax; and three times a length and so many bytes: colours that
+/// samples number, what JBIG2 pictures share, and the data.
+pub fn scan(data: [u8], number: u64) -> Option<Vec<u8>> fails { Error } {
+    let doc = Doc.open(data.to_vec())?
+    let pages = doc.pages()?
+    if number == 0 || number > pages.len() { return .None }
+    let fonts = FontSet.new(.None)
+    let p = page_text(mut doc, mut fonts, pages[number - 1], true)
+    let crop = p.crop
+    let out: Vec<u8> = []
+    out.push_str("scan")
+    push_measure(crop[2] - crop[0], mut out)
+    push_measure(crop[3] - crop[1], mut out)
+    let count_at = out.len()
+    push_number(0, mut out)
+    let count: u64 = 0
+    for d in p.pictures {
+        let stencil = doc.get(d.dict, "ImageMask") is .Bool(true)
+        let .Some(picture) = doc.picture(d.dict, d.at, d.id, stencil) else { continue }
+        // Pictures have their first row at the top, at 1 on their own scale.
+        let m = d.ctm
+        for v in [m.a, 0.0 - m.b, 0.0 - m.c, m.d, m.c + m.e - crop[0], crop[3] - m.d - m.f] { push_measure(v, mut out) }
+        for v in [d.clip[0] - crop[0], crop[3] - d.clip[3], d.clip[2] - crop[0], crop[3] - d.clip[1]] { push_measure(v, mut out) }
+        push_number(if stencil { if d.ink == NO_INK { 0 } else { d.ink.to_u64() } } else { 0xFFFF_FFFF }, mut out)
+        push_picture(picture, mut out)
+        if stencil || !doc.pack_cover(d.dict, "SMask", false, mut out) && !doc.pack_cover(d.dict, "Mask", true, mut out) { push_number(0, mut out) }
+        count += 1
+    }
+    out.put_u32_le(count_at, count.to_u32())
+    .Some(out)
+}
+
+/// Appends the picture under `key` that says how much shows of the one in `dict`. Returns whether there is one.
+priv fn Doc.pack_cover(mut doc: Doc, dict: Dict, key: str, stencil: bool, mut out: Vec<u8>) -> bool {
+    let .Stream { dict: d, at, id } = doc.get(dict, key) else { return false }
+    let .Some(p) = doc.picture(d, at, id, stencil) else { return false }
+    push_number(if stencil { 2 } else { 1 }, mut out)
+    push_picture(p, mut out)
+    true
+}
+
+priv fn push_number(n: u64, mut out: Vec<u8>) { out.push_u32_le(std.num.min(n, 0xFFFF_FFFF).to_u32()) }
+
+priv fn push_measure(v: f64, mut out: Vec<u8>) { out.push_u32_le(std.f32.to_bits(v.to_f32())) }
+
+priv fn push_block(b: [u8], mut out: Vec<u8>) {
+    push_number(b.len(), mut out)
+    out.push_bytes(b)
+}
+
+priv fn push_picture(p: Picture, mut out: Vec<u8>) {
+    let (codec, k, columns, rows, align): (u64, i64, u64, u64, bool) = match p.codec {
+        .Plain => (0, 0, 0, 0, false),
+        .Jpeg => (1, 0, 0, 0, false),
+        .Jpeg2000 => (2, 0, 0, 0, false),
+        .Jbig2 => (3, 0, 0, 0, false),
+        .Fax { k, columns, rows, align } => (4, k, columns, rows, align),
+    }
+    for n in [codec, p.width, p.height, p.bits, p.parts, if p.flipped { 1 } else { 0 }] { push_number(n, mut out) }
+    for n in [if k < 0 { 0xFFFF_FFFF } else { k.to_u64() }, columns, rows, if align { 1 } else { 0 }] { push_number(n, mut out) }
+    push_block(p.palette, mut out)
+    push_block(p.common, mut out)
+    push_block(p.bytes, mut out)
+}
+
+/// The picture whose stream is `dict`, with its codec not undone. `None` if it is not clear how to read it.
+priv fn Doc.picture(mut doc: Doc, dict: Dict, at: u64, id: u64, stencil: bool) -> Option<Picture> {
+    let (width, height) = (doc.get(dict, "Width").uint() ?? 0, doc.get(dict, "Height").uint() ?? 0)
+    if width == 0 || height == 0 || width > 100_000 || height > 100_000 || doc.work == 0 { return .None }
+    let names: Vec<str> = []
+    match doc.get(dict, "Filter") {
+        .Name(n) => names.push(n),
+        .Arr(items) => for it in items { if doc.resolve(it) is .Name(n) { names.push(n) } },
+        _ => {}
+    }
+    let parms = match doc.get(dict, "DecodeParms") {
+        .Dict(d) => d,
+        .Arr(items) => if items.len() == names.len() && items.len() > 0 { doc.resolve(items[items.len() - 1]).to_dict() } else { Dict.new() },
+        _ => Dict.new(),
+    }
+    let codec: Codec = match if names.is_empty() { "" } else { names[names.len() - 1] } {
+        "DCTDecode" | "DCT" => .Jpeg,
+        "JPXDecode" => .Jpeg2000,
+        "JBIG2Decode" => .Jbig2,
+        "CCITTFaxDecode" | "CCF" => .Fax {
+            k: std.f64.clamp(doc.get(parms, "K").num() ?? 0.0, -1.0, 1.0).to_i64(),
+            columns: doc.get(parms, "Columns").uint() ?? 1728,
+            rows: doc.get(parms, "Rows").uint() ?? 0,
+            align: doc.get(parms, "EncodedByteAlign") is .Bool(true),
+        },
+        _ => .Plain,
+    }
+    let stored = doc.stored(dict, at, id)
+    if !(codec is .Plain) && stored.filters.len() > 0 { stored.filters.truncate(stored.filters.len() - 1) }
+    for f in stored.filters { if f is .Opaque { return .None } }
+    let bytes = decode(stored.bytes, stored.filters, doc.room / 4, mut doc.work)
+    doc.keep(bytes.len())
+    let bits = if stencil || codec is .Jbig2 || codec is .Fax { .. } { 1 } else { doc.get(dict, "BitsPerComponent").uint() ?? 8 }
+    let p = Picture { codec, width, height, bits, parts: 1, flipped: false, palette: [], common: [], bytes }
+    if !stencil && !(codec is .Jpeg) && !(codec is .Jpeg2000) {
+        let space = doc.get(dict, "ColorSpace")
+        if space is .Name(n) && space_parts(mut doc, space) == 0 { space = doc.resolve(dict.at("ColorSpace")) }
+        p.parts = match space_parts(mut doc, space) {
+            0 => return .None,
+            LAB => 3,
+            // How strong the ink is, so that none of it is 0.
+            TINTS => {
+                p.flipped = true
+                1
+            }
+            NUMBERED => {
+                p.palette = doc.colours(space)
+                1
+            }
+            n => n.to_u64(),
+        }
+    }
+    if doc.get(dict, "Decode") is .Arr(d) { if d.len() > 1 { if d[0].num() is .Some(first) && d[1].num() is .Some(last) { if first > last { p.flipped = !p.flipped } } } }
+    if codec is .Fax { .. } && doc.get(parms, "BlackIs1") is .Bool(true) { p.flipped = !p.flipped }
+    if codec is .Jbig2 && doc.get(parms, "JBIG2Globals") is .Stream { dict: d, at, id } { p.common = doc.stream_data(d, at, id) }
+    .Some(p)
+}
+
+/// Red, green and blue of the colours that the colour space `o` numbers.
+priv fn Doc.colours(mut doc: Doc, o: Obj) -> Vec<u8> {
+    let kept: Vec<u32> = []
+    let _ = keep_colours(mut doc, o, mut kept)
+    let out: Vec<u8> = []
+    for c in kept { for shift in [16u32, 8, 0] { out.push((c >> shift & 255).to_u8()) } }
+    out
+}
+
+/// The lines of each page, by their places in `found`. Page 0 is not one.
+fn by_page(found: Vec<Found>, pages: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..pages + 1 { out.push([]) }
+    for i in 0..found.len() { if found[i].page <= pages { out[found[i].page].push(i) } }
+    out
+}
+
+/// Adds the lines `which` of `found` to the page, except where it has text of its own.
+fn add_found(mut page: PageText, found: Vec<Found>, which: Vec<u64>, mut work: u64) {
+    let own = page.spans.len()
+    for i in which {
+        spend(mut work, 2 + own / 8)
+        if work == 0 { return }
+        let f = found[i]
+        let box = [page.view[0] + f.x0, page.view[3] - f.y1, page.view[0] + f.x1, page.view[3] - f.y0]
+        // This is false for what is not a number, too.
+        if !(box[0] < box[2] && box[1] < box[3] && box[0] > -1.0e6 && box[1] > -1.0e6 && box[2] < 1.0e6 && box[3] < 1.0e6) || f.text.trim().is_empty() { continue }
+        let (x, y) = ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+        let known = false
+        for s in page.spans.view_of()[..own] { known = known || s.unseen is .None && holds(span_box(s), x, y) }
+        if known { continue }
+        let (u0, u1, low, high) = match f.turn & 3 {
+            0 => (box[0], box[2], box[1], box[3]),
+            1 => (box[1], box[3], 0.0 - box[2], 0.0 - box[0]),
+            2 => (0.0 - box[2], 0.0 - box[0], 0.0 - box[3], 0.0 - box[1]),
+            _ => (0.0 - box[3], 0.0 - box[1], box[0], box[2]),
+        }
+        let from = page.bytes.len()
+        page.bytes.push_str(f.text)
+        page.scan += f.text.len()
+        page.spans.push(Span { from, to: page.bytes.len(), u0, u1, v: low + (high - low) * 0.22, size: high - low, turn: f.turn & 3, bold: false, mono: false, slant: false, mark: UNMARKED, ink: NO_INK, small: false, unseen: .None })
+    }
+}

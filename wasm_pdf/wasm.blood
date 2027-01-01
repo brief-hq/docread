@@ -11,4 +11,20 @@ pub fn docread_read(data: [u8], flags: u32, mut out: [u8]) -> i32 { docread.answ
 @export("docread_text")
 pub fn docread_text(data: [u8], flags: u32, mut out: [u8]) -> i32 { docread.answer_text(try docread.text_pdf(data, limits(flags)), mut out) }
 
+/// Reads a PDF with lines that were read from its pictures. Bit 2 of `flags` asks for the plain text.
+@export("docread_read_found")
+pub fn docread_read_found(data: [u8], found: [u8], flags: u32, mut out: [u8]) -> i32 {
+    let limits = limits(flags)
+    limits.pdf.found = docread.found(found)
+    if flags & 4 == 4 { docread.answer_text(try docread.text_pdf(data, limits), mut out) } else { docread.answer(try docread.read_pdf(data, limits), mut out) }
+}
+
+/// Lists the pages of a PDF that are pictures.
+@export("docread_scanned")
+pub fn docread_scanned(data: [u8], mut out: [u8]) -> i32 { docread.answer_scanned(data, mut out) }
+
+/// Gives the pictures of one of them.
+@export("docread_scan")
+pub fn docread_scan(data: [u8], page: u32, mut out: [u8]) -> i32 { docread.answer_scan(data, page, mut out) }
+
 pub fn root() -> u8 { 0 }

@@ -62,9 +62,10 @@ pub fn read(data: [u8], limits: Limits) -> Read fails { Error } {
     let b = docread.model.Builder.new()
     let sheets: Vec<PageText> = []
     let flow = new_flow(limits)
+    let lines_of = by_page(limits.found, pages.len())
     for p in pages {
         let sheet = page_text(mut doc, mut fonts, p, true)
-        if sheet.spans.is_empty() && sheet.image { scanned += 1 }
+        sheet.pictures.clear()
         size += sheet.bytes.len() + sheet.noted
         spend(mut doc.work, sheet.spans.len() + sheet.fills.len() * 4)
         // Links are left out before any text is.
@@ -73,6 +74,8 @@ pub fn read(data: [u8], limits: Limits) -> Read fails { Error } {
         flow.views.push(sheet.crop)
         b.parts.push(docread.model.Part { name: "", width: sheet.crop[2] - sheet.crop[0], height: sheet.crop[3] - sheet.crop[1] })
         judge(mut sheet, mut doc.work)
+        add_found(mut sheet, limits.found, lines_of[sheets.len() + 1], mut doc.work)
+        if sheet.spans.is_empty() && sheet.image { scanned += 1 }
         sheet.fills.clear()
         full = full || sheet.full
         scan += sheet.scan

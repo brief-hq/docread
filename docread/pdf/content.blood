@@ -99,6 +99,8 @@ pub struct PageText {
     pub spans: Vec<Span>
     /// The visible part of the page as left, bottom, right and top, once turned.
     crop: [f64; 4]
+    /// The same, or the whole sheet if the file does not say what is visible.
+    view: [f64; 4]
     /// The page draws at least one image.
     pub image: bool
     /// Whether to also record what `Span.mark`, `ink` and `unseen` and the lists below need.
@@ -112,6 +114,8 @@ pub struct PageText {
     pub walls: Vec<[f64; 4]>
     /// How much of the text was recognised from a scan, in bytes.
     pub scan: u64
+    /// The pictures it draws, if `rich`.
+    pictures: Vec<Drawn>
     pub comments: Vec<Comment>
     /// Bytes of comments.
     noted: u64
@@ -215,8 +219,9 @@ pub fn page_text(mut doc: Doc, mut fonts: FontSet, page: Page, rich: bool) -> Pa
     let b = Mat { e: page.crop[2], f: page.crop[3], ..IDENTITY }.then(ctm)
     let crop = [std.f64.min(a.e, b.e), std.f64.min(a.f, b.f), std.f64.max(a.e, b.e), std.f64.max(a.f, b.f)]
     // Text beyond the sheet is only worth a note when the reader asks for more than text.
-    if rich && crop[2] > 1.0e8 { crop = moved(ctm, page.media) }
-    let out = PageText { bytes: [], spans: [], crop, image: false, rich, fills: [], full: false, rules: [], walls: [], scan: 0, comments: [], noted: 0, blanks: [], links: [], palette: [], shown: (0, 0.0) }
+    let view = if crop[2] > 1.0e8 { moved(ctm, page.media) } else { crop }
+    if rich { crop = view }
+    let out = PageText { bytes: [], spans: [], crop, view, image: false, rich, fills: [], full: false, rules: [], walls: [], scan: 0, pictures: [], comments: [], noted: 0, blanks: [], links: [], palette: [], shown: (0, 0.0) }
     let data = doc.page_content(page)
     let resources = doc.resolve(page.resources).to_dict()
     spend(mut doc.work, FORM_OPS + data.len() / 16)
@@ -433,6 +438,10 @@ priv fn run_form(mut doc: Doc, mut fonts: FontSet, name: str, res: Dict, st: Sta
         out.image = true
         if out.rich && !mark.off && !doc.turned_off(dict.at("OC")) {
             add_picture(!(dict.has("SMask") || dict.has("Mask") || dict.has("ImageMask") || dict.has("SMaskInData")), st, mut out)
+            if out.pictures.len() < MAX_PICTURES && !st.fill.clear {
+                doc.keep(200 + dict.keys.len() * 60)
+                out.pictures.push(Drawn { dict, at, id, ctm: st.ctm, clip: st.clip, ink: st.fill.rgb })
+            }
         }
         return
     }

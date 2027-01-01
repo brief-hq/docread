@@ -82,9 +82,9 @@ priv fn rgb(r: f64, g: f64, b: f64) -> u32 { byte_of(r) << 16 | byte_of(g) << 8 
 
 /// Ways to read the numbers of a colour besides counting them. `LAB` has a lightness and two that are 0 for greys, `TINTS`
 /// has how much of each ink, and `NUMBERED` is a place in a list.
-priv const LAB: u8 = 5
-priv const TINTS: u8 = 6
-priv const NUMBERED: u8 = 7
+const LAB: u8 = 5
+const TINTS: u8 = 6
+const NUMBERED: u8 = 7
 /// The most colours to keep for a page.
 priv const MAX_COLOURS: u64 = 1_000_000
 
@@ -112,7 +112,7 @@ priv fn mix(items: Vec<Item>, parts: u8) -> u32 {
 }
 
 /// How to read colours in the colour space `o`, or 0 if they do not say how they look.
-priv fn space_parts(mut doc: Doc, o: Obj) -> u8 {
+fn space_parts(mut doc: Doc, o: Obj) -> u8 {
     let of: Vec<Obj> = []
     let name = match o {
         .Name(n) => n.clone(),
@@ -140,9 +140,9 @@ priv fn space_parts(mut doc: Doc, o: Obj) -> u8 {
 }
 
 /// Keeps the colours that the colour space `o` numbers. Returns whether it has any that say how they look.
-priv fn keep_colours(mut doc: Doc, o: Obj, mut out: PageText) -> bool {
+fn keep_colours(mut doc: Doc, o: Obj, mut out: Vec<u32>) -> bool {
     let .Arr(a) = o else { return false }
-    if a.len() < 4 || out.palette.len() > MAX_COLOURS { return false }
+    if a.len() < 4 || out.len() > MAX_COLOURS { return false }
     let parts = space_parts(mut doc, doc.resolve(a[1]))
     let table = match doc.resolve(a[3]) {
         .Str(s) => s,
@@ -155,7 +155,7 @@ priv fn keep_colours(mut doc: Doc, o: Obj, mut out: PageText) -> bool {
     for i in 0..256u64 {
         let one: Vec<Item> = []
         for k in i * n..i * n + n { one.push(.Num(if k < table.len() { table[k].to_f64() / 255.0 } else { 0.0 })) }
-        out.palette.push(mix(one, parts))
+        out.push(mix(one, parts))
     }
     true
 }
@@ -200,7 +200,7 @@ priv fn set_colour(mut doc: Doc, res: Dict, d: [u8], w: u64, len: u64, items: Ve
         ink.gaps = false
         if ink.parts == NUMBERED {
             let from = out.palette.len()
-            ink.parts = if !lines && keep_colours(mut doc, named, mut out) { NUMBERED } else { 0 }
+            ink.parts = if !lines && keep_colours(mut doc, named, mut out.palette) { NUMBERED } else { 0 }
             if ink.parts == NUMBERED { st.colours = from }
             ink.rgb = if ink.parts == NUMBERED { out.palette[from] } else { NO_INK }
         }
@@ -624,7 +624,7 @@ priv fn first_after(list: [u64], page: PageText, i: u64) -> u64 {
     lo
 }
 
-priv fn holds(a: [f64; 4], x: f64, y: f64) -> bool { a[0] <= x && a[2] >= x && a[1] <= y && a[3] >= y }
+fn holds(a: [f64; 4], x: f64, y: f64) -> bool { a[0] <= x && a[2] >= x && a[1] <= y && a[3] >= y }
 
 /// Whether the text of span `i` is drawn once more in the same place, and can be seen there.
 priv fn drawn_again(page: PageText, i: u64, mut looks: u64) -> bool {

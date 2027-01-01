@@ -4,6 +4,6 @@ Package {
     src: "."
     entry: "docread_wasm_pdf.root"
     caps: []
-    ffi: Ffi { symbols: ["docread_read", "docread_text"] }
+    ffi: Ffi { symbols: ["docread_read", "docread_text", "docread_read_found", "docread_scanned", "docread_scan"] }
     deps: [Dep { name: "docread", caps: [] }]
 }

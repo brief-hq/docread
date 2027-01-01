@@ -5,7 +5,7 @@ const REASONS = {
   '-3': ['legacy-office', 'This very old Office format is not supported'],
   '-4': ['damaged', 'The file is too damaged to read, or over a limit'],
   '-5': ['protected', 'The book has copy protection (DRM) and opens only in the programs of its shop'],
-  '-6': ['no-attachment', 'There is no attached file with this number, or it has no bytes'],
+  '-6': ['no-attachment', 'There is no attached file or page with this number, or it has no bytes'],
 };
 
 // Every file that `load` may fetch by itself. Nothing in a document can add to them.
@@ -165,10 +165,14 @@ function run(module, name, bytes, size, more, use) {
   let length;
   let out;
   try {
-    const data = blood_alloc(bytes.length, 1) >>> 0;
+    const put = (bytes) => {
+      const at = blood_alloc(bytes.length, 1) >>> 0;
+      new Uint8Array(memory.buffer, at, bytes.length).set(bytes);
+      return [at, bytes.length];
+    };
+    const given = [bytes, ...more].flatMap((x) => (typeof x === 'number' ? x : put(x)));
     out = blood_alloc(size, 8) >>> 0;
-    new Uint8Array(memory.buffer, data, bytes.length).set(bytes);
-    length = call(data, bytes.length, ...more, out, size);
+    length = call(...given, out, size);
   } catch (cause) {
     // A RangeError is a full stack, or memory over the maximum.
     if (!(cause instanceof WebAssembly.RuntimeError || cause instanceof RangeError)) throw cause;
@@ -279,6 +283,25 @@ function shape({ kind, notes, text, counts, numbers, read, boxes }) {
   };
 }
 
+const copy = (memory, out, length) => new Uint8Array(memory.buffer, out, length).slice();
+
+// `found` in `docread/packed.blood` takes this apart.
+function packFound(lines) {
+  const texts = lines.map(({ text }) => new TextEncoder().encode(text));
+  const all = new Uint8Array(texts.reduce((sum, text) => sum + 28 + text.length, 0));
+  const view = new DataView(all.buffer);
+  let at = 0;
+  lines.forEach(({ page, box, turn }, i) => {
+    view.setUint32(at, whole(page, 'The page of a found line', 2 ** 32 - 1), true);
+    box.forEach((value, k) => view.setFloat32(at + 4 + 4 * k, value, true));
+    view.setUint32(at + 20, whole(turn ?? 0, 'The turn of a found line', 3), true);
+    view.setUint32(at + 24, texts[i].length, true);
+    all.set(texts[i], at + 28);
+    at += 28 + texts[i].length;
+  });
+  return all;
+}
+
 async function compile(source) {
   if (source instanceof WebAssembly.Module) return source;
   if (!(source instanceof URL)) return WebAssembly.compile(source);
@@ -319,15 +342,25 @@ export async function load(source) {
     if (only && partOf(bytesOf(bytes)) !== only) throw new DocreadError('other-part', 'Call load({ file }) for this file: it needs another part of the library');
     return bytes;
   };
+  const has = (name) => WebAssembly.Module.exports(module).some((x) => x.name === name);
+  const answer = (name, bytes, options, flag) => {
+    if (!options?.found?.length || !has('docread_read_found')) return call(module, name, check(bytes), options, [flags(options)], unpack);
+    return call(module, 'docread_read_found', check(bytes), options, [packFound(options.found), flags(options) + flag], unpack);
+  };
   return {
-    read: (bytes, options) => shape(call(module, 'docread_read', check(bytes), options, [flags(options)], unpack)),
+    read: (bytes, options) => shape(answer('docread_read', bytes, options, 0)),
+    scanned: (bytes, options) => (has('docread_scanned') && partOf(bytesOf(bytes)) === 'pdf' ? call(module, 'docread_scanned', check(bytes), options, [], (...at) => [...new Uint32Array(copy(...at).buffer)]) : []),
+    scan: (bytes, page, options) => {
+      if (!has('docread_scan')) throw new DocreadError(...REASONS[-6]);
+      return call(module, 'docread_scan', check(bytes), options, [whole(page, 'The number of a page', 2 ** 32 - 1)], copy);
+    },
     text: (bytes, options) => {
-      const { kind, pages, notes, text } = call(module, 'docread_text', check(bytes), options, [flags(options)], unpack);
+      const { kind, pages, notes, text } = answer('docread_text', bytes, options, 4);
       return { kind, pages, ...notes, text };
     },
     attachment: (bytes, index, options) => {
-      if (!WebAssembly.Module.exports(module).some(({ name }) => name === 'docread_attachment')) throw new DocreadError(...REASONS[-6]);
-      return call(module, 'docread_attachment', check(bytes), options, [whole(index, 'The number of a file', 2 ** 32 - 1)], (memory, out, length) => new Uint8Array(memory.buffer, out, length).slice());
+      if (!has('docread_attachment')) throw new DocreadError(...REASONS[-6]);
+      return call(module, 'docread_attachment', check(bytes), options, [whole(index, 'The number of a file', 2 ** 32 - 1)], copy);
     },
   };
 }
