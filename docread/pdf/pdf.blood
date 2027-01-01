@@ -23,6 +23,8 @@ pub enum Warning {
     Unknown { count: u64 }
     /// Reading stopped early: at `max_text`, or because the file asks for an unreasonable amount of work.
     Truncated
+    /// Comments, attached files, or a form that only some viewers can show.
+    LeftOut
 }
 
 pub struct Text {
@@ -41,27 +43,57 @@ pub fn text(data: [u8], limits: Limits) -> Text fails { Error } {
     let lines: Vec<Vec<Line>> = []
     let warnings: Vec<Warning> = []
     let scanned: u64 = 0
+    let left_out = doc.has_more()
     let size: u64 = 0
-    let ops = MAX_OPS
     for page in pages {
-        let found = page_text(mut doc, mut fonts, page, false, mut ops)
+        let found = page_text(mut doc, mut fonts, page, false)
         if found.spans.is_empty() && found.image { scanned += 1 }
+        if found.comments.len() > 0 { left_out = true }
         size += found.bytes.len()
         lines.push(page_lines(found))
-        if size > limits.max_text || ops == 0 {
-            warnings.push(.Truncated)
+        if size > limits.max_text || doc.work == 0 {
+            doc.cut = true
             break
         }
     }
+    if doc.cut || doc.work == 0 { warnings.push(.Truncated) }
     let unknown: u64 = 0
     for f in fonts.fonts { unknown += f.unknown }
     if scanned > 0 { warnings.push(.Scanned(scanned)) }
     if unknown > 0 { warnings.push(.Unknown(unknown)) }
+    if left_out { warnings.push(.LeftOut) }
     let leading = usual_leading(lines)
     let out: Vec<u8> = []
     for i in 0..lines.len() {
         if i > 0 { out.push(12) }
-        out.push_str(to_text(lines[i], leading))
+        push_visible(to_text(lines[i], leading), mut out)
     }
     Text { text: std.text.from_utf8_lossy(out), pages: pages.len(), warnings }
+}
+
+/// Appends text without the characters that only carry a message or turn the text around: tags and variation selectors from
+/// U+E0000 on, and direction marks. The lines are in reading order already.
+priv fn push_visible(text: str, mut out: Vec<u8>) {
+    let d = std.bytes.of_str(text)
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] < 0xE2 {
+            i += 1
+            continue
+        }
+        let size: u64 = if d[i] == 0xF3 && i + 3 < d.len() && d[i + 1] == 0xA0 {
+            4
+        } else if d[i] == 0xE2 && i + 2 < d.len() && (d[i + 1] == 0x80 && d[i + 2] >= 0xAA && d[i + 2] <= 0xAE || d[i + 1] == 0x81 && d[i + 2] >= 0xA6 && d[i + 2] <= 0xA9) {
+            3
+        } else {
+            0
+        }
+        if size > 0 {
+            out.push_bytes(d.view_of()[from..i])
+            from = i + size
+        }
+        i += std.num.max(size, 1)
+    }
+    out.push_bytes(d.view_of()[from..])
 }

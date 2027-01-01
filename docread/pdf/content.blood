@@ -47,6 +47,8 @@ pub struct Span {
     pub mark: u32
     /// The colour as 0xRRGGBB, or `NO_INK` when it is not a plain one.
     pub ink: u32
+    /// The file asks for letters below 2 points.
+    pub small: bool
     pub unseen: Option<docread.model.Why>
 }
 
@@ -55,6 +57,16 @@ pub const UNMARKED: u32 = 0xFFFF_FFFF
 pub const ARTIFACT: u32 = 0xFFFF_FFFE
 pub const NO_INK: u32 = 0xFFFF_FFFF
 
+/// How much of its area something painted fills.
+@derive(Copy)
+pub enum Cover {
+    All
+    /// It leaves gaps, or is see-through.
+    Part
+    /// Only what shows through the letters from span `from` on.
+    Letters { from: u64 }
+}
+
 /// An area painted before span `at`.
 @derive(Copy)
 pub struct Fill {
@@ -62,6 +74,23 @@ pub struct Fill {
     pub area: [f64; 4]
     /// `NO_INK` for images, shadings and shapes that are not boxes: what shows there is not known.
     pub ink: u32
+    pub cover: Cover
+    pub picture: bool
+}
+
+/// What the page paints with.
+@derive(Copy)
+struct Ink {
+    /// As in `Span.ink`.
+    rgb: u32
+    /// How many numbers make a colour: 1, 3 or 4, or another way to read them, or 0 when they do not say how it looks.
+    parts: u8
+    /// A pattern that may leave gaps.
+    gaps: bool
+    /// Painted see-through, so that it neither hides what is below nor shows its own colour.
+    sheer: bool
+    /// Painted so thinly that it cannot be seen.
+    clear: bool
 }
 
 /// The text of one page, in the order the page draws it.
@@ -75,13 +104,29 @@ pub struct PageText {
     /// Whether to also record what `Span.mark`, `ink` and `unseen` and the lists below need.
     pub rich: bool
     pub fills: Vec<Fill>
+    /// More was painted than is kept in `fills`, so that hidden text may have been missed.
+    full: bool
     /// Straight lines along or across the page, as boxes without a width or a height.
     pub rules: Vec<[f64; 4]>
     /// The upright ones among `rules`, once the page is done.
     pub walls: Vec<[f64; 4]>
     /// How much of the text was recognised from a scan, in bytes.
     pub scan: u64
+    pub comments: Vec<Comment>
+    /// Bytes of comments.
+    noted: u64
+    /// The spaces that were shown, if `rich`: where each is among `bytes`, and where it starts and ends along its line.
+    pub blanks: Vec<(u64, f64, f64)>
+    /// Where the page links to web addresses, as left, bottom, right and top.
+    pub links: Vec<([f64; 4], str)>
+    /// The colours of the colour spaces that number them, one list after the other.
+    palette: Vec<u32>
+    /// Where the text shown last starts, among `bytes` and along its line. It may be the end of a longer span.
+    shown: (u64, f64)
 }
+
+/// About how much memory the page takes, with what is made of it later.
+priv fn PageText.size(p: PageText) -> u64 { (p.bytes.len() + p.spans.len() * 40 + p.blanks.len() * 6 + p.rules.len() * 8 + p.noted) * 8 }
 
 @derive(Copy)
 struct State {
@@ -94,22 +139,24 @@ struct State {
     stretch: f64
     leading: f64
     rise: f64
-    ink: u32
-    /// How many numbers make a colour: 1, 3 or 4, or 0 when they do not say how it looks.
-    parts: u8
+    fill: Ink
+    stroke: Ink
+    /// How wide lines are, before `ctm`.
+    width: f64
+    dashed: bool
+    /// Where the list of colours starts that the fill takes its own from, among `PageText.palette`.
+    colours: u64
     /// The text rendering mode. 3 and 7 leave no ink.
     mode: u8
-    /// Painted see-through, so that it neither hides what is below nor shows its own colour.
-    sheer: bool
-    /// Painted so thinly that it cannot be seen.
-    clear: bool
-    /// The same two for the group that the painting is part of.
+    /// Whether the group that the painting is part of is see-through, or too thin to be seen.
     group_sheer: bool
     group_clear: bool
     /// The box around what may be painted.
     clip: [f64; 4]
     /// What may be painted is less than that box.
     ragged: bool
+    /// What may be painted is no more than the letters from this span on.
+    letters: Option<u64>
 }
 
 @derive(Copy)
@@ -122,23 +169,27 @@ enum Item {
 }
 
 const MAX_FORM_DEPTH: u64 = 12
-/// How much work one document may ask for, in operators. Nested forms could otherwise multiply forever.
-pub const MAX_OPS: u64 = 50_000_000
-/// What drawing a form costs on top of the operators in it.
+/// What an entry on the stack of states takes, with the room that a list keeps to grow.
+const STATE_SIZE: u64 = 600
+/// What drawing a page or a form costs on top of the operators in it, in steps of `Doc.work`.
 const FORM_OPS: u64 = 200
-/// One code can stand for many letters, so a page can hold far more text than the file is long.
+/// What a piece of text costs, and the longest one that is shown at once.
+const TEXT_OPS: u64 = 4
+const MAX_PIECE: u64 = 200_000
+/// The most operands that are kept for one operator.
+const MAX_ITEMS: u64 = 1_000_000
+/// The most text of comments and form fields on a page.
 const MAX_PAGE_TEXT: u64 = 67_108_864
 
-priv fn spend(mut ops: u64, n: u64) { ops = if ops > n { ops - n } else { 0 } }
-
-/// Runs a page's content and returns its text, taking the work from `ops`.
-pub fn page_text(mut doc: Doc, mut fonts: FontSet, page: Page, rich: bool, mut ops: u64) -> PageText {
+/// Runs a page's content and returns its text.
+pub fn page_text(mut doc: Doc, mut fonts: FontSet, page: Page, rich: bool) -> PageText {
     let ctm = match page.rotate {
         90 => Mat { a: 0.0, b: -1.0, c: 1.0, d: 0.0, e: 0.0, f: 0.0 },
         180 => Mat { a: -1.0, b: 0.0, c: 0.0, d: -1.0, e: 0.0, f: 0.0 },
         270 => Mat { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: 0.0, f: 0.0 },
         _ => IDENTITY,
-    }
+    }.then(Mat { a: page.unit, d: page.unit, ..IDENTITY })
+    let ink = Ink { rgb: 0, parts: 1, gaps: false, sheer: false, clear: false }
     let state = State {
         ctm,
         font: .None,
@@ -148,26 +199,31 @@ pub fn page_text(mut doc: Doc, mut fonts: FontSet, page: Page, rich: bool, mut o
         stretch: 1.0,
         leading: 0.0,
         rise: 0.0,
-        ink: 0,
-        parts: 1,
+        fill: ink,
+        stroke: ink,
+        width: 1.0,
+        dashed: false,
+        colours: 0,
         mode: 0,
-        sheer: false,
-        clear: false,
         group_sheer: false,
         group_clear: false,
         clip: [-1.0e9, -1.0e9, 1.0e9, 1.0e9],
         ragged: false,
+        letters: .None,
     }
     let a = Mat { e: page.crop[0], f: page.crop[1], ..IDENTITY }.then(ctm)
     let b = Mat { e: page.crop[2], f: page.crop[3], ..IDENTITY }.then(ctm)
     let crop = [std.f64.min(a.e, b.e), std.f64.min(a.f, b.f), std.f64.max(a.e, b.e), std.f64.max(a.f, b.f)]
     // Text beyond the sheet is only worth a note when the reader asks for more than text.
     if rich && crop[2] > 1.0e8 { crop = moved(ctm, page.media) }
-    let out = PageText { bytes: [], spans: [], crop, image: false, rich, fills: [], rules: [], walls: [], scan: 0 }
+    let out = PageText { bytes: [], spans: [], crop, image: false, rich, fills: [], full: false, rules: [], walls: [], scan: 0, comments: [], noted: 0, blanks: [], links: [], palette: [], shown: (0, 0.0) }
     let data = doc.page_content(page)
-    let resources = doc.resolve(page.resources.clone()).to_dict()
-    spend(mut ops, data.len() / 16)
-    run(mut doc, mut fonts, data, resources, state, Mark { id: UNMARKED, off: false }, 0, mut ops, mut out)
+    let resources = doc.resolve(page.resources).to_dict()
+    spend(mut doc.work, FORM_OPS + data.len() / 16)
+    run(mut doc, mut fonts, data, resources, state, Mark { id: UNMARKED, off: false }, 0, mut out)
+    doc.room += data.len()
+    draw_annotations(mut doc, mut fonts, page, state, mut out)
+    doc.keep(out.size())
     out
 }
 
@@ -201,8 +257,7 @@ priv fn mat_from(items: Vec<Item>) -> Mat {
     }
 }
 
-priv fn run(mut doc: Doc, mut fonts: FontSet, d: [u8], res: Dict, start: State, outer: Mark, depth: u64, mut ops: u64, mut out: PageText) {
-    let font_dict = doc.get(res, "Font").to_dict()
+priv fn run(mut doc: Doc, mut fonts: FontSet, d: [u8], res: Dict, start: State, outer: Mark, depth: u64, mut out: PageText) {
     let known: Map<str, u64> = Map.new()
     let st = start
     let stack: Vec<State> = []
@@ -212,6 +267,7 @@ priv fn run(mut doc: Doc, mut fonts: FontSet, d: [u8], res: Dict, start: State, 
     let text: Vec<u8> = []
     let marks: Vec<Mark> = []
     let mark = outer
+    let listing = false
     let path = Path { boxes: [], lines: [], x: 0.0, y: 0.0, x0: 0.0, y0: 0.0, starts: [], odd: false, clips: false }
     let n = d.len()
     let at: u64 = 0
@@ -220,6 +276,11 @@ priv fn run(mut doc: Doc, mut fonts: FontSet, d: [u8], res: Dict, start: State, 
         if is_ws(c) {
             at += 1
             continue
+        }
+        // No operator takes so many.
+        if items.len() >= MAX_ITEMS {
+            items.clear()
+            text.clear()
         }
         if is_digit(c) || c == '-' || c == '.' || c == '+' {
             if read_number(d, mut at) is .Some(v) { items.push(.Num(v.value)) } else { at += 1 }
@@ -244,25 +305,31 @@ priv fn run(mut doc: Doc, mut fonts: FontSet, d: [u8], res: Dict, start: State, 
         }
         if is_delim(c) {
             // Array and dictionary brackets: operands are kept flat, which is all the operators need.
+            if c == '[' || c == ']' { listing = c == '[' }
             at += if c == '<' { 2 } else { 1 }
             continue
         }
         let w = at
         skip_word(d, mut at)
         let len = at - w
-        if ops == 0 { return }
-        ops -= 1
+        // A stray operator inside an array ends neither the array nor its text.
+        if listing && !std.bytes.eq(d[w..at], "TJ") && !std.bytes.eq(d[w..at], "ET") { continue }
+        listing = false
+        if doc.work == 0 { return }
+        doc.work -= 1
         let k = d[w]
         if out.rich { paint(mut doc, res, d, w, len, items, mut st, mut path, mut marks, mut mark, depth, mut out) }
         if len == 1 {
             if k == 'q' {
+                // Few pages nest deeply.
+                if stack.len() >= 1000 { doc.keep(STATE_SIZE) }
                 stack.push(st)
             } else if k == 'Q' {
                 if (try stack.pop()).ok() is .Some(old) { st = old }
             } else if k == '\'' {
                 line = line.shift(0.0, 0.0 - st.leading)
                 tm = line
-                show_items(mut fonts, items, text, st, mark, mut tm, mut out)
+                show_items(mut doc, mut fonts, items, text, st, mark, mut tm, mut out)
             } else if k == '"' {
                 if items.len() >= 3 {
                     st.word_space = num_at(items, 3)
@@ -273,13 +340,13 @@ priv fn run(mut doc: Doc, mut fonts: FontSet, d: [u8], res: Dict, start: State, 
                 // Only the string is shown; the two spacing numbers are not kerning.
                 let shown: Vec<Item> = []
                 if items.len() > 0 { shown.push(items[items.len() - 1]) }
-                show_items(mut fonts, shown, text, st, mark, mut tm, mut out)
+                show_items(mut doc, mut fonts, shown, text, st, mark, mut tm, mut out)
             }
         } else if len == 2 {
             let k2 = d[w + 1]
             if k == 'T' {
                 if k2 == 'j' || k2 == 'J' {
-                    show_items(mut fonts, items, text, st, mark, mut tm, mut out)
+                    show_items(mut doc, mut fonts, items, text, st, mark, mut tm, mut out)
                 } else if k2 == 'd' || k2 == 'D' {
                     let ty = num_at(items, 1)
                     if k2 == 'D' { st.leading = 0.0 - ty }
@@ -295,8 +362,10 @@ priv fn run(mut doc: Doc, mut fonts: FontSet, d: [u8], res: Dict, start: State, 
                     let name = last_name(d, items)
                     st.size = num_at(items, 1)
                     st.font = known.lookup(name)
-                    if st.font is .None && font_dict.has(name) {
-                        let i = fonts.load(mut doc, font_dict.at(name))
+                    if st.font is .None {
+                        // A font that is not there is shown in some other.
+                        let named = doc.entry(res, "Font", name)
+                        let i = fonts.load(mut doc, named)
                         known.insert(name, i)
                         st.font = .Some(i)
                     }
@@ -317,10 +386,9 @@ priv fn run(mut doc: Doc, mut fonts: FontSet, d: [u8], res: Dict, start: State, 
             } else if k == 'c' && k2 == 'm' {
                 st.ctm = mat_from(items).then(st.ctm)
             } else if k == 'D' && k2 == 'o' {
-                if depth < MAX_FORM_DEPTH { run_form(mut doc, mut fonts, last_name(d, items), res, st, mark, depth, mut ops, mut out) }
+                if depth < MAX_FORM_DEPTH { run_form(mut doc, mut fonts, last_name(d, items), res, st, mark, depth, mut out) }
             } else if k == 'g' && k2 == 's' {
-                let states = doc.get(res, "ExtGState").to_dict()
-                let gs = doc.get(states, last_name(d, items)).to_dict()
+                let gs = doc.resolve(doc.entry(res, "ExtGState", last_name(d, items))).to_dict()
                 if doc.get(gs, "Font") is .Arr(pair) {
                     if pair.len() == 2 {
                         st.font = .Some(fonts.load(mut doc, pair[0]))
@@ -328,9 +396,11 @@ priv fn run(mut doc: Doc, mut fonts: FontSet, d: [u8], res: Dict, start: State, 
                     }
                 }
             } else if k == 'B' && k2 == 'I' {
+                let from = at
                 skip_inline_image(d, mut at)
                 out.image = true
-                if out.rich { add_fill(st.ctm, [0.0, 0.0, 1.0, 1.0], NO_INK, st.clip, mut out) }
+                // A mask has "/IM true" before its data.
+                if out.rich && !mark.off { add_picture(std.bytes.find(d, from, at, "/I") == at, st, mut out) }
             }
         }
         items.clear()
@@ -357,42 +427,53 @@ priv fn skip_inline_image(d: [u8], mut at: u64) {
     }
 }
 
-priv fn run_form(mut doc: Doc, mut fonts: FontSet, name: str, res: Dict, st: State, mark: Mark, depth: u64, mut ops: u64, mut out: PageText) {
-    let objects = doc.get(res, "XObject").to_dict()
-    let .Stream { dict, at, id } = doc.get(objects, name) else { return }
+priv fn run_form(mut doc: Doc, mut fonts: FontSet, name: str, res: Dict, st: State, mark: Mark, depth: u64, mut out: PageText) {
+    let .Stream { dict, at, id } = doc.resolve(doc.entry(res, "XObject", name)) else { return }
     if !dict.is_name("Subtype", "Form") {
         out.image = true
-        if out.rich { add_fill(st.ctm, [0.0, 0.0, 1.0, 1.0], NO_INK, st.clip, mut out) }
+        if out.rich && !mark.off && !doc.turned_off(dict.at("OC")) {
+            add_picture(!(dict.has("SMask") || dict.has("Mask") || dict.has("ImageMask") || dict.has("SMaskInData")), st, mut out)
+        }
         return
     }
-    let inner = State { group_sheer: st.sheer, group_clear: st.clear, ..st }
+    draw_form(mut doc, mut fonts, dict, at, id, res, st, mark, depth, mut out)
+}
+
+/// Draws the form whose stream is `dict`, with its data at `at`.
+fn draw_form(mut doc: Doc, mut fonts: FontSet, dict: Dict, at: u64, id: u64, res: Dict, st: State, mark: Mark, depth: u64, mut out: PageText) {
+    let inner = State { group_sheer: st.fill.sheer, group_clear: st.fill.clear, ctm: form_matrix(mut doc, dict).then(st.ctm), ..st }
     let inside = mark
     if out.rich && doc.turned_off(dict.at("OC")) { inside.off = true }
-    if doc.get(dict, "Matrix") is .Arr(m) {
-        if m.len() == 6 {
-            let own = Mat {
-                a: m[0].num() ?? 1.0,
-                b: m[1].num() ?? 0.0,
-                c: m[2].num() ?? 0.0,
-                d: m[3].num() ?? 1.0,
-                e: m[4].num() ?? 0.0,
-                f: m[5].num() ?? 0.0,
-            }
-            inner.ctm = own.then(st.ctm)
-        }
-    }
     if out.rich && doc.get(dict, "BBox") is .Arr(b) {
         if b.len() == 4 { inner.clip = overlap(st.clip, moved(inner.ctm, [b[0].num() ?? -1.0e9, b[1].num() ?? -1.0e9, b[2].num() ?? 1.0e9, b[3].num() ?? 1.0e9])) }
     }
-    if ops == 0 { return }
+    if doc.work == 0 { return }
     let data = doc.stream_data(dict, at, id)
-    spend(mut ops, FORM_OPS + data.len() / 16)
-    let own_res = if dict.has("Resources") { doc.get(dict, "Resources").to_dict() } else { res.clone() }
-    run(mut doc, mut fonts, data, own_res, inner, inside, depth + 1, mut ops, mut out)
+    spend(mut doc.work, FORM_OPS + data.len() / 16)
+    if dict.has("Resources") {
+        let own = doc.get(dict, "Resources").to_dict()
+        run(mut doc, mut fonts, data, own, inner, inside, depth + 1, mut out)
+    } else {
+        run(mut doc, mut fonts, data, res, inner, inside, depth + 1, mut out)
+    }
+    doc.room += data.len()
+}
+
+fn form_matrix(mut doc: Doc, dict: Dict) -> Mat {
+    let .Arr(m) = doc.get(dict, "Matrix") else { return IDENTITY }
+    if m.len() != 6 { return IDENTITY }
+    Mat {
+        a: m[0].num() ?? 1.0,
+        b: m[1].num() ?? 0.0,
+        c: m[2].num() ?? 0.0,
+        d: m[3].num() ?? 1.0,
+        e: m[4].num() ?? 0.0,
+        f: m[5].num() ?? 0.0,
+    }
 }
 
 /// Shows strings and applies the kerning numbers between them, moving the text matrix along.
-priv fn show_items(mut fonts: FontSet, items: Vec<Item>, text: Vec<u8>, st: State, mark: Mark, mut tm: Mat, mut out: PageText) {
+priv fn show_items(mut doc: Doc, mut fonts: FontSet, items: Vec<Item>, text: Vec<u8>, st: State, mark: Mark, mut tm: Mat, mut out: PageText) {
     let .Some(id) = st.font else { return }
     for it in items {
         match it {
@@ -400,27 +481,46 @@ priv fn show_items(mut fonts: FontSet, items: Vec<Item>, text: Vec<u8>, st: Stat
                 let move_by = 0.0 - v / 1000.0 * st.size
                 tm = if fonts.fonts[id].vertical { tm.shift(0.0, move_by) } else { tm.shift(move_by * st.stretch, 0.0) }
             }
-            .Text { from, to } => show(mut fonts.fonts[id], text.view_of()[from..to], st, mark, mut tm, mut out),
+            .Text { from, to } => {
+                let from = from
+                while from < to {
+                    let next = std.num.min(from + MAX_PIECE, to)
+                    let before = out.bytes.len()
+                    show(mut fonts.fonts[id], text.view_of()[from..next], st, mark, mut tm, mut out)
+                    from = next
+                    let cost = TEXT_OPS + std.num.max(out.bytes.len(), before) - before
+                    if cost >= doc.work || out.size() > doc.room {
+                        doc.work = 0
+                        return
+                    }
+                    doc.work -= cost
+                }
+            }
             .Name(_) => {}
         }
     }
+    // The font's own program may have been read for it.
+    if fonts.fonts[id].owed > 0 { spend(mut doc.work, std.mem.replace(mut fonts.fonts[id].owed, 0)) }
 }
 
 priv fn hypot(x: f64, y: f64) -> f64 { (x * x + y * y).sqrt() }
 
 priv fn show(mut font: Font, s: [u8], st: State, mark: Mark, mut tm: Mat, mut out: PageText) {
-    if out.bytes.len() > MAX_PAGE_TEXT { return }
     let from = out.bytes.len()
+    let spaces = out.blanks.len()
     let advance: f64 = 0.0
     if font.wide {
         let i: u64 = 0
         while i < s.len() {
             let from = i
             let code = font.next(s, mut i)
+            let at = out.bytes.len()
             font.push_text(code, mut out.bytes)
+            let start = advance
             // Down the page, every glyph is taken to be one em tall.
             advance += (if font.vertical { 1000.0 } else { font.width(code) }) / 1000.0 * st.size + st.char_space
             if i - from == 1 && code == 32 { advance += st.word_space }
+            if out.rich && out.bytes.len() == at + 1 && out.bytes[at] == ' ' { out.blanks.push((at, start, advance - start)) }
         }
     } else {
         // groff sets a word space by spacing out just the letters around it: "s b", or "s a d" around a
@@ -430,11 +530,17 @@ priv fn show(mut font: Font, s: [u8], st: State, mark: Mark, mut tm: Mat, mut ou
             let c = s[i]
             let code = c.to_u64()
             if split && i > 0 { out.bytes.push(' ') }
+            let at = out.bytes.len()
             font.push_text(code, mut out.bytes)
+            let start = advance
             advance += font.width(code) / 1000.0 * st.size + st.char_space
             if c == ' ' { advance += st.word_space }
+            if out.rich && out.bytes.len() == at + 1 && out.bytes[at] == ' ' { out.blanks.push((at, start, advance - start)) }
         }
     }
+    // Only the second half of a character can start in the middle of one.
+    if out.bytes.len() > from && out.bytes[from] & 0xC0 == 0x80 { from = out.take_half(from) }
+    let full = advance
     if !font.vertical { advance = advance * st.stretch }
     // Spacing after the last glyph is part of the gap to the next one, not of the text.
     let tail = if s.is_empty() { 0.0 } else if font.vertical { st.char_space } else { st.char_space * st.stretch }
@@ -443,11 +549,12 @@ priv fn show(mut font: Font, s: [u8], st: State, mark: Mark, mut tm: Mat, mut ou
     tm = if font.vertical { tm.shift(0.0, 0.0 - advance) } else { tm.shift(advance, 0.0) }
     if to == from { return }
     let end = (if font.vertical { tm.shift(0.0, st.rise + tail) } else { tm.shift(0.0 - tail, st.rise) }).then(st.ctm)
-    let slack = 2.0
-    let unseen: Option<docread.model.Why> = if !out.rich { .None } else if mark.off { .Some(.Marked) } else if st.mode == 3 || st.mode == 7 || st.clear { .Some(.Invisible) } else { .None }
-    if m.e < out.crop[0] - slack && end.e < out.crop[0] - slack || m.e > out.crop[2] + slack && end.e > out.crop[2] + slack || m.f < out.crop[1] - slack && end.f < out.crop[1] - slack || m.f > out.crop[3] + slack && end.f > out.crop[3] + slack {
+
+    let unseen: Option<docread.model.Why> = if !out.rich { .None } else if mark.off { .Some(.Marked) } else if st.mode % 4 == 3 || (st.mode % 4 == 1 || st.fill.clear) && (st.mode % 4 == 0 || st.stroke.clear) { .Some(.Invisible) } else { .None }
+    if off_page(out.crop, (m.e, m.f), (end.e, end.f)) {
         if !out.rich {
             out.bytes.truncate(from)
+            out.blanks.truncate(spaces)
             return
         }
         unseen = .Some(.OffPage)
@@ -462,9 +569,33 @@ priv fn show(mut font: Font, s: [u8], st: State, mark: Mark, mut tm: Mat, mut ou
     let size = hypot(m.c, m.d) * st.size.abs() * (if out.rich { font.tall } else { 1.0 })
     if !(size > 0.0) || !size.is_finite() || !u0.is_finite() || !u1.is_finite() || !v.is_finite() {
         out.bytes.truncate(from)
+        out.blanks.truncate(spaces)
         return
     }
-    let span = Span { from, to, u0, u1, v, size, turn, bold: if out.rich { st.mode == 2 || font.strong && st.mode != 3 } else { font.bold }, slant: font.slant, mono: font.mono && !(out.rich && st.mode == 3), mark: mark.id, ink: if st.sheer || st.mode % 4 == 1 || st.mode % 4 == 2 { NO_INK } else { st.ink }, unseen }
+    let small = false
+    if out.rich && !(unseen is .Some(.Marked) || unseen is .Some(.OffPage)) {
+        if empty(st.clip) {
+            unseen = .Some(.Invisible)
+        } else if st.clip[2] < 1.0e9 {
+            // Letters can reach out of their box.
+            let box = line_box(turn, std.f64.min(u0, u1) - size / 2.0, std.f64.max(u0, u1) + size / 2.0, v, size * 2.0)
+            if empty(overlap(box, st.clip)) { unseen = .Some(.OffPage) }
+        }
+        // Small print that only a drawing was made small for, such as a map, can still be read by looking closer.
+        small = size < 2.0 && hypot(tm.c, tm.d) * st.size.abs() < 2.0
+        if unseen is .None && (m.a * m.a + m.b * m.b) * st.stretch * st.stretch < (m.c * m.c + m.d * m.d) * 0.0025 { unseen = .Some(.Tiny) }
+    }
+    from = out.join_accent(from, u0, v, size, turn)
+    if out.blanks.len() > spaces {
+        // Until here they were measured along the text, before it was placed.
+        let each = if full != 0.0 && advance != tail { (u1 - u0) / (advance - tail) * (advance / full) } else { 0.0 }
+        for k in spaces..out.blanks.len() {
+            let (at, x, wide) = out.blanks[k]
+            out.blanks[k] = (at + out.bytes.len() - to, u0 + x * each, u0 + (x + wide) * each)
+        }
+    }
+    to = out.bytes.len()
+    let span = Span { from, to, u0, u1, v, size, turn, bold: if out.rich { st.mode == 2 || font.strong && st.mode != 3 } else { font.bold }, slant: font.slant, mono: font.mono && !(out.rich && st.mode == 3), mark: mark.id, ink: st.letter_ink(), small, unseen }
     let count = out.spans.len()
     if count > 0 {
         let last = out.spans[count - 1]
@@ -472,19 +603,73 @@ priv fn show(mut font: Font, s: [u8], st: State, mark: Mark, mut tm: Mat, mut ou
         let fresh = out.fills.len() > 0 && out.fills[out.fills.len() - 1].at == count
         let same = !fresh && last.turn == turn && last.mark == mark.id && last.unseen == unseen && (!out.rich || last.ink == span.ink) && (last.v - v).abs() < size * 0.02 && (last.size - size).abs() < size * 0.02
         // Drawing the same text twice, a hair apart, is how some producers fake bold.
-        if same && (last.u0 - u0).abs() < size * 0.1 && last.to - last.from == to - from && to - from > 0 {
-            if std.bytes.eq(out.bytes.view_of()[last.from..last.to], out.bytes.view_of()[from..to]) {
-                out.bytes.truncate(from)
-                return
-            }
+        let (before, at) = out.shown
+        if same && (at - u0).abs() < std.f64.clamp((u1 - u0).abs() * 0.5, size * 0.02, size * 0.1) && last.to == from && before >= last.from && std.bytes.eq(out.bytes.view_of()[before..from], out.bytes.view_of()[from..to]) {
+            out.bytes.truncate(from)
+            out.blanks.truncate(spaces)
+            return
         }
+        out.shown = (from, u0)
         let gap = u0 - last.u1
         if same && last.bold == span.bold && (!out.rich || last.slant == span.slant) && last.mono == span.mono && last.to == from && gap.abs() < size * 0.1 {
             out.spans[count - 1] = Span { to, u1, ..last }
             return
         }
     }
+    out.shown = (from, u0)
     out.spans.push(span)
+}
+
+/// Whether text from `a` to `b` is beyond one side of the page.
+fn off_page(crop: [f64; 4], a: (f64, f64), b: (f64, f64)) -> bool {
+    let slack = 2.0
+    a.0 < crop[0] - slack && b.0 < crop[0] - slack || a.0 > crop[2] + slack && b.0 > crop[2] + slack || a.1 < crop[1] - slack && b.1 < crop[1] - slack || a.1 > crop[3] + slack && b.1 > crop[3] + slack
+}
+
+/// The colour of letters.
+priv fn State.letter_ink(st: State) -> u32 {
+    let edge = if st.stroke.sheer { NO_INK } else { st.stroke.rgb }
+    let body = if st.fill.sheer { NO_INK } else { st.fill.rgb }
+    match st.mode % 4 {
+        1 => edge,
+        2 => if edge == body { body } else { NO_INK },
+        _ => body,
+    }
+}
+
+/// When the first half of a character was shown before, and the second starts the text from `from` on, both belong there.
+/// Returns where that text starts now.
+@cold
+priv fn PageText.take_half(mut out: PageText, from: u64) -> u64 {
+    let count = out.spans.len()
+    if count > 0 && out.spans[count - 1].to == from {
+        out.spans[count - 1].to = from - 3
+        if out.spans[count - 1].from == from - 3 { out.spans.truncate(count - 1) }
+    }
+    from - 3
+}
+
+/// TeX draws an accent and then, further back, the letter below it. This takes the accent out of what was shown before and
+/// puts it into the letter, at the start of the text from `from` on. Returns where that text starts now.
+priv fn PageText.join_accent(mut out: PageText, from: u64, u0: f64, v: f64, size: f64, turn: u8) -> u64 {
+    let count = out.spans.len()
+    let (before, at) = out.shown
+    if count == 0 || from >= out.bytes.len() || from - before > 2 || from == before { return from }
+    let last = out.spans[count - 1]
+    if last.to != from || last.turn != turn || before < last.from { return from }
+    if (last.v - v).abs() > size * 0.35 || (at - u0).abs() > size * 0.3 || last.u1 - u0 < size * 0.1 { return from }
+    let all = std.text.from_utf8_lossy(out.bytes.view_of()[before..])
+    let chars = all.chars()
+    let accent: u32 = chars.next() ?? return from
+    let letter: u32 = chars.next() ?? return from
+    let whole = accented(letter, accent)
+    if whole == 0 { return from }
+    let rest = out.bytes.view_of()[from + (if letter < 128 { 1 } else { 2 })..].to_vec()
+    out.bytes.truncate(before)
+    push_char(whole, mut out.bytes)
+    out.bytes.push_bytes(rest)
+    if before == last.from { out.spans.truncate(count - 1) } else { out.spans[count - 1] = Span { to: before, u1: u0, ..last } }
+    before
 }
 
 /// Turns a device point into coordinates along and above the text direction.

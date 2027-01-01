@@ -1,11 +1,20 @@
 /// Markdown with positions, or plain text, from a document in any format this library knows.
+///
+/// A file can come from anyone. Reading one fetches nothing, runs nothing and writes nothing, and what it says ends up as text.
 namespace docread
 
 pub struct Limits {
     pub pdf: pdf.Limits = pdf.Limits {}
     pub docx: docx.Limits = docx.Limits {}
-    /// For PowerPoint and Excel files.
+    /// For all other files that are packages or come from an Office program, old or new, OpenDocument and EPUB included.
     pub office: opc.Limits = opc.Limits {}
+    pub rtf: rtf.Limits = rtf.Limits {}
+    pub html: html.Limits = html.Limits {}
+    pub mail: mail.Limits = mail.Limits {}
+    /// For old files with Chinese, Japanese or Korean text that is not in Unicode: `docread.cjk.pages()`.
+    pub cjk: Option<cjk.Pages> = .None
+    /// The file is known to be a table in plain text (`.csv`, `.tsv`), so it is read as one even if it does not look like it.
+    pub csv: bool = false
 }
 
 @derive(Copy, Eq)
@@ -14,14 +23,32 @@ pub enum Kind {
     Docx
     Pptx
     Xlsx
+    Xlsb
+    /// Text with separators between the cells, be it commas, semicolons or tabs.
+    Csv
+    /// From before 2007, as the next two.
+    Doc
+    Ppt
+    Xls
+    Odt
+    Ods
+    Odp
+    Odg
+    Rtf
+    Html
+    /// Mail, also from Outlook.
+    Mail
+    Epub
 }
 
 pub enum Error {
-    /// Not a PDF, Word, PowerPoint or Excel file.
+    /// Not a document this library reads.
     UnknownFormat
     /// Opens only with a password.
     NeedsPassword
-    /// An Office 97-2003 file: `.doc`, `.ppt` or `.xls`.
+    /// A book with copy protection (DRM), which only the programs of its shop open.
+    Protected
+    /// From an Office program older than those this library reads: Word 1 and 2, PowerPoint 4.
     LegacyOffice
     /// Too damaged to read, or over a limit.
     Damaged
@@ -35,14 +62,14 @@ pub struct Notes {
     pub unknown_characters: u64 = 0
     /// Reading stopped at a limit, so the end is missing.
     pub truncated: bool = false
-    /// Something readable was left out: comments, page headers or a damaged part or an embedded document, and for `text` also hidden text.
+    /// Something readable was left out: a damaged part or an embedded file, and for the `text` of Word files also hidden text, charts and diagrams.
     pub left_out: bool = false
 }
 
 pub struct Text {
     pub kind: Kind
     pub text: str
-    /// 0 for Word files, which do not store page breaks.
+    /// 0 for formats that do not store page breaks.
     pub pages: u64
     pub notes: Notes
 }
@@ -52,86 +79,238 @@ pub struct Reading {
     pub kind: Kind
     pub document: model.Document
     pub notes: Notes
+    /// The files in a mail, and those inside a Word, PowerPoint or Excel file. `attachment` gives their bytes.
+    pub attachments: Vec<mail.Attachment> = []
 }
 
+/// What a file is comes from its first bytes and its parts, never from a name.
 pub fn read(data: [u8], limits: Limits) -> Reading fails { Error } {
-    if is_pdf(data) {
-        let r = pdf.read(data, limits.pdf) catch {
-            pdf.Error.Encrypted => fail Error.NeedsPassword
-            _ => fail Error.Damaged
-        }
-        return Reading { kind: .Pdf, notes: pdf_notes(r.warnings), document: r.document }
+    match family(data) {
+        .Pdf => read_pdf(data, limits)?,
+        .Office => read_office(data, limits)?,
+        .Old => read_old(data, limits)?,
+        .Open => read_open(data, limits)?,
+        .Web => read_web(data, limits)?,
     }
-    let kind = office_kind(data, limits.office)
-    if kind != .Docx { return office(data, kind, limits.office)? }
-    let r = docx.read(data, limits.docx) catch {
-        docx.Error.NotDocx => fail Error.UnknownFormat
-        docx.Error.Encrypted => fail Error.NeedsPassword
-        docx.Error.LegacyDoc => fail Error.LegacyOffice
-        _ => fail Error.Damaged
-    }
-    let notes = docx_notes(r.warnings, r.document.text)
-    // Hidden text is in the document, in a list of its own.
-    notes.left_out = r.comments || r.headers
-    for w in r.warnings { if w is .EmbeddedDocument { notes.left_out = true } }
-    Reading { kind: .Docx, notes, document: r.document }
 }
 
-/// The text alone, one line for each line on the page. Faster than `read`.
+/// The text alone, one line for each line on the page. Faster than `read` for PDF and Word files, whose hidden text is part of it: only
+/// `read` tells what can be seen.
 pub fn text(data: [u8], limits: Limits) -> Text fails { Error } {
-    if is_pdf(data) {
-        let t = pdf.text(data, limits.pdf) catch {
-            pdf.Error.Encrypted => fail Error.NeedsPassword
-            _ => fail Error.Damaged
-        }
-        return Text { kind: .Pdf, pages: t.pages, notes: pdf_notes(t.warnings), text: t.text }
+    match family(data) {
+        .Pdf => text_pdf(data, limits)?,
+        .Office => text_office(data, limits)?,
+        .Old => text_old(data, limits)?,
+        .Open => text_open(data, limits)?,
+        .Web => text_web(data, limits)?,
     }
-    let kind = office_kind(data, limits.office)
-    if kind != .Docx {
-        let r = office(data, kind, limits.office)?
-        return Text { kind, pages: r.document.parts.len(), notes: r.notes, text: r.document.plain() }
-    }
-    let t = docx.text(data, limits.docx) catch {
-        docx.Error.NotDocx => fail Error.UnknownFormat
-        docx.Error.Encrypted => fail Error.NeedsPassword
-        docx.Error.LegacyDoc => fail Error.LegacyOffice
+}
+
+/// The bytes of an attached file, by its place in `Reading.attachments`, or `.None` if it has none. `read` takes them as it
+/// takes any file. Nothing reads them unasked. One from a mail is never longer than `data`, and one from an Office file is at
+/// most `limits.office.part_bytes`.
+pub fn attachment(data: [u8], index: u64, limits: Limits) -> Option<Vec<u8>> {
+    match family(data) { .Office => attachment_office(data, index, limits), .Web => attachment_web(data, index, limits), _ => .None }
+}
+
+pub fn attachment_web(data: [u8], index: u64, limits: Limits) -> Option<Vec<u8>> { mail.attachment(data, index, limits.mail) }
+
+pub fn attachment_office(data: [u8], index: u64, limits: Limits) -> Option<Vec<u8>> {
+    if data.starts_with(b"PK") { opc.embedded_file(data, index, limits.office) } else { .None }
+}
+
+priv fn files_in(data: [u8], limits: Limits) -> Vec<mail.Attachment> {
+    [mail.Attachment { name: mail.file_name(e.name), media: e.media.clone(), size: e.size } for e in opc.embedded(data, limits.office)]
+}
+
+pub fn Reading.to_text(move r: Reading) -> Text { Text { kind: r.kind, pages: r.document.parts.len(), notes: r.notes, text: r.document.plain() } }
+
+// Each family of formats has its own functions, so that a build can hold one family alone. They fail with `.UnknownFormat`
+// if the file is for another one.
+
+pub fn read_pdf(data: [u8], limits: Limits) -> Reading fails { Error } {
+    if !is_pdf(data) { fail .UnknownFormat }
+    let r = pdf.read(data, limits.pdf) catch {
+        pdf.Error.Encrypted => fail Error.NeedsPassword
         _ => fail Error.Damaged
     }
-    Text { kind: .Docx, pages: 0, notes: docx_notes(t.warnings, t.text), text: t.text }
+    Reading { kind: .Pdf, notes: pdf_notes(r.warnings), document: r.document }
+}
+
+pub fn text_pdf(data: [u8], limits: Limits) -> Text fails { Error } {
+    if !is_pdf(data) { fail .UnknownFormat }
+    let t = pdf.text(data, limits.pdf) catch {
+        pdf.Error.Encrypted => fail Error.NeedsPassword
+        _ => fail Error.Damaged
+    }
+    Text { kind: .Pdf, pages: t.pages, notes: pdf_notes(t.warnings), text: t.text }
 }
 
 fn is_pdf(data: [u8]) -> bool {
     // Junk before the PDF header is common and allowed.
     let head = std.num.min(data.len(), 1024)
-    std.bytes.find(data, 0, head, "%PDF-") < head
+    std.bytes.find(data, 0, head, "%PDF-") < head || pdf.no_header(data)
 }
 
-/// Which Office format the main part of a package is in. Anything unclear counts as Word, whose reader then refuses it.
+/// Web pages, mail and EPUB books.
+pub fn read_web(data: [u8], limits: Limits) -> Reading fails { Error } {
+    if mail.is_mail(data) || mail.is_outlook(data) {
+        let r = mail.read(data, mail.Limits { cjk: limits.cjk.clone(), ..limits.mail.clone() }) catch { _ => fail Error.Damaged }
+        let notes = Notes { truncated: r.truncated, left_out: r.left_out, unknown_characters: count_unknown(r.document.text) }
+        return Reading { kind: if r.page { .Html } else { .Mail }, notes, document: r.document, attachments: r.attachments }
+    }
+    if html.is_html(data) {
+        let r = html.read(data, html.Limits { cjk: limits.cjk.clone(), ..limits.html.clone() })
+        return Reading { kind: .Html, notes: Notes { truncated: !r.warnings.is_empty(), unknown_characters: count_unknown(r.document.text) }, document: r.document }
+    }
+    let .Some(p) = (try opc.Package.open(data, limits.office)).ok() else { fail .UnknownFormat }
+    if !epub.is_package(mut p) { fail .UnknownFormat }
+    from_opc(.Epub, try epub.read(data, limits.office, limits.cjk))?
+}
+
+/// OpenDocument and RTF.
+pub fn read_open(data: [u8], limits: Limits) -> Reading fails { Error } {
+    if rtf.is_rtf(data) { return from_opc(.Rtf, try rtf.read(data, limits.rtf, limits.cjk))? }
+    if !odf.is_flat(data) {
+        let .Some(p) = (try opc.Package.open(data, limits.office)).ok() else { fail .UnknownFormat }
+        if !odf.is_package(mut p) { fail .UnknownFormat }
+    }
+    match try odf.read(data, limits.office) {
+        .Ok((k, r)) => from_opc(match k { .Text => .Odt, .Sheets => .Ods, .Slides => .Odp, .Drawing => .Odg }, .Ok(r))?,
+        .Err(e) => from_opc(.Odt, .Err(e))?,
+    }
+}
+
+pub fn text_web(data: [u8], limits: Limits) -> Text fails { Error } { read_web(data, limits)?.to_text() }
+
+pub fn text_open(data: [u8], limits: Limits) -> Text fails { Error } { read_open(data, limits)?.to_text() }
+
+pub fn text_old(data: [u8], limits: Limits) -> Text fails { Error } { read_old(data, limits)?.to_text() }
+
+/// Word, PowerPoint and Excel files from before 2007.
+pub fn read_old(data: [u8], limits: Limits) -> Reading fails { Error } {
+    if doc.is_ancient(data) { fail .LegacyOffice }
+    if xls.is_bare(data) { return read_xls(data, limits)? }
+    if !is_ole(data) { fail .UnknownFormat }
+    let f = ole.File.open(data, ole.Limits {}) catch { _ => fail Error.Damaged }
+    // A newer file with a password.
+    if f.find("EncryptedPackage") is .Some(_) { fail .UnknownFormat }
+    if f.find("WordDocument") is .Some(_) {
+        let r = doc.read(data, limits.office, limits.cjk) catch {
+            doc.Error.Encrypted => fail Error.NeedsPassword
+            doc.Error.Damaged => fail Error.Damaged
+            _ => fail Error.LegacyOffice
+        }
+        return Reading { kind: .Doc, document: r.document, notes: opc_notes(r.warnings) }
+    }
+    if f.find("PowerPoint Document") is .Some(_) || f.find("PP97_DUALSTORAGE") is .Some(_) || f.find("PP40") is .Some(_) {
+        let r = ppt.read(data, limits.office, limits.cjk) catch {
+            ppt.Error.Encrypted => fail Error.NeedsPassword
+            ppt.Error.Damaged => fail Error.Damaged
+            _ => fail Error.LegacyOffice
+        }
+        return Reading { kind: .Ppt, document: r.document, notes: opc_notes(r.warnings) }
+    }
+    if f.find("Workbook") is .Some(_) || f.find("Book") is .Some(_) { return read_xls(data, limits)? }
+    fail .UnknownFormat
+}
+
+priv fn read_xls(data: [u8], limits: Limits) -> Reading fails { Error } {
+    let r = xls.read(data, limits.office, limits.cjk) catch {
+        xls.Error.Encrypted => fail Error.NeedsPassword
+        _ => fail Error.Damaged
+    }
+    Reading { kind: .Xls, document: r.document, notes: opc_notes(r.warnings) }
+}
+
+priv fn is_ole(data: [u8]) -> bool { data.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") }
+
+/// Word, PowerPoint and Excel files, and tables in plain text.
+pub fn read_office(data: [u8], limits: Limits) -> Reading fails { Error } {
+    if other_office(data, limits)? is .Some(r) {
+        r.attachments = files_in(data, limits)
+        return r
+    }
+    let r = docx.read(data, limits.docx) catch { e => fail from_docx(e) }
+    Reading { kind: .Docx, notes: docx_notes(r.warnings, r.document.text), document: r.document, attachments: files_in(data, limits) }
+}
+
+pub fn text_office(data: [u8], limits: Limits) -> Text fails { Error } {
+    if other_office(data, limits)? is .Some(r) { return r.to_text() }
+    let t = docx.text(data, limits.docx) catch { e => fail from_docx(e) }
+    Text { kind: .Docx, pages: 0, notes: docx_notes(t.warnings, t.text), text: t.text }
+}
+
+priv fn from_docx(e: docx.Error) -> Error {
+    match e {
+        .NotDocx => .UnknownFormat,
+        .Encrypted => .NeedsPassword,
+        .LegacyDoc => .LegacyOffice,
+        _ => .Damaged,
+    }
+}
+
+/// Reads all but Word files, which have a faster way to their text. `.None` if it may be one of those.
+priv fn other_office(data: [u8], limits: Limits) -> Option<Reading> fails { Error } {
+    if is_ole(data) {
+        // Excel can lock a file with a password that it knows itself.
+        let .Some(inner) = xls.unlocked_package(data, limits.office.total_bytes) else {
+            let f = ole.File.open(data, ole.Limits {}) catch { _ => fail Error.Damaged }
+            fail if f.find("EncryptedPackage") is .Some(_) { Error.NeedsPassword } else { Error.UnknownFormat }
+        }
+        let kind = office_kind(inner, limits.office)
+        // Word and PowerPoint ask for the password.
+        if kind != .Xlsx && kind != .Xlsb { fail .NeedsPassword }
+        return .Some(from_opc(kind, try xlsx.read(inner, limits.office))?)
+    }
+    let kind = office_kind(data, limits.office)
+    if kind == .Pptx { return .Some(from_opc(kind, try pptx.read(data, limits.office))?) }
+    if kind != .Docx { return .Some(from_opc(kind, try xlsx.read(data, limits.office))?) }
+    if data.starts_with(b"PK") { return .None }
+    let .Some(r) = (try csv.read(data, limits.office, limits.csv)).ok() else { return .None }
+    .Some(Reading { kind: .Csv, document: r.document, notes: opc_notes(r.warnings) })
+}
+
+/// Which Office format a package is in. Anything unclear counts as Word, whose reader then refuses it.
 priv fn office_kind(data: [u8], limits: opc.Limits) -> Kind {
     let .Some(p) = (try opc.Package.open(data, limits)).ok() else { return .Docx }
     let .Some(rels) = (try p.rels("")).ok() else { return .Docx }
     let main = opc.of_kind(rels, "officeDocument")
-    if main.starts_with("ppt/") { .Pptx } else if main.starts_with("xl/") { .Xlsx } else { .Docx }
+    if main.starts_with("ppt/") { return .Pptx }
+    if main.starts_with("xl/") { return if main.ends_with(".bin") { .Xlsb } else { .Xlsx } }
+    if main.starts_with("word/") { return .Docx }
+    // Nothing prescribes the folders, so the first tag decides.
+    let .Some(d) = ((try p.part(main)).ok() ?? .None) else { return .Docx }
+    let at: u64 = 0
+    loop {
+        let t = markup.next(d, mut at)
+        if t.kind is .Text { continue }
+        return if t.name == markup.code("workbook") { .Xlsx } else if t.name == markup.code("presentation") { .Pptx } else { .Docx }
+    }
 }
 
-priv fn office(data: [u8], kind: Kind, limits: opc.Limits) -> Reading fails { Error } {
-    let r = match try { if kind == .Pptx { pptx.read(data, limits)? } else { xlsx.read(data, limits)? } } {
-        .Ok(r) => r,
+priv fn from_opc(kind: Kind, move r: std.Result<opc.Reading, opc.Error>) -> Reading fails { Error } {
+    match move r {
+        .Ok(x) => Reading { kind, document: x.document, notes: opc_notes(x.warnings) },
         .Err(e) => match e {
             .WrongFormat => fail Error.UnknownFormat,
             .Encrypted => fail Error.NeedsPassword,
+            .Protected => fail Error.Protected,
             .Legacy => fail Error.LegacyOffice,
             _ => fail Error.Damaged,
         },
     }
+}
+
+priv fn opc_notes(warnings: Vec<opc.Warning>) -> Notes {
     let notes = Notes {}
-    for w in r.warnings {
+    for w in warnings {
         match w {
             .Truncated => { notes.truncated = true }
-            .DamagedPart => { notes.left_out = true }
+            .DamagedPart | .LeftOut => { notes.left_out = true }
         }
     }
-    Reading { kind, document: r.document, notes }
+    notes
 }
 
 priv fn pdf_notes(warnings: Vec<pdf.Warning>) -> Notes {
@@ -141,6 +320,7 @@ priv fn pdf_notes(warnings: Vec<pdf.Warning>) -> Notes {
             .Scanned { pages } => { notes.scanned_pages = pages }
             .Unknown { count } => { notes.unknown_characters = count }
             .Truncated => { notes.truncated = true }
+            .LeftOut => { notes.left_out = true }
         }
     }
     notes
@@ -150,7 +330,7 @@ priv fn docx_notes(warnings: Vec<docx.Warning>, text: str) -> Notes {
     let notes = Notes {}
     for w in warnings {
         match w {
-            .HiddenText | .EmbeddedDocument => { notes.left_out = true }
+            .HiddenText | .EmbeddedDocument | .Drawing | .Damaged => { notes.left_out = true }
             .Truncated => { notes.truncated = true }
             .UnknownSymbol => { notes.unknown_characters = count_unknown(text) }
         }
@@ -173,6 +353,19 @@ pub fn Kind.name(k: Kind) -> str {
         .Docx => "docx",
         .Pptx => "pptx",
         .Xlsx => "xlsx",
+        .Xlsb => "xlsb",
+        .Csv => "csv",
+        .Doc => "doc",
+        .Ppt => "ppt",
+        .Xls => "xls",
+        .Odt => "odt",
+        .Ods => "ods",
+        .Odp => "odp",
+        .Odg => "odg",
+        .Rtf => "rtf",
+        .Html => "html",
+        .Mail => "mail",
+        .Epub => "epub",
     }
 }
 
@@ -182,6 +375,16 @@ pub fn Reading.to_json(r: Reading) -> str {
     push_head(r.kind, r.document.parts.len(), r.notes, mut v)
     v.push(',')
     r.document.push_json(mut v)
+    v.push_str(",\"attachments\":[")
+    for i in 0..r.attachments.len() {
+        let a = r.attachments.view_of()[i]
+        v.push_str(if i > 0 { ",[" } else { "[" })
+        model.push_quoted(a.name, mut v)
+        v.push(',')
+        model.push_quoted(a.media, mut v)
+        v.push_str(",${a.size}]")
+    }
+    v.push(']')
     v.push('}')
     std.text.from_utf8_lossy(v)
 }

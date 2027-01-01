@@ -79,6 +79,10 @@ priv fn add_kids(mut doc: Doc, mut tree: Tree, move k: Obj, to: u64, page: Optio
                 if here is .Some(p) { if d.at("MCID").uint() is .Some(v) { tree.nodes[to].kids.push(.Mark { page: p, id: std.num.min(v, 1_000_000_000).to_u32() }) } }
                 return
             }
+            if d.is_name("Type", "OBJR") {
+                if here is .Some(p) { if d.at("Obj") is .Ref { num, .. } { tree.nodes[to].kids.push(.Mark { page: p, id: ANNOTATION | (num & 0xFF_FFFF).to_u32() }) } }
+                return
+            }
             if !d.has("S") { return }
             let role = role_of(mut doc, tree.roles, d)
             let at = tree.nodes.len()
@@ -93,13 +97,13 @@ priv fn add_kids(mut doc: Doc, mut tree: Tree, move k: Obj, to: u64, page: Optio
 }
 
 priv fn read_spans(mut doc: Doc, move a: Obj, mut node: Node) {
-    let list: Vec<Obj> = []
-    match a {
-        .Arr(items) => for it in items { list.push(it.clone()) },
-        o => list.push(o.clone()),
+    let list: Vec<Obj> = match move a {
+        .Arr(items) => items,
+        o => [o],
     }
     for it in list {
-        let d = doc.resolve(it.clone()).to_dict()
+        if !(it is .Dict(_) || it is .Ref { .. } || it is .Stream { .. }) { continue }
+        let d = doc.resolve(it).to_dict()
         if d.at("ColSpan").uint() is .Some(v) { node.cols = std.num.clamp(v, 1, 1000) }
         if d.at("RowSpan").uint() is .Some(v) { node.rows = std.num.clamp(v, 1, 1000) }
     }

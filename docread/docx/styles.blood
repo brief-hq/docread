@@ -3,6 +3,8 @@ namespace docread.docx
 /// No fill is known, so no colour can be called invisible on it.
 const UNKNOWN: u32 = 0xFFFF_FFFF
 const WHITE: u32 = 0xFF_FFFF
+/// Black, or white on a dark fill.
+const AUTOMATIC: u32 = 0xFFFF_FFFE
 /// An outline or list level that is not given.
 const UNSET: u8 = 255
 /// Word allows about 4,000 styles and 63 columns. Files that go over are damaged or hostile.
@@ -12,18 +14,29 @@ priv const MAX_STYLES: u64 = 10_000
 @derive(Copy)
 struct Look {
     vanish: Option<bool> = .None
-    /// `.Some(UNKNOWN)` is the automatic colour, which is always readable.
     color: Option<u32> = .None
     /// In half points.
     size: Option<u32> = .None
     fill: Option<u32> = .None
+    /// The colour of a marker, which covers the fill, or `AUTOMATIC` for none.
+    marker: Option<u32> = .None
+    /// Has an outline, a shadow or the like, which can be seen whatever the colour.
+    outlined: Option<bool> = .None
+    bold: Option<bool> = .None
+    italic: Option<bool> = .None
+    struck: Option<bool> = .None
 }
 
+@inline
 fn either<T: std.Copy>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .None { b } else { a } }
 
 /// `a`, and what it leaves open from `b`.
 fn Look.over(a: Look, b: Look) -> Look {
-    Look { vanish: either(a.vanish, b.vanish), color: either(a.color, b.color), size: either(a.size, b.size), fill: either(a.fill, b.fill) }
+    Look {
+        vanish: either(a.vanish, b.vanish), color: either(a.color, b.color), size: either(a.size, b.size), fill: either(a.fill, b.fill),
+        marker: either(a.marker, b.marker), outlined: either(a.outlined, b.outlined),
+        bold: either(a.bold, b.bold), italic: either(a.italic, b.italic), struck: either(a.struck, b.struck),
+    }
 }
 
 /// What a paragraph says about itself, or what its style says for it.
@@ -46,14 +59,65 @@ struct Style {
     up: u32
 }
 
+/// Colours of the theme, by `code` of each of their names.
+struct Theme { colours: Vec<(u64, u32)> }
+
+/// The names that Word has for the colours of a theme, apart from those that are the same.
+priv const COLOUR_NAMES: [(str, str); 16] = [
+    ("dk1", "dark1"), ("dk1", "text1"), ("dk1", "tx1"), ("lt1", "light1"), ("lt1", "background1"), ("lt1", "bg1"), ("dk2", "dark2"), ("dk2", "text2"), ("dk2", "tx2"),
+    ("lt2", "light2"), ("lt2", "background2"), ("lt2", "bg2"), ("hlink", "hyperlink"), ("folHlink", "followedHyperlink"), ("dk1", "dk1"), ("lt1", "lt1"),
+]
+
+fn Theme.load(t: docread.opc.Tree) -> Theme {
+    let all: Vec<(u64, u32)> = []
+    for c in docread.drawing.scheme(t) {
+        for n in COLOUR_NAMES { if n.0 == c.0 { all.push((code(n.1), c.1)) } }
+        if c.0.starts_with("accent") { all.push((code(c.0), c.1)) }
+    }
+    Theme { colours: all }
+}
+
+fn Theme.find(t: Theme, name: [u8]) -> Option<u32> {
+    if name.len == 0 { return .None }
+    let n = code(name)
+    for c in t.colours { if c.0 == n { return .Some(c.1) } }
+    .None
+}
+
+/// The colour that the attribute `name` takes from the theme, made lighter or darker as `tint` and `dark` say.
+/// Word goes by this and not by the plain colour next to it.
+fn Theme.colour(h: Theme, t: docread.markup.Token, d: [u8], name: u64, tint: u64, dark: u64) -> Option<u32> {
+    let .Some(c) = h.find(t.raw(d, name)) else { return .None }
+    let light = part(t.raw(d, tint))
+    let shade = part(t.raw(d, dark))
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] { out = out << 8 | ((c >> shift & 255) * light / 255 + 255 - light) * shade / 255 }
+    .Some(out)
+}
+
+/// Two digits, or 255 if they are not there.
+priv fn part(v: [u8]) -> u32 { if v.len == 2 { hex(std.bytes.of_str("0000${std.text.from_utf8_lossy(v)}")) & 255 } else { 255 } }
+
+/// The colour in a `solidFill` whose start tag was just read, or `UNKNOWN` if it is made from another one by a formula.
+fn Theme.solid(h: Theme, d: [u8], at: u64) -> u32 {
+    let i = at
+    let .Some(c) = child(d, mut i) else { return UNKNOWN }
+    if !(c.kind is .Empty) { return UNKNOWN }
+    let v = c.raw(d, code("val"))
+    if c.name == code("srgbClr") { hex(v) } else { h.find(v) ?? UNKNOWN }
+}
+
 struct Styles {
     list: Vec<Style>
     by_id: Map<str, u32>
     /// The default paragraph style, as in `Para.style`.
     normal: u32
+    /// What text looks like where no style says anything.
+    defaults: Look
+    theme: Theme
 }
 
-fn Styles.new() -> Styles { Styles { list: [], by_id: Map.new(), normal: 0 } }
+fn Styles.new() -> Styles { Styles { list: [], by_id: Map.new(), normal: 0, defaults: Look {}, theme: Theme { colours: [] } } }
 
 /// One more than the index of the style, or 0.
 fn Styles.find(s: Styles, id: str) -> u32 { if id == "" { 0 } else { s.by_id.lookup(id) ?? 0 } }
@@ -67,64 +131,78 @@ fn Styles.para(s: Styles, style: u32) -> Para {
 }
 
 /// Reads `w:shd` as the fill behind the text.
-fn shade(t: xml.Token, buf: [u8]) -> Option<u32> {
-    let fill = value(t, buf, "fill")
-    match value(t, buf, "val") {
-        "clear" | "nil" | "" => if fill == "auto" || fill == "" { .None } else { .Some(hex(fill)) },
-        _ => .Some(UNKNOWN),
-    }
+fn shade(t: docread.markup.Token, d: [u8], theme: Theme) -> Option<u32> {
+    let fill = t.raw(d, code("fill"))
+    let kind = t.raw(d, code("val"))
+    if kind != b"clear" && kind != b"nil" && kind.len > 0 { return .Some(UNKNOWN) }
+    let own = theme.colour(t, d, code("themeFill"), code("themeFillTint"), code("themeFillShade"))
+    if own is .Some(_) { return own }
+    if t.raw(d, code("themeFill")).len > 0 && fill.len != 6 { return .Some(UNKNOWN) }
+    if fill == b"auto" || fill.len == 0 { .None } else { .Some(hex(fill)) }
 }
 
-fn hex(v: str) -> u32 {
-    if v.len() != 6 { return UNKNOWN }
-    (std.num.parse_u64_radix(v, 16) ?? UNKNOWN.to_u64()).to_u32()
+fn hex(v: [u8]) -> u32 {
+    if v.len != 6 { return UNKNOWN }
+    let out: u32 = 0
+    for c in v {
+        let low = c | 32
+        if c >= '0' && c <= '9' { out = out << 4 | (c - '0').to_u32() } else if low >= 'a' && low <= 'f' { out = out << 4 | (low - 'a' + 10).to_u32() } else { return UNKNOWN }
+    }
+    out
 }
+
+/// The colours of markers, in the order of their numbers from 1.
+const MARKERS: [(str, u32); 16] = [
+    ("black", 0), ("blue", 0x0000FF), ("cyan", 0x00FFFF), ("green", 0x00FF00), ("magenta", 0xFF00FF), ("red", 0xFF0000), ("yellow", 0xFFFF00), ("white", WHITE),
+    ("darkBlue", 0x000080), ("darkCyan", 0x008080), ("darkGreen", 0x008000), ("darkMagenta", 0x800080), ("darkRed", 0x800000), ("darkYellow", 0x808000), ("darkGray", 0x808080), ("lightGray", 0xC0C0C0),
+]
 
 /// Takes in one run property.
-fn Look.read(mut look: Look, t: xml.Token, buf: [u8], local: str) {
-    match local {
-        "vanish" => look.vanish = .Some(is_on(t, buf)),
-        "color" => look.color = .Some(hex(value(t, buf, "val"))),
-        "sz" => look.size = .Some(std.num.min(std.num.parse_u64(value(t, buf, "val")) ?? 24, 10_000).to_u32()),
-        "shd" => if shade(t, buf) is .Some(c) { look.fill = .Some(c) },
-        "highlight" => match value(t, buf, "val") {
-            "none" => {}
-            "white" => look.fill = .Some(WHITE),
-            _ => look.fill = .Some(UNKNOWN),
-        },
-        _ => {}
+fn Look.read(mut look: Look, t: docread.markup.Token, d: [u8], theme: Theme) {
+    let x = t.name
+    if x == code("b") { look.bold = .Some(is_on(t, d)) }
+    else if x == code("i") { look.italic = .Some(is_on(t, d)) }
+    else if x == code("strike") || x == code("dstrike") { look.struck = .Some(is_on(t, d)) }
+    else if x == code("sz") { look.size = .Some(std.num.min(std.num.max(t.int(d, code("val")) ?? 24, 0), 10_000).to_u32()) }
+    else if x == code("color") {
+        let v = t.raw(d, code("val"))
+        look.color = .Some(theme.colour(t, d, code("themeColor"), code("themeTint"), code("themeShade")) ?? (if v == b"auto" { AUTOMATIC } else { hex(v) }))
     }
+    else if x == code("vanish") { look.vanish = .Some(is_on(t, d)) }
+    else if x == code("shd") { look.fill = either(shade(t, d, theme), look.fill) }
+    else if x == code("highlight") {
+        let v = t.raw(d, code("val"))
+        for m in MARKERS { if v == std.bytes.of_str(m.0) { look.marker = .Some(m.1) } }
+        if v == b"none" { look.marker = .Some(AUTOMATIC) }
+    } else if x == code("outline") || x == code("shadow") || x == code("emboss") || x == code("imprint") || x == code("glow") { look.outlined = .Some(is_on(t, d)) }
 }
 
 /// Takes in one paragraph property.
-fn Para.read(mut p: Para, t: xml.Token, buf: [u8], local: str) {
-    match local {
-        "outlineLvl" => p.outline = small(value(t, buf, "val")),
-        "numId" => p.num = .Some(std.num.parse_i64(value(t, buf, "val")) ?? 0),
-        "ilvl" => p.level = small(value(t, buf, "val")),
-        _ => {}
-    }
+fn Para.read(mut p: Para, t: docread.markup.Token, d: [u8]) {
+    if t.name == code("outlineLvl") { p.outline = small(t.raw(d, code("val"))) }
+    if t.name == code("numId") { p.num = .Some(t.int(d, code("val")) ?? 0) }
+    if t.name == code("ilvl") { p.level = small(t.raw(d, code("val"))) }
 }
 
 /// A level: 0 to 9, or `UNSET`.
-fn small(v: str) -> u8 {
-    if v.len() == 1 && v.byte(0) >= '0' && v.byte(0) <= '9' { v.byte(0) - '0' } else { UNSET }
-}
+fn small(v: [u8]) -> u8 { if v.len == 1 && v[0] >= '0' && v[0] <= '9' { v[0] - '0' } else { UNSET } }
 
 /// Reads `word/styles.xml` and works out what each style inherits.
-fn Styles.load(move data: Vec<u8>) -> Styles fails { Error } {
-    let src = Source.new(move data)
-    let all = Styles.new()
-    let defaults = Look {}
+fn Styles.load(d: [u8], move theme: Theme) -> Styles {
+    let all = Styles { theme, ..Styles.new() }
     let now = Style { base: "", para: Para {}, look: Look {}, up: 0 }
     let id = ""
     let table = false
+    // In what a table style says for some of the cells, such as the first row.
+    let some = false
     let inside = false
     let default = false
-    while src.next()? is .Some(t) {
-        let buf = src.buffer()
-        if t.kind is .EndTag {
-            if inside && t.named(buf, "style") {
+    let at: u64 = 0
+    loop {
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .Eof || t.kind is .Broken { break }
+        if t.kind is .End {
+            if inside && t.name == code("style") {
                 inside = false
                 if all.list.len() < MAX_STYLES {
                     // With styles of the same name the first counts.
@@ -134,23 +212,24 @@ fn Styles.load(move data: Vec<u8>) -> Styles fails { Error } {
                 }
                 now = Style { base: "", para: Para {}, look: Look {}, up: 0 }
             }
+            if t.name == code("tblStylePr") { some = false }
             continue
         }
-        if !(t.kind is .StartTag) && !(t.kind is .EmptyTag) { continue }
-        let local = std.text.from_utf8_slice(t.local(buf)) ?? ""
-        if local == "style" && t.kind is .StartTag {
+        if !(t.kind is .Start) && !(t.kind is .Empty) { continue }
+        if t.name == code("style") && t.kind is .Start {
             inside = true
-            id = value(t, buf, "styleId")
-            table = value(t, buf, "type") == "table"
-            let first = value(t, buf, "default")
-            default = value(t, buf, "type") == "paragraph" && (first == "1" || first == "true")
+            id = t.value(d, code("styleId"))
+            let kind = t.raw(d, code("type"))
+            table = kind == b"table"
+            let first = t.raw(d, code("default"))
+            default = kind == b"paragraph" && (first == b"1" || first == b"true")
         } else if !inside {
             // Only `w:docDefaults` has run properties outside a style.
-            defaults.read(t, buf, local)
-        } else if local == "basedOn" {
-            now.base = value(t, buf, "val")
-        } else if local == "name" {
-            let name = std.text.ascii_lower_str(value(t, buf, "val"))
+            all.defaults.read(t, d, all.theme)
+        } else if t.name == code("basedOn") {
+            now.base = t.value(d, code("val"))
+        } else if t.name == code("name") {
+            let name = std.text.ascii_lower_str(t.value(d, code("val")))
             if name == "title" { now.para.outline = 0 }
             if name.starts_with("heading ") && name.len() == 9 {
                 let n = small(name[8..])
@@ -159,10 +238,10 @@ fn Styles.load(move data: Vec<u8>) -> Styles fails { Error } {
             now.para.code = name == "html preformatted" || name == "source code" || name == "code"
         } else if table {
             // Banded rows and header rows have fills of their own, so the one behind a cell is not known.
-            if local == "shd" { now.look.fill = .Some(UNKNOWN) }
+            if t.name == code("shd") { now.look.fill = .Some(UNKNOWN) } else if t.name == code("tblStylePr") { some = t.kind is .Start } else if !some { now.look.read(t, d, all.theme) }
         } else {
-            now.look.read(t, buf, local)
-            now.para.read(t, buf, local)
+            now.look.read(t, d, all.theme)
+            now.para.read(t, d)
         }
     }
     let n = all.list.len()
@@ -184,7 +263,7 @@ fn Styles.load(move data: Vec<u8>) -> Styles fails { Error } {
             up = b.up
         }
         para.style = i.to_u32() + 1
-        own.push((para, look.over(defaults)))
+        own.push((para, look))
     }
     for i in 0..n {
         all.list[i].para = own[i].0
@@ -247,49 +326,47 @@ priv fn format_of(v: str) -> Format {
 }
 
 /// Reads `word/numbering.xml`.
-fn Numbering.load(move data: Vec<u8>) -> Numbering fails { Error } {
-    let src = Source.new(move data)
+fn Numbering.load(d: [u8]) -> Numbering {
     let all = Numbering.new()
     // The level being read, in a list or in an override.
-    let at: u64 = 9
+    let level: u64 = 9
     let in_list = false
-    while src.next()? is .Some(t) {
-        if !(t.kind is .StartTag) && !(t.kind is .EmptyTag) { continue }
-        let buf = src.buffer()
-        let v = value(t, buf, "val")
+    let at: u64 = 0
+    loop {
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .Eof || t.kind is .Broken { break }
+        if !(t.kind is .Start) && !(t.kind is .Empty) { continue }
+        let x = t.name
         let n = all.lists.len()
         let m = all.nums.len()
-        match std.text.from_utf8_slice(t.local(buf)) ?? "" {
-            "abstractNum" => {
-                in_list = true
-                at = 9
-                all.lists.push(List { id: std.num.parse_i64(value(t, buf, "abstractNumId")) ?? 0, levels: [], link: "", counts: [0; 9] })
+        if x == code("abstractNum") {
+            in_list = true
+            level = 9
+            all.lists.push(List { id: t.int(d, code("abstractNumId")) ?? 0, levels: [], link: "", counts: [0; 9] })
+        } else if x == code("num") {
+            in_list = false
+            all.nums.push(Num { id: t.int(d, code("numId")) ?? 0, list: 0, starts: [0; 9] })
+        } else if x == code("abstractNumId") {
+            if !in_list && m > 0 { all.nums[m - 1].list = t.int(d, code("val")) ?? 0 }
+        } else if x == code("lvlOverride") { level = small(t.raw(d, code("ilvl"))).to_u64() }
+        else if x == code("startOverride") { if m > 0 && level < 9 { all.nums[m - 1].starts[level] = count(t, d) + 1 } }
+        else if !in_list { continue }
+        else if x == code("numStyleLink") { all.lists[n - 1].link = t.value(d, code("val")) }
+        else if x == code("lvl") {
+            level = small(t.raw(d, code("ilvl"))).to_u64()
+            while level < 9 && all.lists[n - 1].levels.len() <= level {
+                all.lists[n - 1].levels.push(Level { format: .Decimal, start: 0, label: "", style: "", keeps: false })
             }
-            "num" => {
-                in_list = false
-                all.nums.push(Num { id: std.num.parse_i64(value(t, buf, "numId")) ?? 0, list: 0, starts: [0; 9] })
+        } else if level < 9 && level < all.lists[n - 1].levels.len() {
+            if x == code("start") { all.lists[n - 1].levels[level].start = count(t, d) }
+            if x == code("numFmt") { all.lists[n - 1].levels[level].format = format_of(t.value(d, code("val"))) }
+            if x == code("pStyle") { all.lists[n - 1].levels[level].style = t.value(d, code("val")) }
+            if x == code("lvlRestart") { all.lists[n - 1].levels[level].keeps = t.raw(d, code("val")) == b"0" }
+            if x == code("lvlText") {
+                // A label is a few characters; a long one could fill memory when it repeats.
+                let label = t.value(d, code("val"))
+                if label.len() <= 64 { all.lists[n - 1].levels[level].label = label }
             }
-            "abstractNumId" => if !in_list && m > 0 { all.nums[m - 1].list = std.num.parse_i64(v) ?? 0 },
-            "lvlOverride" => at = small(value(t, buf, "ilvl")).to_u64(),
-            "startOverride" => if m > 0 && at < 9 { all.nums[m - 1].starts[at] = count(v) + 1 },
-            "numStyleLink" => if in_list { all.lists[n - 1].link = v },
-            "lvl" => if in_list {
-                at = small(value(t, buf, "ilvl")).to_u64()
-                while at < 9 && all.lists[n - 1].levels.len() <= at {
-                    all.lists[n - 1].levels.push(Level { format: .Decimal, start: 0, label: "", style: "", keeps: false })
-                }
-            },
-            other => if in_list && at < 9 && at < all.lists[n - 1].levels.len() {
-                match other {
-                    "start" => all.lists[n - 1].levels[at].start = count(v),
-                    "numFmt" => all.lists[n - 1].levels[at].format = format_of(v),
-                    "pStyle" => all.lists[n - 1].levels[at].style = v,
-                    "lvlRestart" => all.lists[n - 1].levels[at].keeps = v == "0",
-                    // A label is a few characters; a long one could fill memory when it repeats.
-                    "lvlText" => if v.len() <= 64 { all.lists[n - 1].levels[at].label = v },
-                    _ => {}
-                }
-            },
         }
     }
     std.sort.sort_by_key(mut all.lists) { l => l.id }
@@ -297,7 +374,7 @@ fn Numbering.load(move data: Vec<u8>) -> Numbering fails { Error } {
     all
 }
 
-priv fn count(v: str) -> u32 { std.num.min(std.num.parse_u64(v) ?? 0, 1_000_000).to_u32() }
+priv fn count(t: docread.markup.Token, d: [u8]) -> u32 { std.num.min(std.num.max(t.int(d, code("val")) ?? 0, 0), 1_000_000).to_u32() }
 
 priv fn Numbering.list(n: Numbering, id: i64) -> Option<u64> {
     let lo: u64 = 0

@@ -1,41 +1,18 @@
 namespace docread_wasm_cjk
 
-priv fn limits(guess: bool) -> docread.Limits { docread.Limits { pdf: docread.pdf.Limits { cjk: .Some(docread.cjk.tables()), guess_headings: guess } } }
+/// Bit 0 of `flags` is for guessed headings in PDFs, and bit 1 for a file known to be a table in plain text.
+priv fn limits(flags: u32) -> docread.Limits { docread.Limits { cjk: .Some(docread.cjk.pages()), pdf: docread.pdf.Limits { cjk: .Some(docread.cjk.tables()), guess_headings: flags & 1 == 1 }, csv: flags & 2 == 2 } }
 
-/// What went wrong, as the number that the JavaScript side knows it by.
-priv fn code(e: docread.Error) -> i32 {
-    match e {
-        .UnknownFormat => -1,
-        .NeedsPassword => -2,
-        .LegacyOffice => -3,
-        .Damaged => -4,
-    }
-}
-
-/// Copies `s` to `out` and returns its length, or -100 less that length if it does not fit.
-priv fn give(s: str, mut out: [u8]) -> i32 {
-    let n = s.len()
-    if n > out.len() { return if n < 2_000_000_000 { (-100 - n.to_i64()).to_i32() } else { -4 } }
-    for i in 0..n { out[i] = s.byte(i) }
-    n.to_i32()
-}
-
-/// Writes the document as JSON. `guess` is 1 to guess the headings of PDFs.
+/// Reads a document.
 @export("docread_read")
-pub fn docread_read(data: [u8], guess: u32, mut out: [u8]) -> i32 {
-    match try docread.read(data, limits(guess == 1)) {
-        .Ok(r) => give(r.to_json(), mut out),
-        .Err(e) => code(e),
-    }
-}
+pub fn docread_read(data: [u8], flags: u32, mut out: [u8]) -> i32 { docread.answer(try docread.read(data, limits(flags)), mut out) }
 
-/// Writes the plain text as JSON.
+/// Reads the plain text.
 @export("docread_text")
-pub fn docread_text(data: [u8], mut out: [u8]) -> i32 {
-    match try docread.text(data, limits(false)) {
-        .Ok(t) => give(t.to_json(), mut out),
-        .Err(e) => code(e),
-    }
-}
+pub fn docread_text(data: [u8], flags: u32, mut out: [u8]) -> i32 { docread.answer_text(try docread.text(data, limits(flags)), mut out) }
+
+/// Gives the bytes of an attached file.
+@export("docread_attachment")
+pub fn docread_attachment(data: [u8], index: u32, mut out: [u8]) -> i32 { docread.answer_attachment(docread.attachment(data, index.to_u64(), limits(0)), mut out) }
 
 pub fn root() -> u8 { 0 }

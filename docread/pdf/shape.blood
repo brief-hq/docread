@@ -25,6 +25,12 @@ struct Flow {
     titles: Map<str, u64>
     /// Whether how a line is set is enough to make it a heading.
     guess: bool
+    /// Whether most of the text is bold, or italic.
+    all_bold: bool
+    all_slant: bool
+    /// Marked pieces that are written, and how many bytes may still be written of those that the tags name again.
+    written: Set<u64>
+    again: u64
 }
 
 @derive(Copy, Eq)
@@ -36,6 +42,10 @@ struct Chunk {
     lines: Vec<u64>
 }
 
+fn new_flow(limits: Limits) -> Flow {
+    Flow { lines: [], page: [], views: [], words: Set.new(), body: 0.0, body_bold: false, leading: 1.2, step: 1.09, titles: Map.new(), guess: limits.guess_headings, all_bold: false, all_slant: false, written: Set.new(), again: 0 }
+}
+
 /// The document as Markdown with the place of every line, and the text a reader would not see.
 pub fn read(data: [u8], limits: Limits) -> Read fails { Error } {
     let copy: Vec<u8> = []
@@ -43,32 +53,46 @@ pub fn read(data: [u8], limits: Limits) -> Read fails { Error } {
     let doc = Doc.open(move copy)?
     let fonts = FontSet.new(move limits.cjk.clone())
     let pages = doc.pages()?
+    let more = doc.has_more()
     let warnings: Vec<Warning> = []
     let scanned: u64 = 0
     let size: u64 = 0
     let scan: u64 = 0
-    let ops = MAX_OPS
+    let full = false
     let b = docread.model.Builder.new()
     let sheets: Vec<PageText> = []
-    let flow = Flow { lines: [], page: [], views: [], words: Set.new(), body: 0.0, body_bold: false, leading: 1.2, step: 1.09, titles: Map.new(), guess: limits.guess_headings }
+    let flow = new_flow(limits)
     for p in pages {
-        let sheet = page_text(mut doc, mut fonts, p, true, mut ops)
+        let sheet = page_text(mut doc, mut fonts, p, true)
         if sheet.spans.is_empty() && sheet.image { scanned += 1 }
-        size += sheet.bytes.len()
-        spend(mut ops, sheet.spans.len() + sheet.fills.len() * 4)
+        size += sheet.bytes.len() + sheet.noted
+        spend(mut doc.work, sheet.spans.len() + sheet.fills.len() * 4)
+        // Links are left out before any text is.
+        let cost = sheet.links.len() * (sheet.spans.len() / 2 + sheet.bytes.len() / 64)
+        if cost > doc.work / 4 { sheet.links.clear() } else { spend(mut doc.work, cost) }
         flow.views.push(sheet.crop)
         b.parts.push(docread.model.Part { name: "", width: sheet.crop[2] - sheet.crop[0], height: sheet.crop[3] - sheet.crop[1] })
-        judge(mut sheet)
+        judge(mut sheet, mut doc.work)
+        sheet.fills.clear()
+        full = full || sheet.full
         scan += sheet.scan
         for r in sheet.rules { if r[3] - r[1] > r[2] - r[0] && sheet.walls.len() < 500 { sheet.walls.push(r) } }
         set_aside(mut sheet, flow, sheets.len(), mut b)
         sheets.push(sheet)
-        if size > limits.max_text || ops == 0 {
-            warnings.push(.Truncated)
+        if size > limits.max_text || doc.work == 0 {
+            full = true
             break
         }
     }
     if scan * 2 > size { flow.step = 1.4 }
+    let (bold, slant) = (0u64, 0u64)
+    for p in sheets { for s in p.spans {
+        if s.bold { bold += s.to - s.from }
+        if s.slant { slant += s.to - s.from }
+    } }
+    // The fonts of text behind a scan say nothing about it.
+    flow.all_bold = bold * 2 > size || scan * 2 > size
+    flow.all_slant = slant * 2 > size || scan * 2 > size
     let unknown: u64 = 0
     for f in fonts.fonts { unknown += f.unknown }
     if scanned > 0 { warnings.push(.Scanned(scanned)) }
@@ -81,10 +105,13 @@ pub fn read(data: [u8], limits: Limits) -> Read fails { Error } {
         }
     }
     let told = match tags {
-        .Some(nodes) => use_tags(sheets, nodes, mut flow, mut b),
+        .Some(nodes) => use_tags(mut sheets, nodes, mut flow, mut doc, mut b),
         .None => false,
     }
-    if !told { guess(sheets, mut flow, mut ops, mut b) }
+    if !told { guess(sheets, mut flow, mut doc.work, mut b) }
+    if full || doc.cut || doc.work == 0 { warnings.push(.Truncated) }
+    if more { warnings.push(.LeftOut) }
+    for p in 0..sheets.len() { for c in sheets[p].comments { b.block(.Note, place_in(c.area, flow.views[p], p), c.text, []) } }
     Read { document: b.finish(), warnings }
 }
 
@@ -121,7 +148,10 @@ priv fn set_aside(mut sheet: PageText, flow: Flow, page: u64, mut b: docread.mod
 }
 
 fn place_of(l: Line, view: [f64; 4], page: u64) -> docread.model.Place {
-    let box = line_box(l.turn, l.x0, l.x1, l.y, l.size)
+    place_in(line_box(l.turn, l.x0, l.x1, l.y, l.size), view, page)
+}
+
+priv fn place_in(box: [f64; 4], view: [f64; 4], page: u64) -> docread.model.Place {
     docread.model.Place { part: page + 1, x0: box[0] - view[0], y0: view[3] - box[3], x1: box[2] - view[0], y1: view[3] - box[1] }
 }
 
@@ -168,9 +198,19 @@ priv fn first_word(s: str) -> str {
 
 priv fn is_cjk(c: u32) -> bool { c >= 0x2E80 && c < 0xA4D0 || c >= 0xF900 && c < 0xFB00 || c >= 0xFF00 && c < 0xFFF0 || c >= 0x20000 && c < 0x32000 }
 
+/// The text of some lines, where each of them is in it, and its styles.
+struct Joined {
+    text: str
+    spots: Vec<docread.model.Spot>
+    styles: Vec<docread.model.Styled>
+}
+
 /// Joins lines into running text, mending words split at a line's end.
-fn join(flow: Flow, set: Vec<u64>) -> (str, Vec<docread.model.Spot>) {
+fn join(flow: Flow, set: Vec<u64>) -> Joined {
     let out: Vec<u8> = []
+    let styles: Vec<docread.model.Styled> = []
+    // Where the styles of the last line start.
+    let last: u64 = 0
     let spots: Vec<docread.model.Spot> = []
     let tail: u32 = 0
     for k in 0..set.len() {
@@ -192,6 +232,7 @@ fn join(flow: Flow, set: Vec<u64>) -> (str, Vec<docread.model.Spot>) {
                 if flow.words.contains(whole) || !flow.words.contains("$a$c") {
                     out.truncate(out.len() - 1)
                     spots[n - 1].to -= 1
+                    for k in last..styles.len() { styles[k].to = std.num.min(styles[k].to, out.len()) }
                 }
             } else if !(is_cjk(tail) && is_cjk(head)) {
                 out.push(' ')
@@ -200,12 +241,49 @@ fn join(flow: Flow, set: Vec<u64>) -> (str, Vec<docread.model.Spot>) {
         let from = out.len()
         out.push_str(l.text)
         spots.push(docread.model.Spot { from, to: out.len(), place: place_of(l, flow.views[flow.page[set[k]]], flow.page[set[k]]) })
+        last = styles.len()
+        for s in l.styles { styles.push(docread.model.Styled { from: from + s.from, to: from + s.to, style: s.style.clone() }) }
         for c in l.text.chars() {
             let u: u32 = c
             tail = u
         }
     }
-    (std.text.from_utf8_lossy(out), spots)
+    let text = std.text.from_utf8_lossy(out)
+    Joined { styles: clean_styles(flow, text, styles), text, spots }
+}
+
+/// Styles that run on from piece to piece, as one. Left out are those most of the document has, and those of single letters,
+/// as in formulas.
+priv fn clean_styles(flow: Flow, text: str, styles: Vec<docread.model.Styled>) -> Vec<docread.model.Styled> {
+    let all: Vec<docread.model.Styled> = []
+    // The last bold, italic and linked piece.
+    let last: [Option<u64>; 3] = [.None, .None, .None]
+    for s in styles {
+        let k: u64 = match s.style {
+            .Bold => 0,
+            .Italic => 1,
+            _ => 2,
+        }
+        if k == 0 && flow.all_bold || k == 1 && flow.all_slant { continue }
+        if last[k] is .Some(n) {
+            if text[std.num.min(all[n].to, s.from)..s.from].trim().is_empty() && (k < 2 || same_link(all[n].style, s.style)) {
+                all[n].to = std.num.max(all[n].to, s.to)
+                continue
+            }
+        }
+        last[k] = .Some(all.len())
+        all.push(s.clone())
+    }
+    let out: Vec<docread.model.Styled> = []
+    for s in all { if s.style is .Link { .. } || letters(text[s.from..s.to]) > 2 { out.push(s.clone()) } }
+    out
+}
+
+priv fn same_link(a: docread.model.Style, b: docread.model.Style) -> bool {
+    match a {
+        .Link { to: x } => b is .Link { to: y } && x == y,
+        _ => false,
+    }
 }
 
 /// What a list item starts with: how long the mark is, and its number, or 0 for a bullet.
@@ -298,14 +376,15 @@ fn breaks(flow: Flow, cur: Vec<u64>, i: u64) -> bool {
     // A bold phrase may start or end anywhere, so a sentence can run on through it.
     if p.bold != l.bold && (ends_sentence(p.text) || !starts_low(l.text) || drop > flow.leading * 1.15 + 0.05) { return true }
     if l.x0 > p.x1 || l.x1 < p.x0 { return true }
+    if !ends_sentence(p.text) { return false }
     let left: f64 = 1.0e9
     let right: f64 = -1.0e9
-    for k in cur {
-        if flow.page[k] != flow.page[i] { continue }
+    for n in 0..std.num.min(cur.len(), MAX_LOOK_BACK) {
+        let k = cur[cur.len() - 1 - n]
+        if flow.page[k] != flow.page[i] { break }
         left = std.f64.min(left, flow.lines[k].x0)
         right = std.f64.max(right, flow.lines[k].x1)
     }
-    if !ends_sentence(p.text) { return false }
     // A first line set in, or a last line that stops short.
     let first = flow.lines[cur[0]]
     if l.x0 > std.f64.max(left, p.x0) + size * 0.8 { return true }
@@ -315,12 +394,66 @@ fn breaks(flow: Flow, cur: Vec<u64>, i: u64) -> bool {
     (marker(first.text) is .Some(_)) && cur.len() > 1 && l.x0 < p.x0 - size * 0.5
 }
 
+/// How many lines of a paragraph are looked at to see how wide it is.
+priv const MAX_LOOK_BACK: u64 = 500
+
+/// A run of lines that go down the page, one below the other.
+@derive(Copy)
+struct Column {
+    from: u64
+    to: u64
+    area: [f64; 4]
+}
+
+/// Columns are read from left to right, whatever order they were drawn in.
+priv fn order_columns(move lines: Vec<Line>, mut ops: u64) -> Vec<Line> {
+    let all: Vec<Column> = []
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let n = all.len()
+        if n > 0 && l.turn == 0 {
+            let a = all[n - 1].area
+            let shared = std.f64.min(a[2], l.x1) - std.f64.max(a[0], l.x0)
+            if lines[i - 1].turn == 0 && l.y < a[1] && shared > std.f64.min(a[2] - a[0], l.x1 - l.x0) * 0.5 {
+                all[n - 1] = Column { to: i + 1, area: [std.f64.min(a[0], l.x0), l.y, std.f64.max(a[2], l.x1), a[3]], ..all[n - 1] }
+                continue
+            }
+        }
+        all.push(Column { from: i, to: i + 1, area: [l.x0, l.y, l.x1, l.y] })
+    }
+    let moved = false
+    for k in 1..all.len() {
+        let j = k
+        while j > 0 && ops > 0 && drawn_late(lines, all[j - 1], all[j]) {
+            spend(mut ops, 1)
+            let c = all[j - 1]
+            all[j - 1] = all[j]
+            all[j] = c
+            moved = true
+            j -= 1
+        }
+    }
+    if !moved { return lines }
+    let out: Vec<Line> = []
+    for c in all { for i in c.from..c.to { out.push(lines[i].clone()) } }
+    out
+}
+
+/// Whether `b` stands to the left of `a`, and both are long columns of the same text.
+priv fn drawn_late(lines: Vec<Line>, a: Column, b: Column) -> bool {
+    if a.to - a.from < 8 || b.to - b.from < 8 || b.area[2] >= a.area[0] { return false }
+    let shared = std.f64.min(a.area[3], b.area[3]) - std.f64.max(a.area[1], b.area[1])
+    let p = lines[a.to - 1]
+    let q = lines[b.to - 1]
+    shared > std.f64.min(a.area[3] - a.area[1], b.area[3] - b.area[1]) * 0.6 && (p.size - q.size).abs() < p.size * 0.05 && !has_right(p.text) && !has_right(q.text)
+}
+
 /// Works the structure out from how the pages look.
 priv fn guess(sheets: Vec<PageText>, mut flow: Flow, mut ops: u64, mut b: docread.model.Builder) {
     let starts: Vec<u64> = []
     for p in 0..sheets.len() {
         starts.push(flow.lines.len())
-        for l in cut_lines(sheets[p], sheets[p].spans, true) {
+        for l in order_columns(cut_columns(cut_lines(sheets[p], sheets[p].spans, true), mut ops), mut ops) {
             flow.lines.push(l.clone())
             flow.page.push(p)
         }
@@ -329,7 +462,7 @@ priv fn guess(sheets: Vec<PageText>, mut flow: Flow, mut ops: u64, mut b: docrea
     measure(mut flow)
     learn_words(mut flow)
     let free: Vec<bool> = Vec.filled(flow.lines.len(), true)
-    find_running(flow, starts, mut free, mut b)
+    find_running(flow, starts, mut free, mut ops, mut b)
     let chunks: Vec<Chunk> = []
     let grids: Vec<Grid> = []
     let cur: Vec<u64> = []
@@ -337,17 +470,14 @@ priv fn guess(sheets: Vec<PageText>, mut flow: Flow, mut ops: u64, mut b: docrea
         let from = starts[p]
         let to = starts[p + 1]
         if to == from { continue }
-        let lines: Vec<Line> = []
-        let mine: Vec<bool> = []
+        let mine = free[from..to].to_vec()
+        let rules = sheets[p].rules.len()
+        if rules <= MAX_RULES { spend(mut ops, rules * rules / 16) }
+        let found = if ops == 0 { [] } else { find_grids(sheets[p], flow.lines[from..to], mut mine, mut ops) }
+        let starts_here: Vec<Option<u64>> = Vec.filled(to - from, .None)
+        for g in 0..found.len() { starts_here[found[g].first] = .Some(g) }
         for i in from..to {
-            lines.push(flow.lines[i].clone())
-            mine.push(free[i])
-        }
-        spend(mut ops, sheets[p].rules.len() * sheets[p].rules.len() / 16)
-        let found = if ops == 0 { [] } else { find_grids(sheets[p], lines, 0, mut mine) }
-        for i in from..to {
-            for g in 0..found.len() {
-                if found[g].first + from != i { continue }
+            if starts_here[i - from] is .Some(g) {
                 if cur.len() > 0 {
                     chunks.push(chunk_of(flow, cur))
                     cur.clear()
@@ -385,7 +515,7 @@ priv fn chunk_of(flow: Flow, cur: Vec<u64>) -> Chunk {
 }
 
 /// Whether lines read on from one to the next, as prose does and code and tables do not.
-fn flows_on(lines: Vec<Line>, set: Vec<u64>) -> bool {
+fn flows_on(lines: [Line], set: Vec<u64>) -> bool {
     let on: u64 = 0
     let size: u64 = 0
     for k in 0..set.len() {
@@ -434,6 +564,8 @@ priv fn letters(s: str) -> u64 {
 priv fn section_depth(s: str) -> u64 {
     let depth: u64 = 0
     let i: u64 = 0
+    // "58 SPORT" has the number of a page.
+    if s.len() > 2 && is_digit(s.byte(0)) && is_digit(s.byte(1)) && s.byte(2) == ' ' && s.byte(0) > '1' { return 0 }
     while i < s.len() && is_digit(s.byte(i)) {
         let from = i
         while i < s.len() && is_digit(s.byte(i)) { i += 1 }
@@ -483,6 +615,13 @@ fn text_of(flow: Flow, set: Vec<u64>) -> str {
     std.text.from_utf8_lossy(out)
 }
 
+/// Whether it lists authors, as in "A. Person1,2, B. Other3".
+priv fn names_marked(s: str) -> bool {
+    let marks: u64 = 0
+    for i in 1..s.len() { if is_digit(s.byte(i)) && is_letter(s.byte(i - 1)) && (i + 1 == s.len() || s.byte(i + 1) == ',') { marks += 1 } }
+    marks > 1
+}
+
 fn look_of(flow: Flow, c: Chunk) -> Look {
     if !(c.guess is .Text) || c.lines.len() > 4 { return .No }
     let l = flow.lines[c.lines[0]]
@@ -500,7 +639,7 @@ fn look_of(flow: Flow, c: Chunk) -> Look {
         if !x.slant { slant = false }
         if !all_caps(x.text) { caps = false }
         // Addresses, and entries in a table of contents.
-        if x.text.contains("@") || x.text.contains("....") || x.text.contains(". . .") || x.text.contains("http") || x.text.contains("©") || x.text.contains("DOI") || x.text.contains(" | ") || x.text.starts_with("Copyright") { return .No }
+        if x.text.contains("@") || x.text.contains("....") || x.text.contains(". . .") || x.text.contains("http") || x.text.contains("www.") || x.text.contains("©") || x.text.contains("DOI") || x.text.contains(" | ") || x.text.starts_with("Copyright") || x.text.starts_with("Contents lists available") || names_marked(x.text) { return .No }
     }
     if !flow.titles.is_empty() && size < 400 && flow.titles.contains(bare(text_of(flow, c.lines))) { return .Yes }
     if size > 220 || real < 2 || real * 2 < size && real < 12 { return .No }
@@ -592,6 +731,9 @@ fn find_headings(flow: Flow, chunks: Vec<Chunk>) -> Vec<bool> {
         }
         used.insert(s, (n + 1, good + (if has { 1 } else { 0 })))
     }
+    // The title is the largest text on the first page, and no running header.
+    let largest: f64 = 0.0
+    for c in chunks { for i in c.lines { if flow.page[i] == 0 && letters(flow.lines[i].text) > 1 { largest = std.f64.max(largest, flow.lines[i].size) } } }
     let first = true
     for i in 0..chunks.len() {
         let text = text_of(flow, chunks[i].lines)
@@ -601,7 +743,7 @@ fn find_headings(flow: Flow, chunks: Vec<Chunk>) -> Vec<bool> {
         }
         let l = flow.lines[chunks[i].lines[0]]
         let (n, good) = used.lookup(style_of(l)) ?? (0, 0)
-        let title = first && flow.page[chunks[i].lines[0]] == 0 && l.size > flow.body * 1.2
+        let title = first && flow.page[chunks[i].lines[0]] == 0 && l.size > flow.body * 1.2 && l.size > largest * 0.95 && !(all_caps(text) && text.len() < 16 && flow.views[0][3] - l.y < (flow.views[0][3] - flow.views[0][1]) * 0.08) && !is_digit(text.byte(0))
         out[i] = flow.titles.contains(bare(text)) || flow.guess && (title || section_depth(l.text) > 0 || n >= 2 && good * 3 >= n * 2)
         if title { first = false }
     }
@@ -620,8 +762,7 @@ fn heading_styles(flow: Flow, chunks: Vec<Chunk>, heads: Vec<bool>) -> Vec<u64> 
         if !out.contains(s) { out.push(s) }
         if out.len() > 200 { break }
     }
-    out.sort_by { a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
-    out
+    [out[i] for i in ascending([-s.to_f64() for s in out])]
 }
 
 /// The level of each style: its bookmarks' usual depth, or one below the style before it.
@@ -677,33 +818,40 @@ priv fn write_chunks(flow: Flow, chunks: Vec<Chunk>, grids: Vec<Grid>, heads: Ve
             let level: u8 = 1
             let s = style_of(flow.lines[c.lines[0]])
             for i in 0..styles.len() { if styles[i] == s { level = levels[i] } }
-            let (text, spots) = join(flow, c.lines)
-            b.block(.Heading(level), place, text, spots)
+            let j = join(flow, c.lines)
+            b.styled(.Heading(level), place, j.text, j.spots, in_heading(j.styles))
             edges.clear()
             continue
         }
-        let (text, spots) = join(flow, c.lines)
+        let j = join(flow, c.lines)
         let x = flow.lines[c.lines[0]].x0
         let slack = flow.lines[c.lines[0]].size * 0.6
-        if marker(text) is .Some(m) {
+        if marker(j.text) is .Some(m) {
             while edges.len() > 0 && edges[edges.len() - 1] > x + slack { edges.truncate(edges.len() - 1) }
             if edges.is_empty() || edges[edges.len() - 1] < x - slack { edges.push(x) }
-            write_item(text, spots, m, std.num.min(edges.len() - 1, 8).to_u8(), place, mut b)
+            write_item(j, m, std.num.min(edges.len() - 1, 8).to_u8(), place, mut b)
             continue
         }
         edges.clear()
-        b.block(.Paragraph, place, text, spots)
+        b.styled(.Paragraph, place, j.text, j.spots, j.styles)
     }
 }
 
+/// A heading is bold as it is.
+fn in_heading(styles: Vec<docread.model.Styled>) -> Vec<docread.model.Styled> {
+    let out = styles.clone()
+    out.retain { s => !(s.style is .Bold) }
+    out
+}
+
 /// Writes an item without the mark that its text starts with.
-fn write_item(text: str, spots: Vec<docread.model.Spot>, m: Marker, level: u8, place: docread.model.Place, mut b: docread.model.Builder) {
+fn write_item(j: Joined, m: Marker, level: u8, place: docread.model.Place, mut b: docread.model.Builder) {
     let rest: Vec<docread.model.Spot> = []
-    for s in spots {
+    for s in j.spots {
         if s.to <= m.len { continue }
         rest.push(docread.model.Spot { from: std.num.max(s.from, m.len) - m.len, to: s.to - m.len, place: s.place })
     }
-    b.block(.Item { level, number: m.number }, place, text[m.len..], rest)
+    b.styled(.Item { level, number: m.number }, place, j.text[m.len..], rest, cut_styles(j.styles, m.len, j.text.len()))
 }
 
 fn write_code(flow: Flow, set: Vec<u64>, place: docread.model.Place, mut b: docread.model.Builder) {
@@ -736,11 +884,11 @@ priv fn write_grid(flow: Flow, g: Grid, mut b: docread.model.Builder) {
                 row.push(docread.model.Cell { text: "", place: docread.model.Place {} })
                 continue
             }
-            let (text, _) = join(flow, set)
+            let j = join(flow, set)
             let place = place_all(flow, set)
             place.row = (r + 1).to_u32()
             place.col = (c + 1).to_u32()
-            row.push(docread.model.Cell { text, place })
+            row.push(docread.model.Cell { text: j.text, place, styles: j.styles })
         }
         rows.push(row)
     }
@@ -750,6 +898,51 @@ priv fn write_grid(flow: Flow, g: Grid, mut b: docread.model.Builder) {
 }
 
 /// "7", "- 7 -", "Page 7 of 9" or "vii".
+/// Takes out the numbers in front of the lines of a manuscript: at least ten in a row, each one more than the last or all
+/// five more, next to lines of prose.
+priv fn find_line_numbers(flow: Flow, p: u64, from: u64, to: u64, mut free: Vec<bool>, mut ops: u64, mut b: docread.model.Builder) {
+    let set: Vec<(u64, u64)> = []
+    for i in from..to {
+        let l = flow.lines[i]
+        if l.turn != 0 || l.text.len() > 5 || !is_digit(l.text.byte(0)) { continue }
+        set.push((i, std.num.parse_u64(l.text) ?? continue))
+    }
+    if set.len() < 10 { return }
+    let i: u64 = 0
+    while i + 1 < set.len() {
+        let step = if set[i + 1].1 == set[i].1 + 5 { 5u64 } else { 1u64 }
+        let j = i + 1
+        while j < set.len() && set[j].1 == set[j - 1].1 + step { j += 1 }
+        let text: Vec<u64> = []
+        for k in i..(if j - i >= 10 && j - i <= 500 { j } else { i }) {
+            let at = set[k].0
+            if ops == 0 { return }
+            spend(mut ops, (to - from) / 8)
+            for x in from..to {
+                let l = flow.lines[x]
+                if x != at && (l.y - flow.lines[at].y).abs() < l.size * 0.3 && l.x0 < flow.lines[at].x1 + l.size * 6.0 && l.x1 > flow.lines[at].x0 - l.size * 6.0 { text.push(x) }
+            }
+        }
+        if text.len() * 2 > j - i && flows_on(flow.lines, text) {
+            for k in i..j {
+                let at = set[k].0
+                if !free[at] { continue }
+                free[at] = false
+                b.running.push(docread.model.Cell { text: flow.lines[at].text.clone(), place: place_of(flow.lines[at], flow.views[p], p) })
+            }
+        }
+        i = j
+    }
+}
+
+/// Whether the line next to this one is a number too, as in a row of a table.
+priv fn among_numbers(flow: Flow, i: u64) -> bool {
+    for k in [i - std.num.min(i, 1), std.num.min(i + 1, flow.lines.len() - 1)] {
+        if k != i && flow.page[k] == flow.page[i] && (flow.lines[k].y - flow.lines[i].y).abs() < 2.0 && page_number(flow.lines[k].text) { return true }
+    }
+    false
+}
+
 priv fn page_number(s: str) -> bool {
     let low = ascii_lower(s)
     let digits: u64 = 0
@@ -764,8 +957,9 @@ priv fn page_number(s: str) -> bool {
 }
 
 /// Sets headers, footers and page numbers aside: what comes back at the same height on page after page.
-priv fn find_running(flow: Flow, starts: Vec<u64>, mut free: Vec<bool>, mut b: docread.model.Builder) {
-    let count: Map<str, u64> = Map.new()
+priv fn find_running(flow: Flow, starts: Vec<u64>, mut free: Vec<bool>, mut ops: u64, mut b: docread.model.Builder) {
+    // On how many pages each was seen, and the last of them.
+    let count: Map<str, (u64, u64)> = Map.new()
     let pages = starts.len() - 1
     let keys: Vec<(u64, str)> = []
     for p in 0..pages {
@@ -783,19 +977,21 @@ priv fn find_running(flow: Flow, starts: Vec<u64>, mut free: Vec<bool>, mut b: d
                 if !is_digit(c) { key.push(c) } else if key[key.len() - 1] != '0' { key.push('0') }
             }
             let key = std.text.from_utf8_lossy(key)
-            count.insert(key.clone(), (count.lookup(key) ?? 0) + 1)
+            let (n, last) = count.lookup(key) ?? (0u64, p)
+            if n == 0 || last != p { count.insert(key.clone(), (n + 1, p)) }
             keys.push((i, key))
         }
     }
+    for p in 0..pages { find_line_numbers(flow, p, starts[p], starts[p + 1], mut free, mut ops, mut b) }
     for p in 0..pages { find_edges(flow, p, starts[p], starts[p + 1], mut free, mut b) }
     for (i, key) in keys {
         if !free[i] { continue }
         let l = flow.lines[i]
-        let n = count.lookup(key) ?? 0
+        let (n, _) = count.lookup(key) ?? (0u64, 0u64)
         let p = flow.page[i]
         let v = flow.views[p]
         let edge = std.f64.min(v[3] - l.y, l.y - v[1]) < (v[3] - v[1]) * 0.09
-        if n >= 3 || n == 2 && pages <= 3 || edge && page_number(l.text) {
+        if n >= 3 || n == 2 && pages <= 3 || edge && page_number(l.text) && !among_numbers(flow, i) {
             free[i] = false
             b.running.push(docread.model.Cell { text: l.text.clone(), place: place_of(l, v, p) })
         }
@@ -808,16 +1004,27 @@ priv fn find_edges(flow: Flow, p: u64, from: u64, to: u64, mut free: Vec<bool>, 
     let tall = v[3] - v[1]
     let set: Vec<u64> = []
     for i in from..to { if free[i] && flow.lines[i].turn == 0 { set.push(i) } }
-    let rows = rows_of(flow.lines, move set)
+    let rows = rows_of(flow.lines, set)
     // A page with little on it has no body to stand clear of.
     if rows.len() < 12 { return }
+    // Text set sideways in a margin: a stamp of where the file comes from, or the name of the series.
+    for i in from..to {
+        let l = flow.lines[i]
+        if !free[i] || l.turn % 2 == 0 || l.size > flow.body * 1.15 { continue }
+        let place = place_of(l, v, p)
+        let margin = (v[2] - v[0]) * 0.1
+        if place.x1 > margin && place.x0 < v[2] - v[0] - margin { continue }
+        free[i] = false
+        b.running.push(docread.model.Cell { text: l.text.clone(), place })
+    }
     for bottom in [false, true] {
         for n in 0..3 {
             let k = if bottom { rows.len() - 1 - n } else { n }
             let next = if bottom { k - 1 } else { k + 1 }
             let l = flow.lines[rows[k][0]]
             let edge = if bottom { l.y - v[1] } else { v[3] - l.y }
-            if edge > tall * 0.1 { break }
+            let numbered = n == 0 && rows[k].any({ i => page_number(flow.lines[i].text) })
+            if edge > tall * (if numbered { 0.15 } else { 0.1 }) { break }
             let size: u64 = 0
             let big = false
             for i in rows[k] {

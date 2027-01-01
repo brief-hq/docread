@@ -79,7 +79,7 @@ test "forms that multiply run out of work, not time" {
     let _ = m.stream("/Type/XObject/Subtype/Form", "BT ET")
     m.page("/Resources<</XObject<</X $first 0 R>>>>", "/X Do")
     let data = m.build(Shape {})
-    // Drawing a form has a price of its own, or fifty million operators would be allowed.
+    // Drawing a form has a price of its own, or tens of millions of operators would be allowed.
     assert read_forms(data) == ""
     let t = (try text(data, Limits {})).ok() ?? Text { text: "failed", pages: 0, warnings: [] }
     assert t.warnings.len() == 1 && t.warnings[0] is .Truncated
@@ -133,6 +133,155 @@ test "a stream packed twice, ten million blanks in a few hundred bytes" {
     assert bounded(m.build(Shape {})) == ""
 }
 
+/// The steps and the bytes that it takes to read all of a file once it is open.
+priv fn taken(m: Maker) -> (u64, u64) {
+    let doc = (try Doc.open(m.build(Shape {}))).ok() ?? { return (0, 0) }
+    let (work, room) = (doc.work, doc.room)
+    let pages = (try doc.pages()).ok() ?? { return (0, 0) }
+    let fonts = FontSet.new(.None)
+    let sheets: Vec<PageText> = []
+    for p in pages { sheets.push(page_text(mut doc, mut fonts, p, true)) }
+    let _ = bookmarks(mut doc)
+    if read_tags(mut doc, pages) is .Some(nodes) {
+        let flow = new_flow(Limits {})
+        for s in sheets { flow.views.push(s.crop) }
+        let _ = use_tags(mut sheets, nodes, mut flow, mut doc, mut docread.model.Builder.new())
+    }
+    (work - doc.work, room - doc.room)
+}
+
+/// A page with `entries` among its resources, and `more` in its dictionary.
+priv fn one_page(mut m: Maker, entries: str, more: str, content: str) {
+    let f = m.add(HELVETICA_FONT)
+    m.page("/Resources<<$entries/Font<</F $f 0 R/G ${f + 3} 0 R>>>>$more", "/P<</MCID 0>>BDC BT /F 10 Tf 50 700 Td (Text) Tj ET EMC $content")
+}
+
+priv fn catalog(mut m: Maker, more: str) { m.parts[0] = Part { head: "<</Type/Catalog/Pages 2 0 R$more>>", data: .None } }
+
+/// A file that names one large object `n` times, in the way `kind`. The object comes first, as number 3.
+priv fn again(kind: str, n: u64) -> Maker {
+    let m = Maker.new()
+    let many = repeat("/a 1 ", 4_000)
+    let long = repeat("a", 20_000)
+    match kind {
+        "states" => one_page(mut m, "/ExtGState<<$many>>", "", repeat("/X gs ", n)),
+        "forms" => one_page(mut m, "/XObject<<$many>>", "", repeat("/X Do ", n)),
+        "hex" => {
+            let x = m.stream("/Subtype/Form/Filter/ASCIIHexDecode", std.bytes.of_str(repeat(" ", 100_000)))
+            one_page(mut m, "/XObject<</X $x 0 R>>", "", repeat("/X Do ", n))
+        }
+        "annotations" => {
+            let x = m.add("<</Subtype/Popup/X($long)>>")
+            one_page(mut m, "", "/Annots[${repeat("$x 0 R ", n)}]", "")
+        }
+        "differences" => {
+            let x = m.add("($long)")
+            one_page(mut m, "", "", "/G 9 Tf")
+            let _ = m.add("<</Type/Font/Subtype/Type1/BaseFont/A/Encoding<</Differences[${repeat("$x 0 R ", n)}]>>>>")
+        }
+        "widths" => {
+            let x = m.add("[${repeat("1 ", 10_000)}]")
+            one_page(mut m, "", "", "/G 9 Tf")
+            let _ = m.add("<</Type/Font/Subtype/Type0/BaseFont/A/Encoding/Identity-H/DescendantFonts[<</W[${repeat("0 $x 0 R ", n)}]>>]>>")
+        }
+        "bookmarks" => {
+            let x = m.add("($long)")
+            for i in 0..n { let _ = m.add("<</Title $x 0 R/Next ${x + i + 2} 0 R>>") }
+            one_page(mut m, "", "", "")
+            catalog(mut m, "/Outlines<</First ${x + 1} 0 R>>")
+        }
+        "roles" => {
+            one_page(mut m, "", "", "")
+            catalog(mut m, "/StructTreeRoot<</RoleMap<<$many/Q/Q>>/K[${repeat("<</S/Q>>", n)}]>>")
+        }
+        _ => {
+            let x = m.add("[${repeat("0 ", 10_000)}]")
+            one_page(mut m, "", "", "")
+            catalog(mut m, "/StructTreeRoot<</K[${repeat("<</S/TD/A $x 0 R>>", n)}]>>")
+        }
+    }
+    m
+}
+
+test "what a file names again and again costs something each time" {
+    for kind in ["states", "forms", "hex", "annotations", "differences", "widths", "bookmarks", "roles", "attributes"] {
+        let (few, _) = taken(again(kind, 10))
+        let (many, _) = taken(again(kind, 20))
+        // All of these objects have 20,000 bytes or more, or thousands of entries.
+        if many < few + 10 * 250 { std.test.fail_msg("$kind: $few, then $many") }
+    }
+}
+
+/// A file that makes `n` times something to keep out of a few bytes, in the way `kind`.
+priv fn kept(kind: str, n: u64) -> Maker {
+    let m = Maker.new()
+    match kind {
+        "letters" => one_page(mut m, "", "", "BT /F 1 Tf ${repeat("9 0 Td (a) Tj ", n)} ET"),
+        "blanks" => one_page(mut m, "", "", "BT /F 1 Tf (${repeat(" ", n)}) Tj ET"),
+        "fonts" => one_page(mut m, "/ExtGState<</X<</Font[<</BaseFont/A>> 9]>>>>", "", repeat("/X gs ", n)),
+        "states" => one_page(mut m, "", "", repeat("q ", 1_000 + n)),
+        "tagged" => {
+            one_page(mut m, "", "", "")
+            catalog(mut m, "/StructTreeRoot<</K[${repeat("<</S/P/Pg 5 0 R/K 0>>", n)}]>>")
+        }
+        _ => {
+            one_page(mut m, "", "", "")
+            catalog(mut m, "/StructTreeRoot<</K<</S/Table/K[<</S/TR/K<</S/TD/Pg 5 0 R/K 0>>>>${repeat("<</S/TR/K<</S/TD/A<</ColSpan 200>>>>>>", n)}]>>>>")
+        }
+    }
+    m
+}
+
+test "what is kept is counted" {
+    for (kind, each) in [("letters", 100u64), ("blanks", 24), ("fonts", 1_000), ("states", 300), ("tagged", 300), ("table", 10_000)] {
+        let (_, few) = taken(kept(kind, 100))
+        let (_, many) = taken(kept(kind, 300))
+        if many < few + 200 * each { std.test.fail_msg("$kind: $few, then $many") }
+    }
+}
+
+test "what was read before the room ran out is kept, with a warning" {
+    let m = kept("states", 500_000)
+    let .Ok(r) = try read(m.build(Shape { deflate: true }), Limits {}) else { fail Error.NoPages }
+    assert r.document.text == "Text\n" && r.warnings.len() == 1 && r.warnings[0] is .Truncated
+    assert said(m.build(Shape { deflate: true })) == "Text"
+}
+
+test "streams share one limit" {
+    let m = Maker.new()
+    let c = m.stream("", std.bytes.of_str(repeat(" ", 100_000)))
+    let p = m.add("<</Type/Page/Parent 2 0 R/Contents[${repeat("$c 0 R ", 50)}]>>")
+    m.kids = "$p 0 R"
+    let doc = Doc.open(m.build(Shape { deflate: true }))?
+    let pages = doc.pages()?
+    doc.room = 1_000_000
+    assert doc.page_content(pages[0]).len() < 500_000 && doc.cut
+}
+
+test "pages share the resources of the pages above them" {
+    let many = repeat("/a<</b 1>>", 5_000)
+    let costs: Vec<u64> = []
+    for n in [10u64, 110] {
+        let m = Maker.new()
+        m.parts[1] = Part { head: "<</Type/Pages/Resources<</Font<<$many>>>>/Kids[${repeat("<</Type/Page>>", n)}]>>", data: .None }
+        costs.push(allocs(m.build(Shape {})))
+    }
+    assert costs[1] < costs[0] + 100 * 100
+}
+
+/// Traps if the repair of a file takes more than a fixed share of the work.
+@budget(max_steps: 1_000_000_000)
+priv fn repaired(data: [u8]) -> str { said(data) }
+
+test "a repair does not read the rest of the file again for each object" {
+    for start in ["1 0 obj(", "trailer("] { let _ = repaired(std.bytes.of_str("%PDF-1.4\n${repeat(start, 20_000)}")) }
+    // A trailer of 20,000 entries, and one of two.
+    let junk: Vec<u8> = []
+    for i in 0..20_000u64 { junk.push_str("/a$i 0") }
+    let src = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Kids[3 0 R]>>endobj 3 0 obj<</Type/Page>>endobj trailer<<${std.text.from_utf8_lossy(junk)}>> trailer<</Root 1 0 R>>"
+    assert repaired(std.bytes.of_str(src)) == ""
+}
+
 // Damage that real files have.
 
 test "an encryption dictionary with an entry cut short is refused" {
@@ -180,6 +329,19 @@ test "a table that points at the wrong objects is not believed" {
     let (a, b) = (rows + 20 * 5, rows + 20 * 6)
     let swapped = "${data[..a]}${data[b..b + 20]}${data[a..a + 20]}${data[b + 20..]}"
     assert said(swapped) == SAMPLE_TEXT
+}
+
+test "a table can turn out to be wrong halfway through a page" {
+    let m = Maker.new()
+    let f = m.add(HELVETICA_FONT)
+    let states = m.add("<</X<</ca 1>>>>")
+    let fonts = m.add("<</F $f 0 R>>")
+    let _ = m.add("<<>>")
+    m.page("/Resources<</ExtGState $states 0 R/Font $fonts 0 R>>", "/X gs BT /F 10 Tf 50 700 Td (Here) Tj ET")
+    let data = std.text.from_utf8_lossy(m.build(Shape {}))
+    let rows = (std.bytes.rfind(data, "xref\n0") ?? 0) + 5
+    let (a, b) = (std.bytes.find_byte(data, rows, data.len(), '\n') + 1 + 20 * fonts, std.bytes.find_byte(data, rows, data.len(), '\n') + 1 + 20 * (fonts + 1))
+    assert said("${data[..a]}${data[b..b + 20]}${data[a..a + 20]}${data[b + 20..]}") == "Here"
 }
 
 test "a wrong stream length is put right" {
@@ -281,4 +443,19 @@ test "damage inside compressed and encrypted streams" (seed: u64) {
         let data = m.build(Shape { packed: i % 4 < 2, deflate: true, lock: i % 5 })
         assert bounded(data) == said(data)
     }
+}
+
+test "characters beyond the last one in a font's cmap" {
+    for first in [0x110003u32, 0x40000000, 0x80000005, 0xFFFFFFF0] {
+        let m = Maker.new()
+        let file = m.stream("", sfnt(["cmap"], [cmap(3, 10, 12, first, 4)]))
+        let about = m.add("<</Type/FontDescriptor/FontName/Made/Flags 4/FontFile2 $file 0 R>>")
+        let inner = m.add("<</Type/Font/Subtype/CIDFontType2/BaseFont/Made/FontDescriptor $about 0 R/CIDToGIDMap/Identity/DW 500>>")
+        m.show(m.add("<</Type/Font/Subtype/Type0/BaseFont/Made/Encoding/Identity-H/DescendantFonts[$inner 0 R]>>"), "<00010002>")
+        std.test.assert_eq("from $first", plain(m), "\u{FFFD}\u{FFFD}")
+    }
+}
+
+test "columns so far out that one more changes nothing" {
+    assert columns_of([(1.0e20, 1.0e20), (1.0e20, 1.0e20)], 0).len() == 1
 }

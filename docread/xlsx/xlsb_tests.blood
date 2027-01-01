@@ -1,0 +1,83 @@
+namespace docread.xlsx
+
+priv fn emit(mut v: Vec<u8>, kind: u64, body: [u8]) {
+    for n in [kind, body.len] {
+        if n < 128 { v.push(n.to_u8()) } else {
+            v.push((n & 127 | 128).to_u8())
+            v.push((n >> 7).to_u8())
+        }
+    }
+    v.push_bytes(body)
+}
+
+/// Each number as four bytes, then `more`.
+priv fn longs(list: [u32], more: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in list { out.push_u32_le(x) }
+    out.push_bytes(more)
+    out
+}
+
+priv fn text(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(s.len().to_u32())
+    for c in std.bytes.of_str(s) { out.push_u16_le(c.to_u16()) }
+    out
+}
+
+test "a binary workbook reads like any other" {
+    let sheet: Vec<u8> = []
+    emit(mut sheet, COLUMN, longs([3, 3, 2560, 0], b"\x01\0"))
+    emit(mut sheet, ROW, longs([1, 0], b"\0\0\0\0\0"))
+    emit(mut sheet, SHARED, longs([0, 0, 0], ""))
+    // The next two say no column: they follow.
+    emit(mut sheet, FIRST_SHORT + 4, longs([1], b"\0\0\0\0\0\0\x04\x40"))
+    emit(mut sheet, FIRST_SHORT + 1, longs([0, 30], ""))
+    emit(mut sheet, REAL, longs([3, 0], b"\0\0\0\0\0\0\x08\x40"))
+    emit(mut sheet, ROW, longs([2, 0], b"\0\0\0\0\0"))
+    // A formula's stored text, and its tokens after it.
+    emit(mut sheet, FORMULA_STRING, longs([0, 0], text("saved")))
+    emit(mut sheet, FORMULA_ERROR, longs([1, 0], b"\x2A"))
+    emit(mut sheet, ROW, longs([3, 0], b"\0\0\0\x10\0"))
+    emit(mut sheet, BOOL, longs([0, 0], b"\x01"))
+    let at = longs([1, 1, 0, 0], text("r9"))
+    emit(mut sheet, LINK, at)
+    let strings: Vec<u8> = []
+    let item: Vec<u8> = [0]
+    item.push_bytes(text("one"))
+    emit(mut strings, SHARED_ITEM, item)
+    let styles: Vec<u8> = []
+    let code: Vec<u8> = [164, 0]
+    code.push_bytes(text("0.00"))
+    emit(mut styles, FORMAT, code)
+    emit(mut styles, CELL_XFS, longs([2], ""))
+    emit(mut styles, XF, longs([0, 0, 0, 0], ""))
+    emit(mut styles, XF, longs([164 << 16, 0, 0, 0], ""))
+    emit(mut styles, CELL_XFS_END, "")
+    let main: Vec<u8> = []
+    let tab = longs([0, 1], text("r1"))
+    tab.push_bytes(text("S"))
+    emit(mut main, SHEET, tab)
+    let z = zip.Archive.new()
+    z.put("xl/workbook.bin", main, .Deflated)?
+    z.put("xl/_rels/workbook.bin.rels", "<Relationships><Relationship Id=\"r1\" Type=\"x/worksheet\" Target=\"s.bin\"/><Relationship Id=\"r2\" Type=\"x/styles\" Target=\"styles.bin\"/><Relationship Id=\"r3\" Type=\"x/sharedStrings\" Target=\"strings.bin\"/></Relationships>", .Deflated)?
+    z.put("xl/s.bin", sheet, .Deflated)?
+    z.put("xl/_rels/s.bin.rels", "<Relationships><Relationship Id=\"r9\" Type=\"x/hyperlink\" Target=\"https://a.example/\" TargetMode=\"External\"/></Relationships>", .Deflated)?
+    z.put("xl/styles.bin", styles, .Deflated)?
+    z.put("xl/strings.bin", strings, .Deflated)?
+    z.put("_rels/.rels", "<Relationships><Relationship Id=\"a\" Type=\"x/officeDocument\" Target=\"xl/workbook.bin\"/></Relationships>", .Deflated)?
+    let d = read(zip.Archive.to_bytes(z), docread.opc.Limits {})?.document
+    assert d.text == "# S\n\n| [one](https://a.example/) | 2.50 | 7 |\n| --- | --- | --- |\n| saved | #N/A | |\n"
+    assert d.hidden.len() == 2 && d.hidden[0].text == "3" && d.hidden[1].text == "TRUE"
+}
+
+test "conditional formats and tables of a binary sheet tell where they are" {
+    let sheet: Vec<u8> = []
+    emit(mut sheet, CONDITIONAL, longs([1, 0, 2, 0, 1, 3, 3, 5, 5, 0, 0], ""))
+    let s = Sheet.new()
+    let _ = binary_sheet(sheet, Book.new(), Map.new(), 100, mut s)
+    let table: Vec<u8> = []
+    emit(mut table, TABLE, longs([2, 4, 1, 1, 0], ""))
+    binary_table(table, mut s)
+    assert [(a.row0, a.row1, a.col0, a.col1) for a in s.painted] == [(1, 2, 4, 4), (6, 6, 1, 1), (3, 5, 2, 2)]
+}

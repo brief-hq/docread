@@ -16,6 +16,10 @@ pub struct Line {
     pub columns: bool
     /// Pieces of one line share this number when lines are cut at wide gaps.
     pub row: u64
+    /// Where each of the spaces in `text` starts and ends, if that is known.
+    pub gaps: Vec<(f64, f64)>
+    /// Bold, italic and linked parts of `text`.
+    pub styles: Vec<docread.model.Styled>
 }
 
 /// A gap wider than this many ems between two runs is a space.
@@ -37,7 +41,7 @@ pub fn cut_lines(page: PageText, spans: Vec<Span>, cut: bool) -> Vec<Line> {
     while i < n {
         let base = spans[i]
         let j = i + 1
-        while j < n && joins(base, spans[j]) {
+        while j < n && (joins(base, spans[j]) || follows(spans[j - 1], spans[j])) {
             // The largest text sets the baseline, so a leading superscript does not.
             if spans[j].size > base.size * 1.05 { base = spans[j] }
             j += 1
@@ -57,10 +61,44 @@ priv fn joins(base: Span, s: Span) -> bool {
     (s.v - base.v).abs() <= big * slack
 }
 
-/// Orders finite floats.
-fn order(a: f64, b: f64) -> Ordering {
-    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+/// Whether `s` goes on right after `p`. Letters of a tilted line each sit a little higher than the last.
+priv fn follows(p: Span, s: Span) -> bool {
+    s.turn == p.turn && (s.size - p.size).abs() < p.size * 0.05 && (s.v - p.v).abs() < p.size * 0.15 && (s.u0 - p.u1).abs() < p.size * 0.3
 }
+
+/// Where the keys are, from the least to the greatest. Equal ones stay in order. This is a merge sort of its own because
+/// `sort_by` adds 11 KB to the module.
+fn ascending(keys: Vec<f64>) -> Vec<u64> {
+    let n = keys.len()
+    let at: Vec<u64> = [i for i in 0..n]
+    let done = true
+    for i in 1..n { if keys[i] < keys[i - 1] { done = false } }
+    if done { return at }
+    let width: u64 = 1
+    while width < n {
+        let out: Vec<u64> = Vec.with_capacity(n)
+        let from: u64 = 0
+        while from < n {
+            let (a, b) = (from, std.num.min(from + width, n))
+            let (mid, end) = (b, std.num.min(from + width * 2, n))
+            while a < mid || b < end {
+                if b == end || a < mid && !(keys[at[b]] < keys[at[a]]) {
+                    out.push(at[a])
+                    a += 1
+                } else {
+                    out.push(at[b])
+                    b += 1
+                }
+            }
+            from = end
+        }
+        at = move out
+        width *= 2
+    }
+    at
+}
+
+fn sorted(v: Vec<f64>) -> Vec<f64> { [v[i] for i in ascending(v)] }
 
 priv fn push_line(page: PageText, spans: Vec<Span>, from: u64, to: u64, base: Span, cut: bool, mut out: Vec<Line>) {
     let row: Vec<Span> = []
@@ -70,7 +108,7 @@ priv fn push_line(page: PageText, spans: Vec<Span>, from: u64, to: u64, base: Sp
         if row.len() > 0 && s.u0 < row[row.len() - 1].u0 { ordered = false }
         row.push(s)
     }
-    if !ordered { row.sort_by { a, b => order(a.u0, b.u0) } }
+    if !ordered { row = [row[i] for i in ascending([s.u0 for s in row])] }
     drop_overprint(page, mut row)
     if !cut {
         push_piece(page, row, base, from, mut out)
@@ -131,8 +169,13 @@ priv fn push_piece(page: PageText, row: Vec<Span>, base: Span, number: u64, mut 
     let size = base.size
     let x1 = row[0].u1
     let columns = false
+    let gaps: Vec<(f64, f64)> = []
+    // Which bytes each style covers, not counting spaces.
+    let marked: Vec<(u64, u64, docread.model.Style)> = []
+    let solid: u64 = 0
     for i in 0..row.len() {
         let s = row[i]
+        let spaced = ends_space(text)
         let bytes = page.bytes.view_of()[s.from..s.to]
         let blank = std.bytes.trim_ascii(bytes).is_empty()
         if !blank {
@@ -152,9 +195,20 @@ priv fn push_piece(page: PageText, row: Vec<Span>, base: Span, number: u64, mut 
                 // Columns matter in code, so a wide gap keeps its width.
                 let cells = std.f64.min((gap / (em * 0.6)).round(), 200.0).to_u64()
                 for _ in 0..cells { text.push(' ') }
-            } else if gap > em * SPACE_EM && !ends_space(text) && !(bytes.len() > 0 && bytes[0] == ' ') {
-                text.push(' ')
+            } else if gap > em * SPACE_EM && !spaced {
+                if page.rich { gaps.push((x1, s.u0)) }
+                if !(bytes.len() > 0 && bytes[0] == ' ') { text.push(' ') }
+                spaced = true
+            } else if spaced && gaps.len() > 0 {
+                gaps[gaps.len() - 1].1 = s.u0
             }
+        }
+        if page.rich { find_gaps(page, s, spaced || text.is_empty(), mut gaps) }
+        if page.rich {
+            let from = solid
+            for c in bytes { if c != ' ' { solid += 1 } }
+            if s.bold { marked.push((from, solid, .Bold)) }
+            if s.slant { marked.push((from, solid, .Italic)) }
         }
         text.push_bytes(bytes)
         x1 = std.f64.max(x1, s.u1)
@@ -168,9 +222,130 @@ priv fn push_piece(page: PageText, row: Vec<Span>, base: Span, number: u64, mut 
             lead += 1.0
         }
     }
-    if has_right(text) { text = read_order(text) }
+    let right = has_right(text)
+    if right { text = read_order(text) }
     let clean = if mono { std.text.from_utf8_lossy(std.bytes.trim_ascii(text)) } else { squeeze(text) }
-    out.push(Line { text: clean, x0: row[0].u0 + lead * size * 0.6, x1, y: base.v, size, turn: base.turn, bold, slant, mono, columns, row: number })
+    let spaces: u64 = 0
+    if page.rich { for i in 0..clean.len() { if clean.byte(i) == ' ' { spaces += 1 } } }
+    gaps.truncate(spaces)
+    if right || mono || gaps.len() < spaces { gaps.clear() }
+    out.push(Line { text: clean, x0: row[0].u0 + lead * size * 0.6, x1, y: base.v, size, turn: base.turn, bold, slant, mono, columns, row: number, gaps, styles: [] })
+    if right || mono || !page.rich { return }
+    let n = out.len() - 1
+    out[n].styles = place_styles(out[n].text, marked)
+    if base.turn == 0 { add_links(page.links, mut out[n]) }
+}
+
+/// Counts spaces in again.
+priv fn place_styles(text: str, marked: Vec<(u64, u64, docread.model.Style)>) -> Vec<docread.model.Styled> {
+    let out: Vec<docread.model.Styled> = []
+    if marked.is_empty() { return out }
+    let at: Vec<u64> = []
+    for i in 0..text.len() { if text.byte(i) != ' ' { at.push(i) } }
+    for (from, to, style) in marked {
+        if to > from && to <= at.len() { out.push(docread.model.Styled { from: at[from], to: at[to - 1] + 1, style: style.clone() }) }
+    }
+    out
+}
+
+/// The most links in one line.
+priv const MAX_LINE_LINKS: u64 = 60
+
+/// Links the words that lie in the area of a link.
+priv fn add_links(links: Vec<([f64; 4], str)>, mut l: Line) {
+    let y = l.y + l.size * 0.3
+    let own = l.styles.len()
+    for (area, to) in links {
+        if l.styles.len() > own + MAX_LINE_LINKS { break }
+        if y < area[1] || y > area[3] || l.x1 < area[0] || l.x0 > area[2] { continue }
+        let n: u64 = 0
+        let word: u64 = 0
+        let x = l.x0
+        let from: Option<u64> = .None
+        let end: u64 = 0
+        for i in 0..l.text.len() + 1 {
+            if i < l.text.len() && l.text.byte(i) != ' ' { continue }
+            if n > l.gaps.len() { break }
+            let (a, b) = if n < l.gaps.len() { l.gaps[n] } else { (l.x1, l.x1) }
+            let mid = (x + a) / 2.0
+            if mid >= area[0] && mid <= area[2] && i > word {
+                if from is .None { from = .Some(word) }
+                end = i
+            }
+            x = b
+            word = i + 1
+            n += 1
+        }
+        let .Some(from) = from else { continue }
+        // In order of where they start. Of two links in one place, the last is on top.
+        let styles: Vec<docread.model.Styled> = []
+        let link = docread.model.Styled { from, to: end, style: .Link { to: to.clone() } }
+        let put = false
+        for s in l.styles {
+            if !put && s.from >= from {
+                styles.push(link.clone())
+                put = true
+            }
+            let upto = if s.style is .Link { .. } && s.from < end { std.num.min(s.to, from) } else { s.to }
+            if s.from < upto { styles.push(docread.model.Styled { from: s.from, to: upto, style: s.style.clone() }) }
+        }
+        if !put { styles.push(link) }
+        l.styles = styles
+    }
+}
+
+/// Adds the spaces inside a span. One that follows another makes that one wider; `joined` says whether the first one does.
+priv fn find_gaps(page: PageText, s: Span, joined: bool, mut gaps: Vec<(f64, f64)>) {
+    let lo: u64 = 0
+    let hi = page.blanks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if page.blanks[mid].0 < s.from { lo = mid + 1 } else { hi = mid }
+    }
+    let next = s.from
+    let joined = joined
+    while lo < page.blanks.len() && page.blanks[lo].0 < s.to {
+        let (at, a, b) = page.blanks[lo]
+        // Spaces in front of a line are not in its text.
+        if at == next && joined {
+            if gaps.len() > 0 { gaps[gaps.len() - 1].1 = b }
+        } else {
+            gaps.push((a, b))
+        }
+        joined = true
+        next = at + 1
+        lo += 1
+    }
+}
+
+/// The styles of bytes `from..to` of a text.
+fn cut_styles(styles: Vec<docread.model.Styled>, from: u64, to: u64) -> Vec<docread.model.Styled> {
+    let out: Vec<docread.model.Styled> = []
+    for s in styles {
+        if s.to > from && s.from < to { out.push(docread.model.Styled { from: std.num.max(s.from, from) - from, to: std.num.min(s.to, to) - from, style: s.style.clone() }) }
+    }
+    out
+}
+
+/// The pieces of a line between some of its gaps.
+fn split_line(l: Line, cut: [bool]) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let from: u64 = 0
+    let first: u64 = 0
+    let x0 = l.x0
+    let n: u64 = 0
+    for i in 0..l.text.len() {
+        if l.text.byte(i) != ' ' { continue }
+        if cut[n] {
+            out.push(Line { text: l.text[from..i].clone(), x0, x1: l.gaps[n].0, columns: true, gaps: l.gaps[first..n].to_vec(), styles: cut_styles(l.styles, from, i), ..l.clone() })
+            from = i + 1
+            first = n + 1
+            x0 = l.gaps[n].1
+        }
+        n += 1
+    }
+    out.push(Line { text: l.text[from..].clone(), x0, columns: true, gaps: l.gaps[first..].to_vec(), styles: cut_styles(l.styles, from, l.text.len()), ..l.clone() })
+    out
 }
 
 /// Text drawn again almost on top of itself, to look bold or cast a shadow, is read once.

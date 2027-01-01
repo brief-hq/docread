@@ -1,0 +1,220 @@
+/// Outlook messages (`.msg`), as MS-OXMSG describes them: each property is a stream named by its number and its type.
+namespace docread.mail
+
+/// A message or a part of one, at a storage of the file.
+struct Store {
+    file: docread.ole.File
+    /// The code page of text that is not in Unicode.
+    page: u32
+    k: docread.charset.Decoder
+}
+
+/// The bytes of a property with this number and type, both in hexadecimal.
+priv fn Store.bytes(mut s: Store, d: [u8], at: u64, tag: str) -> Option<Vec<u8>> {
+    let .Some(i) = s.file.child(at, "__substg1.0_$tag") else { return .None }
+    try s.file.read(d, i)
+}
+
+/// A text, or "".
+priv fn Store.text(mut s: Store, d: [u8], at: u64, number: str) -> str {
+    let out: Vec<u8> = []
+    if s.bytes(d, at, "${number}001F") is .Some(v) {
+        let wide: Vec<u8> = []
+        docread.ole.push_utf16(v, mut wide)
+        // Programs that took Windows-1252 for Latin-1 made this.
+        for c in std.text.from_utf8_lossy(wide).chars() {
+            let u: u32 = c
+            let _ = out.push_scalar(docread.html.letter_of(u))
+        }
+    } else if s.bytes(d, at, "${number}001E") is .Some(v) { out = s.k.from_page(v, s.page) }
+    // Some programs write the zero that ends a text in C.
+    std.text.from_utf8_lossy(out.view_of()[0..std.bytes.find_byte(out, 0, out.len(), 0)])
+}
+
+/// The first of these texts that is not empty.
+priv fn Store.any(mut s: Store, d: [u8], at: u64, numbers: [str]) -> str {
+    for n in numbers {
+        let t = s.text(d, at, n)
+        if t.trim() != "" { return t }
+    }
+    ""
+}
+
+/// The properties of a fixed size: their number and type, and eight bytes.
+priv fn Store.fixed(mut s: Store, d: [u8], at: u64) -> Map<u32, u64> {
+    let out: Map<u32, u64> = Map.new()
+    let .Some(i) = s.file.child(at, "__properties_version1.0") else { return out }
+    let .Some(v) = (try s.file.read(d, i)).ok() else { return out }
+    // In front of them are 32 bytes in a message, 24 in a message inside another, and 8 elsewhere.
+    let k: u64 = if v.len() % 16 == 8 { if at == 0 || s.file.child(at, "__substg1.0_001A001F") is .Some(_) || s.file.child(at, "__substg1.0_001A001E") is .Some(_) { 24 } else { 8 } } else { 32 }
+    while k + 16 <= v.len() {
+        out.insert(docread.ole.u32_at(v, k), docread.ole.u32_at(v, k + 8).to_u64() | docread.ole.u32_at(v, k + 12).to_u64() << 32)
+        k += 16
+    }
+    out
+}
+
+priv const SUBMITTED: u32 = 0x0039_0040
+priv const DELIVERED: u32 = 0x0E06_0040
+priv const PAGE: u32 = 0x3FFD_0003
+priv const WEB_PAGE: u32 = 0x3FDE_0003
+priv const LANGUAGE: u32 = 0x3FF1_0003
+priv const ROLE: u32 = 0x0C15_0003
+
+/// The code page that Windows uses for a language.
+priv fn page_of_language(n: u64) -> u32 {
+    match n & 0x3FF {
+        1 | 0x20 | 0x29 => 1256,
+        2 | 0x19 | 0x22 | 0x23 | 0x2F => 1251,
+        4 => if n == 0x404 || n == 0xC04 { 950 } else { 936 },
+        5 | 0xE | 0x15 | 0x18 | 0x1A | 0x1B | 0x1C | 0x24 => 1250,
+        8 => 1253,
+        0xD => 1255,
+        0x11 => 932,
+        0x12 => 949,
+        0x1E => 874,
+        0x1F => 1254,
+        0x25 | 0x26 | 0x27 => 1257,
+        0x2A => 1258,
+        _ => 1252,
+    }
+}
+
+priv fn open_store(data: [u8], limits: Limits) -> Store fails { Error } {
+    let file = docread.ole.File.open(data, limits.ole) catch { _ => fail .Damaged }
+    if file.child(0, "__properties_version1.0") is .None { fail .NotMail }
+    Store { file, page: 1252, k: docread.charset.Decoder.new(limits.cjk) }
+}
+
+fn read_outlook(data: [u8], limits: Limits) -> Mail fails { Error } {
+    let s = open_store(data, limits)?
+    let w = Writer.new(limits)
+    let fixed = s.fixed(data, 0)
+    let web = (fixed.get(WEB_PAGE) ?? 0).to_u32()
+    let language = fixed.get(LANGUAGE) ?? 0
+    s.page = (fixed.get(PAGE) ?? 0).to_u32()
+    if s.page == 0 { s.page = if language != 0 { page_of_language(language) } else if web != 65001 { web } else { 1252 } }
+    let to: Vec<str> = []
+    let cc: Vec<str> = []
+    let files: Vec<Attachment> = []
+    let children = s.file.entries[0].children.clone()
+    for i in children {
+        if s.file.entries[i].is_stream { continue }
+        let name = s.file.entries[i].name.clone()
+        if files.len() + to.len() + cc.len() >= limits.parts {
+            w.truncated = true
+            break
+        }
+        if name.starts_with("__recip") {
+            let role = s.fixed(data, i).get(ROLE) ?? 1
+            let who = one_line(s.text(data, i, "3001"))
+            let address = s.any(data, i, ["39FE", "3003"])
+            if role == 2 { push_named(who, smtp(address, who), mut cc) } else if role != 3 { push_named(who, smtp(address, who), mut to) }
+        } else if name.starts_with("__attach") {
+            files.push(s.attached(data, i))
+        }
+    }
+    w.head(Head {
+        subject: one_line(s.text(data, 0, "0037")),
+        lines: [
+            ("From", s.sender(data)), ("To", if to.is_empty() { one_line(s.text(data, 0, "0E04")) } else { std.text.join(to, ", ") }),
+            ("Cc", if cc.is_empty() { one_line(s.text(data, 0, "0E03")) } else { std.text.join(cc, ", ") }),
+            ("Date", date(fixed.get(SUBMITTED) ?? fixed.get(DELIVERED) ?? 0)),
+        ],
+    }, files)
+    let plain = s.text(data, 0, "1000").replace("\r\n", "\n")
+    let html = s.bytes(data, 0, "10130102") ?? std.bytes.of_str(s.text(data, 0, "1013"))
+    let text = ""
+    let charset = if s.file.child(0, "__substg1.0_10130102") is .None { "utf-8" } else { "" }
+    if html.is_empty() {
+        if s.bytes(data, 0, "10090102") is .Some(packed) {
+            let r = unwrap(unpacked(packed), mut s.k)
+            if r.html {
+                html = r.text
+                charset = "utf-8"
+            } else { text = std.text.from_utf8_lossy(r.text) }
+        }
+    } else if charset == "" && web != 0 && web != 20127 && web != 65001 && !std.bytes.is_valid_utf8(html) {
+        // Outlook goes by this and not by what the page says.
+        html = s.k.from_page(html, web)
+        charset = "utf-8"
+    }
+    let seen = Writer.new(limits)
+    seen.b.parts = w.b.parts.clone()
+    if html.len() > 0 { seen.page(html, charset, "") } else { seen.plain(text) }
+    w.work = seen.work
+    let shown = seen.b.finish()
+    if shown.blocks.is_empty() {
+        for h in shown.hidden { w.b.hidden.push(h.clone()) }
+        w.plain(plain)
+    } else if plain.trim() == "" || !w.says_same(plain, shown, html) { if html.len() > 0 { w.page(html, charset, "") } else { w.plain(text) } }
+    w.end(move files, false, false)
+}
+
+/// Addresses inside a company can be paths in its directory, which say less than the name.
+priv fn smtp(address: str, name: str) -> str { if address.contains("@") || name == "" { plain_address(address) } else { "" } }
+
+priv fn Store.sender(mut s: Store, d: [u8]) -> str {
+    let out: Vec<str> = []
+    let name = one_line(s.any(d, 0, ["0042", "0C1A"]))
+    let address = s.any(d, 0, ["5D02", "0065", "5D01", "0C1F"])
+    if !address.contains("@") {
+        // The fields that the mail came with know more.
+        let head = s.text(d, 0, "007D")
+        let from = fields(std.bytes.of_str(head), 0, head.len()).all(std.bytes.of_str(head), "from")
+        if from.len() > 0 { return people(from, mut s.k) }
+    }
+    push_named(name, smtp(address, name), mut out)
+    // Someone who writes for someone else.
+    let other = s.any(d, 0, ["5D01", "0C1F"])
+    if other.contains("@") && !std.text.eq_ignore_ascii_case(other, address) { push_named(one_line(s.text(d, 0, "0C1A")), smtp(other, ""), mut out) }
+    std.text.join(out, ", ")
+}
+
+priv fn Store.attached(mut s: Store, d: [u8], at: u64) -> Attachment {
+    let name = file_name(s.any(d, at, ["3707", "3704", "3001"]))
+    if s.file.child(at, "__substg1.0_3701000D") is .Some(i) {
+        // The sizes of all streams in it.
+        let size: u64 = 0
+        let open = [i].to_vec()
+        while open.len() > 0 {
+            let n = open.pop() catch { _ => break }
+            if s.file.entries[n].is_stream { size += std.num.min(s.file.entries[n].size, d.len) }
+            for c in s.file.entries[n].children { open.push(c) }
+        }
+        return Attachment { name, media: "application/vnd.ms-outlook", size }
+    }
+    let size: u64 = if s.file.child(at, "__substg1.0_37010102") is .Some(i) { std.num.min(s.file.entries[i].size, d.len) } else { 0 }
+    Attachment { name, media: one_line(s.text(d, at, "370E")), size }
+}
+
+fn outlook_file(data: [u8], index: u64, limits: Limits) -> Option<Vec<u8>> {
+    let .Some(s) = (try open_store(data, limits)).ok() else { return .None }
+    let n: u64 = 0
+    for i in s.file.entries[0].children.clone() {
+        if s.file.entries[i].is_stream || !s.file.entries[i].name.starts_with("__attach") { continue }
+        if n == index {
+            if s.file.child(i, "__substg1.0_3701000D") is .Some(inner) { return s.file.rooted(data, inner) }
+            return s.bytes(data, i, "37010102")
+        }
+        n += 1
+    }
+    .None
+}
+
+/// A time of Windows, in steps of 100 nanoseconds since 1601, or "".
+priv fn date(t: u64) -> str {
+    let minutes = t / 600_000_000
+    if minutes == 0 || minutes > 2_000_000_000 { return "" }
+    // Days since March of the year 0, with the leap day at the end of a year.
+    let days = minutes / 1440 + 584_694
+    let era = days / 146_097
+    let day = days % 146_097
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365
+    let rest = day - (365 * year + year / 4 - year / 100)
+    let m = (5 * rest + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    "${year + era * 400 + (if month < 3 { 1 } else { 0 })}-${two(month)}-${two(rest - (153 * m + 2) / 5 + 1)} ${two(minutes / 60 % 24)}:${two(minutes % 60)} UTC"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

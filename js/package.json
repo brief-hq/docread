@@ -1,8 +1,8 @@
 {
   "name": "docread",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "PDF, Word, PowerPoint and Excel files as Markdown, with the place of every line and the text a reader would not see. Alpha.",
+  "description": "PDF, Office and OpenDocument files, mail, web pages and books as Markdown, with the place of every line and the text a reader would not see. Alpha.",
   "type": "module",
   "exports": {
     ".": {
@@ -10,14 +10,18 @@
       "default": "./index.mjs"
     },
     "./docread.wasm": "./docread.wasm",
-    "./docread-cjk.wasm": "./docread-cjk.wasm"
+    "./docread-cjk.wasm": "./docread-cjk.wasm",
+    "./docread-pdf.wasm": "./docread-pdf.wasm",
+    "./docread-office.wasm": "./docread-office.wasm",
+    "./docread-old.wasm": "./docread-old.wasm",
+    "./docread-open.wasm": "./docread-open.wasm",
+    "./docread-web.wasm": "./docread-web.wasm"
   },
   "types": "./index.d.mts",
   "files": [
     "index.mjs",
     "index.d.mts",
-    "docread.wasm",
-    "docread-cjk.wasm"
+    "*.wasm"
   ],
   "engines": {
     "node": ">=18"

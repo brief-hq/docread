@@ -5,7 +5,6 @@ namespace docread.pptx
 const EMU: f64 = 12_700.0
 /// Text below this many points can't be read on a slide of any size.
 const TINY: f64 = 3.0
-const MAX_CHART_ROWS: u64 = 10_000
 /// Short rows are filled up to the longest one, so a table's size is its rows times its widest row.
 const MAX_TABLE: u64 = 1_000_000
 
@@ -16,11 +15,16 @@ struct Deck {
     masters: Vec<Master>
     width: f64
     height: f64
+    /// For `Canvas.left`.
+    looks: u64
+    /// Names of those who wrote comments, by id.
+    authors: Map<str, str>
 }
 
-struct Layout { path: str, tree: u64, master: Option<u64> }
+/// `drawn` is where it draws something on its slides.
+struct Layout { path: str, tree: u64, master: Option<u64>, drawn: Vec<Area> }
 
-struct Master { path: str, tree: u64, colours: Map<str, u32> }
+struct Master { path: str, tree: u64, colours: Map<str, u32>, drawn: Vec<Area> }
 
 /// An element of one of the trees. Node 0 stands for none.
 @derive(Copy)
@@ -36,7 +40,7 @@ struct Scale { x: f64, y: f64, dx: f64, dy: f64 }
 struct Area { x0: f64, y0: f64, x1: f64, y1: f64 }
 
 @derive(Copy, Eq)
-enum Role { Title, Body, Other, Table, Chart, Diagram }
+enum Role { Title, Body, Other, Table, Chart, Diagram, Picture }
 
 @derive(Copy)
 struct Shape {
@@ -49,6 +53,8 @@ struct Shape {
     marked: bool
     /// What is right behind its text, when that is one plain colour.
     paper: Option<u32>
+    /// How much was drawn up to it, or .None if it moves or is turned.
+    below: Option<u64>
 }
 
 struct Slide {
@@ -56,23 +62,30 @@ struct Slide {
     layout: Option<u64>
     master: Option<u64>
     rels: Vec<docread.opc.Rel>
+    /// Parts, and then web addresses by relationship id.
+    paths: Map<str, str>
+    links: Map<str, str>
     part: u64
     marked: bool
     paper: Option<u32>
-    /// What has been drawn so far, which may be behind later text.
-    drawn: Vec<Area>
+    canvas: Canvas
+    /// The ids of shapes that come, go or move while the slide is shown.
+    moving: Map<str, str>
+    /// How many of the groups around the next shape do so or are turned.
+    loose: u64
 }
 
 /// Reads every slide in the order of the presentation. Each is a part named after its title.
 ///
 /// The title comes first, then a shape that is above all the others, then the order of the file, which follows the
-/// author's thinking more often than positions do. Charts become tables and diagrams become lists. Speaker notes follow their slide. Hidden slides and
-/// text nobody can see go to `hidden`. Slide numbers, dates, footers, comments and the text of pictures are left out.
+/// author's thinking more often than positions do. Charts become tables and diagrams become lists. Speaker notes and
+/// comments follow their slide. Hidden slides and text nobody can see go to `hidden`, and footers, dates and what a layout
+/// writes on every slide to `running`. Slide numbers and embedded files are left out.
 pub fn read(data: [u8], limits: docread.opc.Limits) -> docread.opc.Reading fails { docread.opc.Error } {
     let p = docread.opc.Package.open(data, limits)?
     let main = docread.opc.of_kind(p.rels("")?, "officeDocument")
     if main == "" { main = "ppt/presentation.xml" }
-    let .Some(body) = p.part(main)? else { fail .WrongFormat }
+    let .Some(body) = p.part(main)? else { fail p.missing() }
     let show = docread.opc.Tree.parse(move body, limits)?
     if !show.named(0, "presentation") { fail .WrongFormat }
     let rels = p.rels(main)?
@@ -80,41 +93,49 @@ pub fn read(data: [u8], limits: docread.opc.Limits) -> docread.opc.Reading fails
     let d = Deck {
         trees: [], layouts: [], masters: [],
         width: (show.int(size, "cx") ?? 9_144_000).to_f64() / EMU, height: (show.int(size, "cy") ?? 6_858_000).to_f64() / EMU,
+        looks: MAX_LOOKS, authors: Map.new(),
     }
+    for kind in ["commentAuthors", "authors"] { load_authors(mut p, mut d, docread.opc.of_kind(rels, kind)) catch { _ => {} } }
     let b = docread.model.Builder.new()
     let warnings: Vec<docread.opc.Warning> = []
+    let paths = docread.opc.by_id(rels)
     let list = show.root_child(0, "sldIdLst")
     let n = if list == 0 { 0 } else { show.first(list) }
     while n != 0 {
         if show.named(n, "sldId") {
             b.parts.push(docread.model.Part { name: "", width: d.width, height: d.height })
             let keep = d.trees.len()
-            read_slide(mut p, mut d, docread.opc.with_id(rels, show.prefixed(n, "id")), mut b, mut warnings) catch { _ => docread.opc.warn(mut warnings, .DamagedPart) }
+            read_slide(mut p, mut d, paths.lookup(show.prefixed(n, "id")) ?? "", mut b, mut warnings) catch { _ => docread.opc.warn(mut warnings, .DamagedPart) }
             // Layouts that this slide was the first to use stay.
             if d.trees.len() == keep + 1 { d.trees.truncate(keep) }
-            if b.size() > limits.text_bytes {
+            if docread.opc.is_full(b, limits.text_bytes) {
                 docread.opc.warn(mut warnings, .Truncated)
                 break
             }
         }
         n = show.next(n)
     }
+    if p.is_damaged() { docread.opc.warn(mut warnings, .DamagedPart) }
+    if d.looks == 0 { docread.opc.warn(mut warnings, .Truncated) }
     docread.opc.Reading { document: b.finish(), warnings }
 }
 
 priv fn read_slide(mut p: docread.opc.Package, mut d: Deck, path: str, mut b: docread.model.Builder, mut warnings: Vec<docread.opc.Warning>) fails { docread.opc.Error } {
     let .Some(data) = p.part(path)? else { fail .WrongFormat }
     let rels = p.rels(path)?
-    let t = docread.opc.Tree.parse(move data, p.limits)?
-    let layout = load_layout(mut p, mut d, docread.opc.of_kind(rels, "slideLayout")) catch { _ => .None }
+    let links = p.links(path) catch { _ => Map.new() }
+    let t = docread.opc.Tree.salvage(move data, p.limits)?
+    if t.cut { docread.opc.warn(mut warnings, .DamagedPart) }
+    let layout = load_layout(mut p, mut d, docread.opc.of_kind(rels, "slideLayout"), mut b) catch { _ => .None }
     let master: Option<u64> = .None
     if layout is .Some(l) { master = d.layouts[l].master }
-    let s = Slide { tree: d.trees.len(), layout, master, rels, part: b.parts.len(), marked: t.attr(0, "show") == "0" || t.attr(0, "show") == "false", paper: .None, drawn: [] }
+    let s = Slide { tree: d.trees.len(), layout, master, paths: docread.opc.by_id(rels), rels, links, part: b.parts.len(), marked: t.attr(0, "show") == "0" || t.attr(0, "show") == "false", paper: .None, canvas: Canvas { drawn: [], left: d.looks }, moving: Map.new(), loose: 0 }
+    for x in t.all(t.root_child(0, "timing"), "spTgt") { s.moving.insert(t.attr(x, "spid"), "") }
     d.trees.push(move t)
     s.paper = background(d, s)
     let shapes: Vec<Shape> = []
     let root = d.trees[s.tree].child(d.trees[s.tree].root_child(0, "cSld"), "spTree")
-    gather(d, mut s, root, Scale { x: 1.0, y: 1.0, dx: 0.0, dy: 0.0 }, false, mut shapes)
+    gather(d, mut s, root, WHOLE, false, mut shapes)
     for first in [true, false] {
         for x in shapes {
             if (x.role is .Title) != first { continue }
@@ -122,20 +143,60 @@ priv fn read_slide(mut p: docread.opc.Package, mut d: Deck, path: str, mut b: do
                 .Table => if !write_table(d, s, x, mut b) { docread.opc.warn(mut warnings, .Truncated) },
                 .Chart => write_chart(mut p, d, s, x, mut b) catch { _ => docread.opc.warn(mut warnings, .DamagedPart) },
                 .Diagram => write_diagram(mut p, d, s, x, mut b) catch { _ => docread.opc.warn(mut warnings, .DamagedPart) },
-                _ => write_text(d, s, x, mut b),
+                .Picture => write_picture(d, s, x, mut b),
+                _ => write_text(d, mut s, x, mut b),
             }
         }
     }
+    d.looks = s.canvas.left
+    if !d.trees[s.tree].all(root, "oleObj").is_empty() { docread.opc.warn(mut warnings, .LeftOut) }
+    for x in d.trees[s.tree].all(root, "sp") { if is_footer(d.trees[s.tree], x) { run_along(mut b, s.part, docread.drawing.text(d.trees[s.tree], d.trees[s.tree].child(x, "txBody"))) } }
     let notes = docread.opc.of_kind(s.rels, "notesSlide")
     if notes != "" { write_notes(mut p, s, notes, mut b) catch { _ => docread.opc.warn(mut warnings, .DamagedPart) } }
+    let comments = docread.opc.of_kind(s.rels, "comments")
+    if comments != "" { write_comments(mut p, d, s, comments, mut b) catch { _ => docread.opc.warn(mut warnings, .DamagedPart) } }
 }
 
-priv fn load_layout(mut p: docread.opc.Package, mut d: Deck, path: str) -> Option<u64> fails { docread.opc.Error } {
+/// The names of comment authors, in both forms that PowerPoint has had.
+priv fn load_authors(mut p: docread.opc.Package, mut d: Deck, path: str) fails { docread.opc.Error } {
+    let .Some(data) = p.part(path)? else { return }
+    let t = docread.opc.Tree.parse(move data, p.limits)?
+    let n = t.first(0)
+    while n != 0 {
+        d.authors.insert(t.attr(n, "id"), t.attr(n, "name"))
+        n = t.next(n)
+    }
+}
+
+/// Adds text that is the same on many slides, once.
+priv fn run_along(mut b: docread.model.Builder, part: u64, text: str) {
+    let own = text.trim().clone()
+    if own == "" { return }
+    for r in b.running { if r.text == own { return } }
+    b.running.push(docread.model.Cell { text: own, place: docread.model.Place { part } })
+}
+
+priv fn kind_of_placeholder(t: docread.opc.Tree, sp: u64) -> Option<str> {
+    let ph = t.child(t.child(t.child(sp, "nvSpPr"), "nvPr"), "ph")
+    if ph == 0 { .None } else { .Some(t.attr(ph, "type")) }
+}
+
+priv fn is_footer(t: docread.opc.Tree, sp: u64) -> bool {
+    match kind_of_placeholder(t, sp) { .Some(k) => k == "ftr" || k == "dt" || k == "hdr", .None => false }
+}
+
+/// Adds the text that a layout or master itself puts on its slides.
+priv fn run_layout(mut b: docread.model.Builder, t: docread.opc.Tree) {
+    for x in t.all(0, "sp") { if kind_of_placeholder(t, x) is .None { run_along(mut b, b.parts.len(), docread.drawing.text(t, t.child(x, "txBody"))) } }
+}
+
+priv fn load_layout(mut p: docread.opc.Package, mut d: Deck, path: str, mut b: docread.model.Builder) -> Option<u64> fails { docread.opc.Error } {
     for i in 0..d.layouts.len() { if d.layouts[i].path == path { return .Some(i) } }
     let .Some(data) = p.part(path)? else { return .None }
     let tree = d.trees.len()
     d.trees.push(docread.opc.Tree.parse(move data, p.limits)?)
-    d.layouts.push(Layout { path: path.clone(), tree, master: .None })
+    run_layout(mut b, d.trees[tree])
+    d.layouts.push(Layout { path: path.clone(), tree, master: .None, drawn: drawn_by(d.trees[tree]) })
     let at = d.layouts.len() - 1
     let up = docread.opc.of_kind(p.rels(path)?, "slideMaster")
     for i in 0..d.masters.len() { if d.masters[i].path == up { d.layouts[at].master = .Some(i) } }
@@ -144,7 +205,8 @@ priv fn load_layout(mut p: docread.opc.Package, mut d: Deck, path: str) -> Optio
             let t = docread.opc.Tree.parse(move data, p.limits)?
             let colours: Map<str, u32> = Map.new()
             if p.part(docread.opc.of_kind(p.rels(up)?, "theme"))? is .Some(theme) { colours = scheme(docread.opc.Tree.parse(move theme, p.limits)?, t) }
-            d.masters.push(Master { path: up, tree: d.trees.len(), colours })
+            run_layout(mut b, t)
+            d.masters.push(Master { path: up, tree: d.trees.len(), colours, drawn: drawn_by(t) })
             d.trees.push(move t)
             d.layouts[at].master = .Some(d.masters.len() - 1)
         }
@@ -155,17 +217,7 @@ priv fn load_layout(mut p: docread.opc.Package, mut d: Deck, path: str) -> Optio
 /// The theme's colours, under their own names and the names the master gives them.
 priv fn scheme(theme: docread.opc.Tree, master: docread.opc.Tree) -> Map<str, u32> {
     let out: Map<str, u32> = Map.new()
-    let list = theme.child(theme.root_child(0, "themeElements"), "clrScheme")
-    let n = if list == 0 { 0 } else { theme.first(list) }
-    while n != 0 {
-        let c = theme.first(n)
-        while c != 0 && theme.name(c) == "" { c = theme.next(c) }
-        if c != 0 {
-            let v = hex(theme.attr(c, if theme.named(c, "sysClr") { "lastClr" } else { "val" }))
-            if v is .Some(rgb) { out.insert(theme.name(n), rgb) }
-        }
-        n = theme.next(n)
-    }
+    for c in docread.drawing.scheme(theme) { out.insert(c.0.clone(), c.1) }
     let map = master.root_child(0, "clrMap")
     if map != 0 {
         for name in ["bg1", "tx1", "bg2", "tx2"] {
@@ -175,20 +227,14 @@ priv fn scheme(theme: docread.opc.Tree, master: docread.opc.Tree) -> Map<str, u3
     out
 }
 
-priv fn hex(s: str) -> Option<u32> {
-    if s.len() != 6 { return .None }
-    let v: Option<u64> = try std.num.parse_u64_radix(s, 16)
-    if v is .Some(x) { .Some(x.to_u32()) } else { .None }
-}
-
 /// A fill's colour, and how much of it is there from 0 to 1. Colours derived from another one by a formula are not known.
 priv fn colour(d: Deck, master: Option<u64>, t: docread.opc.Tree, fill: u64) -> (Option<u32>, f64) {
     let c = if fill == 0 { 0 } else { t.first(fill) }
     while c != 0 && t.name(c) == "" { c = t.next(c) }
     if c == 0 { return (.None, 1.0) }
     let known: Option<u32> = match t.name(c) {
-        "srgbClr" => hex(t.attr(c, "val")),
-        "sysClr" => hex(t.attr(c, "lastClr")),
+        "srgbClr" => docread.drawing.hex(t.attr(c, "val")),
+        "sysClr" => docread.drawing.hex(t.attr(c, "lastClr")),
         "prstClr" => match t.attr(c, "val") { "white" => .Some(0xFFFFFF), "black" => .Some(0), _ => .None },
         "schemeClr" => if master is .Some(m) { d.masters[m].colours.lookup(t.attr(c, "val")) } else { .None },
         _ => .None,
@@ -196,7 +242,7 @@ priv fn colour(d: Deck, master: Option<u64>, t: docread.opc.Tree, fill: u64) -> 
     let alpha: f64 = 1.0
     let m = t.first(c)
     while m != 0 {
-        if t.named(m, "alpha") { alpha = (t.int(m, "val") ?? 100_000).to_f64() / 100_000.0 } else if t.name(m) != "" { known = .None }
+        if t.named(m, "alpha") { alpha *= (t.int(m, "val") ?? 100_000).to_f64() / 100_000.0 } else if t.name(m) != "" { known = .None }
         m = t.next(m)
     }
     (known, alpha)
@@ -245,16 +291,16 @@ priv fn gather(d: Deck, mut s: Slide, parent: u64, scale: Scale, marked: bool, m
     for i in 0..units.len() { if i != top { for x in units[i] { out.push(x) } } }
 }
 
-priv fn join(a: Area, b: Area) -> Area {
+fn join(a: Area, b: Area) -> Area {
     if is_empty(a) { return b }
     if is_empty(b) { return a }
     Area { x0: std.f64.min(a.x0, b.x0), y0: std.f64.min(a.y0, b.y0), x1: std.f64.max(a.x1, b.x1), y1: std.f64.max(a.y1, b.y1) }
 }
 
-priv fn is_empty(a: Area) -> bool { !(a.x1 > a.x0) && !(a.y1 > a.y0) }
+fn is_empty(a: Area) -> bool { !(a.x1 > a.x0) && !(a.y1 > a.y0) }
 
 /// The one shape that is wholly above all the others, which reads as a heading wherever it is in the file, or 0.
-priv fn heading_of(a: Vec<Area>) -> u64 {
+fn heading_of(a: Vec<Area>) -> u64 {
     let top: u64 = 0
     for i in 0..a.len() {
         if is_empty(a[i]) { return 0 }
@@ -283,9 +329,12 @@ priv fn gather_one(d: Deck, mut s: Slide, n: u64, scale: Scale, marked: bool, mu
         c = t.next(c)
     }
     let hide = marked || t.child(props, "cNvPr") != 0 && t.flag(t.child(props, "cNvPr"), "hidden")
+    let loose = s.moving.contains(t.attr(t.child(props, "cNvPr"), "id"))
     if kind == "grpSp" {
         let x = t.child(t.child(n, "grpSpPr"), "xfrm")
+        if loose || is_turned(t, x) { s.loose += 1 }
         gather(d, mut s, n, inside(t, x, scale), hide, mut out)
+        if loose || is_turned(t, x) { s.loose -= 1 }
         return
     }
     if kind != "sp" && kind != "graphicFrame" && kind != "pic" && kind != "cxnSp" { return }
@@ -297,8 +346,8 @@ priv fn gather_one(d: Deck, mut s: Slide, n: u64, scale: Scale, marked: bool, mu
         let what = t.attr(ph, "type")
         if what == "sldNum" || what == "dt" || what == "ftr" || what == "hdr" { return }
         role = if what == "title" || what == "ctrTitle" { .Title } else { .Body }
-        if s.layout is .Some(l) { layout = placeholder(d.trees[d.layouts[l].tree], d.layouts[l].tree, what, t.attr(ph, "idx")) }
-        if s.master is .Some(m) { master = placeholder(d.trees[d.masters[m].tree], d.masters[m].tree, if role is .Title { "title" } else { "body" }, "") }
+        if s.layout is .Some(l) { layout = s.placeholder(d.trees[d.layouts[l].tree], d.layouts[l].tree, what, t.attr(ph, "idx")) }
+        if s.master is .Some(m) { master = s.placeholder(d.trees[d.masters[m].tree], d.masters[m].tree, if role is .Title { "title" } else { "body" }, "") }
     }
     let area = placed(t, n, scale)
     if is_empty(area) && layout.node != 0 { area = placed(d.trees[layout.tree], layout.node, WHOLE) }
@@ -307,58 +356,93 @@ priv fn gather_one(d: Deck, mut s: Slide, n: u64, scale: Scale, marked: bool, mu
         let g = t.child(t.child(n, "graphic"), "graphicData")
         role = if t.child(g, "tbl") != 0 { .Table } else if t.child(g, "chart") != 0 { .Chart } else if t.child(g, "relIds") != 0 { .Diagram } else { .Other }
     }
-    let paper = behind(d, s, t, n, area, layout, master)
-    s.drawn.push(area)
-    if t.child(n, "txBody") == 0 && (role is .Other || role is .Body || role is .Title) { return }
-    out.push(Shape { node: n, role, area, layout, master, marked: hide, paper })
+    loose = loose || s.loose > 0 || is_turned(t, t.child(t.child(n, "spPr"), "xfrm"))
+    let paper: Option<u32> = .None
+    match fill_of(d, t, n, layout, master) {
+        .None => paper = behind(d, mut s, area),
+        .Some(fill) => {
+            let (rgb, alpha) = colour(d, s.master, t, fill)
+            if kind == "graphicFrame" { paper = behind(d, mut s, area) } else if alpha == 1.0 && !is_empty(area) && !(t.named(fill, "fillRef") && t.attr(fill, "idx") != "1") { paper = rgb }
+            if !hide { s.canvas.drawn.push(Paint { area, colour: if loose || kind == "graphicFrame" { .None } else { paper }, solid: !loose && is_solid(s, t, n, fill) }) }
+        }
+    }
+    if t.child(n, "txBody") == 0 && (role is .Other || role is .Body || role is .Title) {
+        if docread.drawing.described(t.attr(t.child(props, "cNvPr"), "descr")) == "" { return }
+        role = .Picture
+    }
+    out.push(Shape { node: n, role, area, layout, master, marked: hide, paper, below: if loose || is_empty(area) { .None } else { .Some(s.canvas.drawn.len()) } })
 }
 
 const WHOLE: Scale = Scale { x: 1.0, y: 1.0, dx: 0.0, dy: 0.0 }
 
-/// The colour right behind a shape's text, if it is certain.
-priv fn behind(d: Deck, s: Slide, t: docread.opc.Tree, n: u64, area: Area, layout: At, master: At) -> Option<u32> {
-    if is_empty(area) || t.child(n, "style") != 0 { return .None }
+/// What a shape is filled with: an element of its own, or its first one if that is not known. .None if what is behind it shows.
+priv fn fill_of(d: Deck, t: docread.opc.Tree, n: u64, layout: At, master: At) -> Option<u64> {
+    if !t.named(n, "sp") { return .Some(t.first(n)) }
     let own = t.child(n, "spPr")
-    if t.child(own, "solidFill") != 0 {
-        let (rgb, alpha) = colour(d, s.master, t, t.child(own, "solidFill"))
-        return if alpha == 1.0 { rgb } else { .None }
+    if t.child(own, "noFill") != 0 { return .None }
+    for name in FILLS { if t.child(own, name) != 0 { return .Some(t.child(own, name)) } }
+    if has_style(t, n) { return .Some(t.child(t.child(n, "style"), "fillRef")) }
+    for x in [layout, master] {
+        if x.node == 0 { continue }
+        let up = d.trees.view_of()[x.tree]
+        let q = up.child(x.node, "spPr")
+        if up.child(q, "noFill") != 0 { return .None }
+        for name in FILLS { if up.child(q, name) != 0 { return .Some(t.first(n)) } }
+        if has_style(up, x.node) { return .Some(t.first(n)) }
     }
-    if t.child(own, "gradFill") + t.child(own, "blipFill") + t.child(own, "pattFill") + t.child(own, "grpFill") != 0 { return .None }
-    if t.child(own, "noFill") == 0 {
-        for x in [layout, master] {
-            if x.node == 0 { continue }
-            let up = d.trees.view_of()[x.tree]
-            let q = up.child(x.node, "spPr")
-            if up.child(x.node, "style") + up.child(q, "solidFill") + up.child(q, "gradFill") + up.child(q, "blipFill") + up.child(q, "pattFill") != 0 { return .None }
-        }
-    }
-    for a in s.drawn { if touch(a, area) { return .None } }
-    let under: Vec<u64> = []
-    if s.layout is .Some(l) { under.push(d.layouts[l].tree) }
-    if s.master is .Some(m) { under.push(d.masters[m].tree) }
-    for i in under {
-        let up = d.trees.view_of()[i]
-        let c = up.child(up.root_child(0, "cSld"), "spTree")
-        for x in up.all(c, "xfrm") {
-            // Groups and turned shapes are rare here, so anything near counts.
-            if touch(frame(up, x, WHOLE), area) && !is_placeholder(up, c, x) { return .None }
-        }
-    }
-    s.paper
+    .None
 }
 
-priv fn touch(a: Area, b: Area) -> bool { a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1 }
+const FILLS: [str; 5] = ["solidFill", "gradFill", "blipFill", "pattFill", "grpFill"]
 
-/// Whether the shape of this tree that owns the frame `x` is a placeholder, which doesn't show on slides.
-priv fn is_placeholder(t: docread.opc.Tree, list: u64, x: u64) -> bool {
-    let c = t.first(list)
+/// Whether the theme gives a shape its fill.
+priv fn has_style(t: docread.opc.Tree, n: u64) -> bool {
+    let fill = t.child(t.child(n, "style"), "fillRef")
+    fill != 0 && t.attr(fill, "idx") != "0"
+}
+
+/// Whether nothing can be seen through a shape.
+priv fn is_solid(s: Slide, t: docread.opc.Tree, n: u64, fill: u64) -> bool {
+    let shape = t.child(t.child(n, "spPr"), "prstGeom")
+    if shape != 0 && t.attr(shape, "prst") != "rect" || t.child(t.child(n, "spPr"), "custGeom") != 0 { return false }
+    if t.named(n, "pic") {
+        let blip = t.child(t.child(n, "blipFill"), "blip")
+        let path = s.paths.lookup(t.prefixed(blip, "embed")) ?? ""
+        // Other kinds of pictures may have holes.
+        return t.first(blip) == 0 && (path.ends_with(".jpg") || path.ends_with(".jpeg"))
+    }
+    // The first fill of a theme is the plain one.
+    if t.named(fill, "fillRef") { return t.attr(fill, "idx") == "1" }
+    if !(t.name(fill) is "solidFill" | "gradFill" | "pattFill") { return false }
+    for name in ["alpha", "alphaMod", "alphaOff"] { if !t.all(fill, name).is_empty() { return false } }
+    true
+}
+
+/// Whether a frame is turned by anything but quarters.
+priv fn is_turned(t: docread.opc.Tree, x: u64) -> bool { (t.int(x, "rot") ?? 0) % 5_400_000 != 0 }
+
+/// The colour right behind a shape without a fill, if it is certain.
+priv fn behind(d: Deck, mut s: Slide, area: Area) -> Option<u32> {
+    if is_empty(area) { return .None }
+    let .Some(paper) = s.canvas.behind(area, s.canvas.drawn.len(), s.paper) else { return .None }
+    if s.layout is .Some(l) { if s.canvas.meets(d.layouts[l].drawn, area) { return .None } }
+    if s.master is .Some(m) { if s.canvas.meets(d.masters[m].drawn, area) { return .None } }
+    .Some(paper)
+}
+
+/// The frames of what a layout or master draws. Its placeholders don't show on slides.
+priv fn drawn_by(t: docread.opc.Tree) -> Vec<Area> {
+    let out: Vec<Area> = []
+    let list = t.child(t.root_child(0, "cSld"), "spTree")
+    let c = if list == 0 { 0 } else { t.first(list) }
     while c != 0 {
-        if t.child(t.child(c, "spPr"), "xfrm") == x { return t.child(t.child(t.child(c, "nvSpPr"), "nvPr"), "ph") + t.child(t.child(t.child(c, "nvPicPr"), "nvPr"), "ph") != 0 }
-        // The frame of the whole slide.
-        if t.named(c, "grpSpPr") && t.child(c, "xfrm") == x { return true }
+        // Groups and turned shapes are rare here, so anything near counts.
+        if !t.named(c, "grpSpPr") && t.child(t.child(t.child(c, "nvSpPr"), "nvPr"), "ph") + t.child(t.child(t.child(c, "nvPicPr"), "nvPr"), "ph") == 0 {
+            for x in t.all(c, "xfrm") { out.push(frame(t, x, WHOLE)) }
+        }
         c = t.next(c)
     }
-    false
+    out
 }
 
 priv fn placed(t: docread.opc.Tree, n: u64, scale: Scale) -> Area {
@@ -403,9 +487,11 @@ priv fn inside(t: docread.opc.Tree, x: u64, up: Scale) -> Scale {
 }
 
 /// The placeholder that matches, by number first and then by type.
-priv fn placeholder(t: docread.opc.Tree, tree: u64, what: str, idx: str) -> At {
+priv fn Slide.placeholder(mut s: Slide, t: docread.opc.Tree, tree: u64, what: str, idx: str) -> At {
     let same = NOWHERE
     for n in t.all(t.child(t.root_child(0, "cSld"), "spTree"), "sp") {
+        if s.canvas.left == 0 { break }
+        s.canvas.left -= 1
         let ph = t.child(t.child(t.child(n, "nvSpPr"), "nvPr"), "ph")
         if ph == 0 { continue }
         if idx != "" && t.attr(ph, "idx") == idx { return At { tree, node: n } }
@@ -426,15 +512,38 @@ priv fn hide(mut b: docread.model.Builder, why: docread.model.Why, place: docrea
 }
 
 /// Adds a block, or its text to the hidden ones.
-priv fn put(mut b: docread.model.Builder, marked: bool, kind: docread.model.BlockKind, place: docread.model.Place, move text: Vec<u8>) {
-    let said = docread.opc.take_shapeless(mut text)
-    if said != "" { hide(mut b, .Shapeless, place, said) }
+priv fn put(mut b: docread.model.Builder, marked: bool, kind: docread.model.BlockKind, place: docread.model.Place, move text: Vec<u8>, styles: Vec<docread.model.Styled>) {
     let own = std.text.from_utf8_lossy(text)
-    if marked { hide(mut b, .Marked, place, own) } else { b.block(kind, place, own.trim_end(), []) }
+    if marked {
+        hide(mut b, .Marked, place, own)
+        return
+    }
+    // A heading is bold anyway.
+    let kept = styles.clone()
+    if kind is .Heading { .. } { kept.retain() { s => !(s.style is .Bold) && !(s.style is .Italic) } }
+    b.styled(kind, place, own.trim_end(), [], kept)
+}
+
+/// Gives a run a style, or has the run before go on if it has the same. Programs divide text into runs at any place.
+priv fn go_on(mut styles: Vec<docread.model.Styled>, from: u64, to: u64, move style: docread.model.Style) {
+    // A run has four styles at most.
+    for i in styles.len() - std.num.min(styles.len(), 4)..styles.len() {
+        let same = match style {
+            .Bold => styles[i].style is .Bold,
+            .Italic => styles[i].style is .Italic,
+            .Struck => styles[i].style is .Struck,
+            .Link { to: address } => match styles[i].style { .Link { to: before } => before == address, _ => false },
+        }
+        if same && styles[i].to == from {
+            styles[i].to = to
+            return
+        }
+    }
+    styles.push(docread.model.Styled { from, to, style })
 }
 
 priv fn off_page(d: Deck, a: Area) -> bool {
-    !is_empty(a) && (a.x1 <= 0.0 || a.y1 <= 0.0 || a.x0 >= d.width || a.y0 >= d.height)
+    d.width > 0.0 && d.height > 0.0 && !is_empty(a) && (a.x1 <= 0.0 || a.y1 <= 0.0 || a.x0 >= d.width || a.y0 >= d.height)
 }
 
 /// The list styles a shape's text follows, nearest first.
@@ -465,8 +574,10 @@ struct Look {
     bullet: u8
 }
 
+const PLAIN: Look = Look { size: 0.0, ink: .None, alpha: 1.0, bullet: 0 }
+
 priv fn look_of(d: Deck, s: Slide, styles: Vec<At>, level: u64) -> Look {
-    let l = Look { size: 0.0, ink: .None, alpha: 1.0, bullet: 0 }
+    let l = PLAIN
     let has_ink = false
     let has_bullet = false
     let name = "lvl${level + 1}pPr"
@@ -500,10 +611,12 @@ priv fn bullet_of(t: docread.opc.Tree, n: u64) -> (bool, u8) {
     else { (false, 0) }
 }
 
-priv fn write_text(d: Deck, s: Slide, x: Shape, mut b: docread.model.Builder) {
+priv fn write_text(d: Deck, mut s: Slide, x: Shape, mut b: docread.model.Builder) {
     let t = d.trees.view_of()[s.tree]
     let body = t.child(x.node, "txBody")
     let place = place_of(s.part, x.area)
+    let away: Option<docread.model.Why> = if off_page(d, x.area) { .Some(.OffPage) } else { .None }
+    if x.below is .Some(n) { if away is .None && t.attr(t.child(body, "bodyPr"), "wrap") != "none" && s.canvas.covers(x.area, n) { away = .Some(.Covered) } }
     let styles = styles_of(d, s, x)
     let looks: Vec<Option<Look>> = Vec.filled(9, .None)
     let fit = t.child(t.child(body, "bodyPr"), "normAutofit")
@@ -522,10 +635,11 @@ priv fn write_text(d: Deck, s: Slide, x: Shape, mut b: docread.model.Builder) {
         let .Some(look) = looks[level] else { continue }
         look.size *= shrink
         let out = std.bytes.Bytes.new()
-        runs(d, s, t, p, look, shrink, x.paper, place, mut b, mut out)
+        let styled: Vec<docread.model.Styled> = []
+        runs(d, s, t, p, look, shrink, x.paper, place, mut b, mut out, mut styled)
         if std.bytes.trim_ascii(out).is_empty() { continue }
-        if off_page(d, x.area) {
-            hide(mut b, .OffPage, place, out.into_str_lossy())
+        if away is .Some(w) {
+            hide(mut b, w, place, out.into_str_lossy())
             continue
         }
         let marked = s.marked || x.marked
@@ -541,7 +655,7 @@ priv fn write_text(d: Deck, s: Slide, x: Shape, mut b: docread.model.Builder) {
         }
         if mark == 0 {
             open.clear()
-            put(mut b, marked, .Paragraph, place, out.into_vec())
+            put(mut b, marked, .Paragraph, place, out.into_vec(), styled)
             continue
         }
         while open.len() > 0 && open[open.len() - 1].0 > level { open.truncate(open.len() - 1) }
@@ -553,7 +667,7 @@ priv fn write_text(d: Deck, s: Slide, x: Shape, mut b: docread.model.Builder) {
             if top > 0 && open[top - 1].0 == level && open[top - 1].1 > 0 { number = open[top - 1].1 + 1 }
         }
         if top > 0 && open[top - 1].0 == level { open[top - 1] = (level, number) } else { open.push((level, number)) }
-        put(mut b, marked, .Item { level: (open.len() - 1).to_u8(), number }, place, out.into_vec())
+        put(mut b, marked, .Item { level: (open.len() - 1).to_u8(), number }, place, out.into_vec(), styled)
     }
     if title.len() > 0 {
         for i in 0..title.len() { if title.byte(i) == '\n' { title.set(i, ' ') } }
@@ -563,12 +677,12 @@ priv fn write_text(d: Deck, s: Slide, x: Shape, mut b: docread.model.Builder) {
             let _ = docread.opc.take_shapeless(mut clean)
             b.parts[s.part - 1].name = std.text.from_utf8_lossy(clean)
         }
-        put(mut b, s.marked || x.marked, .Heading { level: 1 }, place, own)
+        put(mut b, s.marked || x.marked, .Heading { level: 1 }, place, own, [])
     }
 }
 
 /// Adds the text of a paragraph's runs to `out`, apart from runs nobody can see.
-priv fn runs(d: Deck, s: Slide, t: docread.opc.Tree, p: u64, look: Look, shrink: f64, paper: Option<u32>, place: docread.model.Place, mut b: docread.model.Builder, mut out: std.bytes.Bytes) {
+priv fn runs(d: Deck, s: Slide, t: docread.opc.Tree, p: u64, look: Look, shrink: f64, paper: Option<u32>, place: docread.model.Place, mut b: docread.model.Builder, mut out: std.bytes.Bytes, mut styles: Vec<docread.model.Styled>) {
     let n = t.first(p)
     while n != 0 {
         let kind = t.name(n)
@@ -599,6 +713,15 @@ priv fn runs(d: Deck, s: Slide, t: docread.opc.Tree, p: u64, look: Look, shrink:
             else if size > 0.0 && size < TINY { why = .Some(.Tiny) }
             else if ink is .Some(i) { if paper is .Some(q) { if docread.opc.near(i, q) { why = .Some(.Faint) } } }
             if why is .Some(w) { hide(mut b, w, place, text.into_str_lossy()) } else {
+                let from = out.len()
+                let to = from + text.len()
+                if own != 0 {
+                    let link = s.links.lookup(t.prefixed(t.child(own, "hlinkClick"), "id")) ?? ""
+                    if link != "" { go_on(mut styles, from, to, .Link { to: link }) }
+                    if t.flag(own, "b") { go_on(mut styles, from, to, .Bold) }
+                    if t.flag(own, "i") { go_on(mut styles, from, to, .Italic) }
+                    if t.attr(own, "strike") is "sngStrike" | "dblStrike" { go_on(mut styles, from, to, .Struck) }
+                }
                 // A line break inside a run.
                 for c in text.view_of() { out.push_byte(if c == 11 { '\n' } else { c }) }
             }
@@ -607,28 +730,13 @@ priv fn runs(d: Deck, s: Slide, t: docread.opc.Tree, p: u64, look: Look, shrink:
             let c = t.first(n)
             let had = out.len()
             while c != 0 && out.len() == had {
-                runs(d, s, t, c, look, shrink, paper, place, mut b, mut out)
+                runs(d, s, t, c, look, shrink, paper, place, mut b, mut out, mut styles)
                 c = t.next(c)
             }
         }
         if kind == "m" || kind == "oMath" || kind == "oMathPara" { for m in t.all(n, "t") { t.push_text(m, mut out) } }
         n = t.next(n)
     }
-}
-
-/// The plain text of a text body, a line for each paragraph.
-priv fn plain(t: docread.opc.Tree, body: u64) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
-    if body == 0 { return out }
-    for p in t.all(body, "p") {
-        if out.len() > 0 { out.push_byte('\n') }
-        let n = t.first(p)
-        while n != 0 {
-            if t.named(n, "br") { out.push_byte('\n') } else if t.name(n) != "" { for r in t.all(n, "t") { t.push_text(r, mut out) } }
-            n = t.next(n)
-        }
-    }
-    out
 }
 
 /// Writes a table, or returns false when it had to stop early.
@@ -644,6 +752,10 @@ priv fn write_table(d: Deck, s: Slide, x: Shape, mut b: docread.model.Builder) -
         if t.named(c, "gridCol") { edges.push(edges[edges.len() - 1] + coord(t, c, "w")) }
         c = t.next(c)
     }
+    let style = std.bytes.Bytes.new()
+    t.push_text(t.child(t.child(tbl, "tblPr"), "tableStyleId"), mut style)
+    // Styles without colours. Others are not read.
+    let plain = std.text.from_utf8_lossy(style.view_of()) is "" | "{2D5ABB26-0587-4C30-8999-92F81FD0307C}" | "{5940675A-B579-460E-94D1-54222C63F5DA}"
     let rows: Vec<Vec<docread.model.Cell>> = []
     let y = x.area.y0
     let widest: u64 = 0
@@ -667,15 +779,27 @@ priv fn write_table(d: Deck, s: Slide, x: Shape, mut b: docread.model.Builder) -
                 part: s.part, row: (rows.len() + 1).to_u32(), col: (i + 1).to_u32(),
                 x0: edges[std.num.min(i, edges.len() - 1)], y0: y, x1: edges[std.num.min(i + 1, edges.len() - 1)], y1: bottom,
             }
-            let text = if t.flag(tc, "hMerge") || t.flag(tc, "vMerge") { std.bytes.Bytes.new() } else { plain(t, t.child(tc, "txBody")) }
-            let own = text.into_vec()
-            let said = docread.opc.take_shapeless(mut own)
-            hide(mut b, .Shapeless, place, said)
-            if gone {
-                hide(mut b, why, place, std.text.from_utf8_lossy(own))
-                own.clear()
+            let out = std.bytes.Bytes.new()
+            let styles: Vec<docread.model.Styled> = []
+            let look = t.child(tc, "tcPr")
+            let paper: Option<u32> = .None
+            if t.child(look, "solidFill") != 0 {
+                let (rgb, alpha) = colour(d, s.master, t, t.child(look, "solidFill"))
+                if alpha == 1.0 { paper = rgb }
+            } else if plain && t.child(look, "gradFill") + t.child(look, "blipFill") + t.child(look, "pattFill") == 0 { paper = x.paper }
+            if !t.flag(tc, "hMerge") && !t.flag(tc, "vMerge") && t.child(tc, "txBody") != 0 {
+                for p in t.all(t.child(tc, "txBody"), "p") {
+                    if out.len() > 0 { out.push_byte('\n') }
+                    runs(d, s, t, p, PLAIN, 1.0, paper, place, mut b, mut out, mut styles)
+                }
             }
-            row.push(docread.model.Cell { text: std.text.from_utf8_lossy(own), place })
+            let text = out.into_str_lossy()
+            if gone {
+                hide(mut b, why, place, text)
+                text = ""
+                styles.clear()
+            }
+            row.push(docread.model.Cell { text, place, styles })
         }
         y = bottom
         rows.push(row)
@@ -684,133 +808,55 @@ priv fn write_table(d: Deck, s: Slide, x: Shape, mut b: docread.model.Builder) -
     whole
 }
 
-/// Writes a chart's title, then its numbers as a table: a row for each category and a column for each series.
+/// Writes a chart's title, then its numbers as a table.
 priv fn write_chart(mut p: docread.opc.Package, d: Deck, s: Slide, x: Shape, mut b: docread.model.Builder) fails { docread.opc.Error } {
     let node = d.trees[s.tree].child(d.trees[s.tree].child(d.trees[s.tree].child(x.node, "graphic"), "graphicData"), "chart")
-    let .Some(data) = p.part(docread.opc.with_id(s.rels, d.trees[s.tree].prefixed(node, "id")))? else { fail .WrongFormat }
-    let t = docread.opc.Tree.parse(move data, p.limits)?
-    let chart = t.root_child(0, "chart")
-    let gone = s.marked || x.marked || off_page(d, x.area)
-    let place = place_of(s.part, x.area)
-    if t.child(chart, "title") != 0 { put(mut b, gone, .Paragraph, place, plain(t, t.child(t.child(chart, "title"), "tx")).into_vec()) }
-    let rows: Vec<Vec<str>> = [[""]]
-    let plot = t.child(chart, "plotArea")
-    if plot == 0 { return }
-    for ser in t.all(plot, "ser") {
-        let name = points(t, t.child(ser, "tx"))
-        rows[0].push(if name.len() > 0 { name[0].clone() } else { "" })
-        let cats = points(t, t.child(ser, "cat"))
-        if cats.is_empty() { cats = points(t, t.child(ser, "xVal")) }
-        let vals = points(t, t.child(ser, "val"))
-        if vals.is_empty() { vals = points(t, t.child(ser, "yVal")) }
-        for i in 0..std.num.max(cats.len(), vals.len()) {
-            if rows.len() <= i + 1 { rows.push([""]) }
-            if i < cats.len() && rows[i + 1][0] == "" { rows[i + 1][0] = cats[i].clone() }
-            while rows[i + 1].len() < rows[0].len() - 1 { rows[i + 1].push("") }
-            rows[i + 1].push(if i < vals.len() { vals[i].clone() } else { "" })
-        }
-        if rows.len() * rows[0].len() > MAX_CHART_ROWS * 8 { break }
-    }
-    if rows.len() < 2 { return }
-    let table: Vec<Vec<docread.model.Cell>> = []
-    for r in 0..rows.len() {
-        let row: Vec<docread.model.Cell> = []
-        for c in 0..rows[r].len() {
-            let here = docread.model.Place { row: (r + 1).to_u32(), col: (c + 1).to_u32(), ..place }
-            if gone { hide(mut b, .Marked, here, rows[r][c]) }
-            row.push(docread.model.Cell { text: rows[r][c].clone(), place: here })
-        }
-        table.push(row)
-    }
-    if !gone { b.table(place, table) }
+    let .Some(data) = p.part(s.paths.lookup(d.trees[s.tree].prefixed(node, "id")) ?? "")? else { fail .WrongFormat }
+    docread.drawing.chart(docread.opc.Tree.parse(move data, p.limits)?).write(mut b, s.marked || x.marked || off_page(d, x.area), place_of(s.part, x.area))
 }
 
-/// The stored values under `n`, by number.
-priv fn points(t: docread.opc.Tree, n: u64) -> Vec<str> {
-    let out: Vec<str> = []
-    if n == 0 { return out }
-    let codes = t.all(n, "formatCode")
-    let format = docread.xlsx.Format.parse("General")
-    if codes.len() > 0 {
-        let code = std.bytes.Bytes.new()
-        t.push_text(codes[0], mut code)
-        format = docread.xlsx.Format.parse(code.into_str_lossy())
-    }
-    for p in t.all(n, "pt") {
-        let i = std.num.max(t.int(p, "idx") ?? 0, 0).to_u64()
-        if i >= MAX_CHART_ROWS { continue }
-        while out.len() <= i { out.push("") }
-        let v = std.bytes.Bytes.new()
-        t.push_text(t.child(p, "v"), mut v)
-        if codes.len() > 0 {
-            let shown: Vec<u8> = []
-            format.number(std.bytes.trim_ascii(v), false, mut shown)
-            out[i] = std.text.from_utf8_lossy(shown)
-        } else {
-            out[i] = v.into_str_lossy()
-        }
-    }
-    if out.is_empty() && t.child(n, "v") != 0 {
-        let v = std.bytes.Bytes.new()
-        t.push_text(t.child(n, "v"), mut v)
-        out.push(v.into_str_lossy())
-    }
-    out
-}
-
-/// Writes a diagram (SmartArt) as a list that follows its hierarchy.
+/// Writes a diagram (SmartArt) as a list.
 priv fn write_diagram(mut p: docread.opc.Package, d: Deck, s: Slide, x: Shape, mut b: docread.model.Builder) fails { docread.opc.Error } {
     let node = d.trees[s.tree].child(d.trees[s.tree].child(d.trees[s.tree].child(x.node, "graphic"), "graphicData"), "relIds")
-    let .Some(data) = p.part(docread.opc.with_id(s.rels, d.trees[s.tree].prefixed(node, "dm")))? else { fail .WrongFormat }
+    let .Some(data) = p.part(s.paths.lookup(d.trees[s.tree].prefixed(node, "dm")) ?? "")? else { fail .WrongFormat }
     let t = docread.opc.Tree.parse(move data, p.limits)?
-    let gone = s.marked || x.marked || off_page(d, x.area)
-    let place = place_of(s.part, x.area)
-    let by_id: Map<str, u64> = Map.new()
-    let nodes: Vec<u64> = []
-    let root = std.u64.MAX
-    for n in t.all(t.root_child(0, "ptLst"), "pt") {
-        let kind = t.attr(n, "type")
-        if kind != "" && kind != "node" && kind != "asst" && kind != "doc" { continue }
-        if kind == "doc" { root = nodes.len() }
-        by_id.insert(t.attr(n, "modelId"), nodes.len())
-        nodes.push(n)
+    docread.drawing.write_diagram(mut b, s.marked || x.marked || off_page(d, x.area), place_of(s.part, x.area), docread.drawing.diagram(t))
+}
+
+priv fn write_picture(d: Deck, s: Slide, x: Shape, mut b: docread.model.Builder) {
+    let t = d.trees.view_of()[s.tree]
+    let text = ""
+    let c = t.first(x.node)
+    while c != 0 {
+        if t.child(c, "cNvPr") != 0 { text = docread.drawing.described(t.attr(t.child(c, "cNvPr"), "descr")) }
+        c = t.next(c)
     }
-    // Parent, place among its children, child.
-    let links: Vec<(u64, i64, u64)> = []
-    for n in t.all(t.root_child(0, "cxnLst"), "cxn") {
-        if t.attr(n, "type") != "" && t.attr(n, "type") != "parOf" { continue }
-        if by_id.lookup(t.attr(n, "srcId")) is .Some(a) { if by_id.lookup(t.attr(n, "destId")) is .Some(c) { links.push((a, t.int(n, "srcOrd") ?? 0, c)) } }
-    }
-    std.sort.sort_by_key(mut links) { l => l.1 }
-    std.sort.sort_by_key(mut links) { l => l.0 }
-    let done: Vec<bool> = Vec.filled(nodes.len(), false)
-    let open: Vec<(u64, u8)> = []
-    if root != std.u64.MAX { open.push((root, 0)) }
-    let next: u64 = 0
-    loop {
-        if open.is_empty() {
-            // Points that hang from nothing.
-            while next < nodes.len() && done[next] { next += 1 }
-            if next == nodes.len() { break }
-            open.push((next, 1))
+    docread.drawing.write_picture(mut b, s.marked || x.marked || off_page(d, x.area), place_of(s.part, x.area), text)
+}
+
+/// Writes the comments on a slide, with their replies, in both forms that PowerPoint has had.
+priv fn write_comments(mut p: docread.opc.Package, d: Deck, s: Slide, path: str, mut b: docread.model.Builder) fails { docread.opc.Error } {
+    let .Some(data) = p.part(path)? else { fail .WrongFormat }
+    let t = docread.opc.Tree.parse(move data, p.limits)?
+    for n in t.all(0, "cm") {
+        let all: Vec<u64> = [n]
+        if t.child(n, "replyLst") != 0 { for r in t.all(t.child(n, "replyLst"), "reply") { all.push(r) } }
+        for c in all {
+            let text = docread.drawing.text(t, t.child(c, "txBody"))
+            if t.child(c, "text") != 0 {
+                let own = std.bytes.Bytes.new()
+                t.push_text(t.child(c, "text"), mut own)
+                text = own.into_str_lossy()
+            }
+            if text.trim() == "" { continue }
+            let author = d.authors.lookup(t.attr(c, "authorId")) ?? ""
+            if author != "" { text = "$author: $text" }
+            if s.marked {
+                hide(mut b, .Marked, docread.model.Place { part: s.part }, text)
+                continue
+            }
+            b.block(.Note, docread.model.Place { part: s.part }, text, [])
         }
-        let (i, level) = open[open.len() - 1]
-        open.truncate(open.len() - 1)
-        if done[i] { continue }
-        done[i] = true
-        let text = plain(t, t.child(nodes[i], "t"))
-        let blank = std.bytes.trim_ascii(text).is_empty()
-        if !blank { put(mut b, gone, .Item { level: if level > 0 { level - 1 } else { 0 }, number: 0 }, place, text.into_vec()) }
-        let lo: u64 = 0
-        let hi = links.len()
-        while lo < hi {
-            let mid = (lo + hi) / 2
-            if links[mid].0 < i { lo = mid + 1 } else { hi = mid }
-        }
-        let end = lo
-        while end < links.len() && links[end].0 == i { end += 1 }
-        let deeper: u8 = if blank && level > 0 { level } else { std.num.min(level + 1, 9) }
-        for k in 0..end - lo { open.push((links[end - 1 - k].2, deeper)) }
     }
 }
 
@@ -818,7 +864,10 @@ priv fn write_notes(mut p: docread.opc.Package, s: Slide, path: str, mut b: docr
     let .Some(data) = p.part(path)? else { fail .WrongFormat }
     let t = docread.opc.Tree.parse(move data, p.limits)?
     for n in t.all(t.child(t.root_child(0, "cSld"), "spTree"), "sp") {
-        let ph = t.child(t.child(t.child(n, "nvSpPr"), "nvPr"), "ph")
-        if ph != 0 && t.attr(ph, "type") == "body" { put(mut b, s.marked, .Note, docread.model.Place { part: s.part }, plain(t, t.child(n, "txBody")).into_vec()) }
+        let text = docread.drawing.text(t, t.child(n, "txBody"))
+        if is_footer(t, n) { run_along(mut b, s.part, text) }
+        // A shape of its own with a field in it is a page number.
+        let role = kind_of_placeholder(t, n) ?? (if t.all(n, "fld").is_empty() { "body" } else { "sldNum" })
+        if role == "body" { put(mut b, s.marked, .Note, docread.model.Place { part: s.part }, std.bytes.of_str(text), []) }
     }
 }

@@ -1,0 +1,324 @@
+namespace docread.xls
+
+priv fn put(mut v: Vec<u8>, kind: u32, body: [u8]) {
+    v.push_u16_le(kind.to_u16())
+    v.push_u16_le(body.len.to_u16())
+    v.push_bytes(body)
+}
+
+/// Numbers of two bytes.
+priv fn words(list: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in list { out.push_u16_le(x.to_u16()) }
+    out
+}
+
+priv fn join(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = a.to_vec()
+    out.push_bytes(b)
+    out
+}
+
+/// An Excel 97 workbook: records before the sheets, and the state, name and records of each sheet.
+priv fn book(globals: [u8], sheets: [(u32, str, Vec<u8>)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put(mut out, 0x809, words([0x600, 5, 0, 0]))
+    out.push_bytes(globals)
+    let at = out.len()
+    for s in sheets { at += 12 + s.1.len() }
+    at += 4
+    for s in sheets {
+        let b: Vec<u8> = []
+        b.push_u32_le(at.to_u32())
+        b.push_u16_le(s.0.to_u16())
+        b.push(s.1.len().to_u8())
+        b.push(0)
+        b.push_str(s.1)
+        put(mut out, BOUNDSHEET, b)
+        at += s.2.len() + 16
+    }
+    put(mut out, EOF, [])
+    for s in sheets {
+        put(mut out, 0x809, words([0x600, 16, 0, 0]))
+        out.push_bytes(s.2)
+        put(mut out, EOF, [])
+    }
+    out
+}
+
+priv fn open(data: [u8]) -> docread.opc.Reading fails { Error } { read(data, docread.opc.Limits {}, .None)? }
+
+priv fn one(globals: [u8], sheet: [u8]) -> docread.model.Document fails { Error } { open(book(globals, [(0, "S", sheet.to_vec())]))?.document }
+
+/// A cell of Excel 97: its row, column and format, then its value.
+priv fn add(mut v: Vec<u8>, kind: u32, row: u32, col: u32, style: u32, value: [u8]) { put(mut v, kind, join(words([row, col, style]), value)) }
+
+priv fn real(x: f64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(x.to_bits())
+    out
+}
+
+test "shared strings that go on in the next record, where the width of characters may change" {
+    let g: Vec<u8> = []
+    // "abcd", cut after "ab", where the rest has two bytes for each character. Then "fin" with a run of bold text.
+    put(mut g, SST, b"\x02\0\0\0\x02\0\0\0\x04\0\x00ab")
+    put(mut g, CONTINUE, b"\x01c\0\x16\x04\x03\0\x08\x01\0fin\0\0\x01\0")
+    let s: Vec<u8> = []
+    add(mut s, LABELSST, 0, 0, 0, b"\0\0\0\0")
+    add(mut s, LABELSST, 0, 1, 0, b"\x01\0\0\0")
+    assert one(g, s)?.text == "# S\n\n| abcЖ | fin |\n| --- | --- |\n"
+}
+
+test "numbers in every record, in their formats" {
+    let g: Vec<u8> = []
+    put(mut g, DATE_1904, b"\x01\0")
+    put(mut g, 0x41E, b"\xA4\0\x04\0\x000.0x")
+    for id in [0u32, 14, 164] { put(mut g, 0xE0, join(words([0, id]), [0; 16])) }
+    let s: Vec<u8> = []
+    add(mut s, 0x203, 0, 0, 0, real(1.5))
+    add(mut s, 0x203, 0, 1, 1, real(366.0))
+    add(mut s, RK, 0, 2, 2, b"\x0B\x30\0\0")
+    // Three cells in one: 1, 2.5 and a cell with a format nobody defined.
+    put(mut s, MULRK, join(words([1, 0]), b"\0\0\x06\0\0\0\x02\0\x00\x00\x04\x40\x09\0\x0E\0\0\0\x02\0"))
+    add(mut s, 0x205, 2, 0, 0, b"\x01\0")
+    add(mut s, 0x205, 2, 1, 0, b"\x07\x01")
+    assert one(g, s)?.text == "# S\n\n| 1.5 | 1905-01-01 | 30.7x |\n| --- | --- | --- |\n| 1 | 2.5x | 3 |\n| TRUE | #DIV/0! | |\n"
+}
+
+test "formulas show what the file says they gave, and are never worked out" {
+    let s: Vec<u8> = []
+    // After the result come flags and the formula: here a number, a text, an error and a truth value.
+    // The second is a DDE link, the third points to another workbook.
+    add(mut s, 0x06, 0, 0, 0, join(real(7.0), b"\0\0\0\0\0\0\x03\0\x1E\x01\0"))
+    add(mut s, 0x06, 0, 1, 0, b"\0\0\0\0\0\0\xFF\xFF\0\0\0\0\0\0\x07\0\x39\0\0\x01\0\0\0")
+    put(mut s, 0x207, b"\x05\0\0saved")
+    add(mut s, 0x06, 1, 0, 0, b"\x02\0\x17\0\0\0\xFF\xFF\0\0\0\0\0\0\x07\0\x3A\0\0\0\0\0\0")
+    add(mut s, 0x06, 1, 1, 0, b"\x01\0\x01\0\0\0\xFF\xFF\0\0\0\0\0\0\0\0")
+    assert one([], s)?.text == "# S\n\n| 7 | saved |\n| --- | --- |\n| #REF! | TRUE |\n"
+}
+
+test "what is hidden stays out of the text" {
+    let s: Vec<u8> = []
+    put(mut s, COLINFO, words([1, 1, 2000, 0, 1, 0]))
+    // One row is marked, and one has a height of one point.
+    put(mut s, 0x208, words([1, 0, 4, 255, 0, 0, 0x20, 0]))
+    put(mut s, 0x208, words([4, 0, 4, 20, 0, 0, 0x40, 0]))
+    add(mut s, 0x203, 4, 0, 0, real(8.0))
+    for c in 0u32..3 { add(mut s, 0x203, 0, c, 0, real(c.to_f64() + 1.0)) }
+    add(mut s, 0x203, 1, 0, 0, real(4.0))
+    add(mut s, 0x203, 2, 0, 0, real(5.0))
+    add(mut s, 0x203, 2, 2, 0, real(6.0))
+    put(mut s, MERGED, words([1, 2, 2, 0, 2]))
+    let other: Vec<u8> = []
+    add(mut other, 0x203, 0, 0, 0, real(7.0))
+    let d = open(book([], [(0, "S", s), (1, "Gone", other)]))?.document
+    assert d.text == "# S\n\n| 1 | 3 |\n| --- | --- |\n| 5 | |\n"
+    assert [h.text.clone() for h in d.hidden] == ["2", "4", "6", "8", "7"]
+    assert d.parts.len() == 2 && d.hidden[4].place.part == 2
+}
+
+/// A link of the first cell of row `row`.
+priv fn link(mut s: Vec<u8>, row: u32, url: str) {
+    add(mut s, 0x204, row, 0, 0, join(b"\x04\0\0", b"text"))
+    let b = words([row, row, 0, 0])
+    b.push_bytes([0; 16])
+    b.push_u32_le(2)
+    b.push_u32_le(3)
+    b.push_bytes(b"\xE0\xC9\xEA\x79\xF9\xBA\xCE\x11\x8C\x82\x00\xAA\x00\x4B\xA9\x0B")
+    b.push_u32_le((url.len() * 2).to_u32())
+    for c in std.bytes.of_str(url) { b.push_u16_le(c.to_u16()) }
+    put(mut s, HLINK, b)
+}
+
+test "links to the web are links, and others are text" {
+    let s: Vec<u8> = []
+    link(mut s, 0, "https://a.example/")
+    link(mut s, 2, "javascript:alert(1)")
+    link(mut s, 4, "file://host/share")
+    assert one([], s)?.text == "# S\n\n[text](https://a.example/)\n\ntext\n\ntext\n"
+}
+
+test "comments, text boxes and page headers" {
+    let s: Vec<u8> = []
+    put(mut s, HEADER, b"\x08\0\0&LA&RB&P")
+    add(mut s, 0x203, 0, 0, 0, real(1.0))
+    // A comment on A1, whose text is kept as that of object 9, and a box without one over C5.
+    put(mut s, DRAWING, join(b"\0\0\x10\xF0\x12\0\0\0", words([0, 2, 0, 4, 0, 3, 0, 5, 0])))
+    put(mut s, OBJ, words([0x15, 18, 6, 1]))
+    put(mut s, TXO, words([0, 0, 0, 0, 0, 3, 0, 0, 0]))
+    put(mut s, CONTINUE, b"\0box")
+    put(mut s, OBJ, words([0x15, 18, 0x19, 9]))
+    put(mut s, TXO, words([0, 0, 0, 0, 0, 4, 0, 0, 0]))
+    put(mut s, CONTINUE, b"\0note")
+    put(mut s, NOTE, words([0, 0, 0, 9, 0]))
+    let d = one([], s)?
+    assert d.text.starts_with("# S\n\n1\n\nbox\n\n") && d.text.contains("A1: note")
+    let box = d.blocks[2].place
+    assert box.row == 5 && box.col == 3
+    assert [r.text.clone() for r in d.running] == ["A", "B"]
+}
+
+/// The object and the one letter of text that belong to the last shape.
+priv fn letter(mut s: Vec<u8>, c: u8) {
+    put(mut s, OBJ, words([0x15, 18, 6, 1]))
+    put(mut s, TXO, words([0, 0, 0, 0, 0, 1, 0, 0, 0]))
+    put(mut s, CONTINUE, [0, c])
+}
+
+test "boxes that are hidden, alone or with their group, are hidden text" {
+    let s: Vec<u8> = []
+    // A shape with a property: seen, or hidden.
+    put(mut s, DRAWING, b"\x0F\0\x04\xF0\x0E\0\0\0\x13\0\x0B\xF0\x06\0\0\0\xBF\x03\0\0\x02\0")
+    letter(mut s, 'a')
+    put(mut s, DRAWING, b"\x0F\0\x04\xF0\x0E\0\0\0\x13\0\x0B\xF0\x06\0\0\0\xBF\x03\x02\0\x02\0")
+    letter(mut s, 'b')
+    // A hidden group of one shape, and a shape after it.
+    put(mut s, DRAWING, b"\x0F\0\x03\xF0\x26\0\0\0\x0F\0\x04\xF0\x16\0\0\0\x01\0\x09\xF0\0\0\0\0\x13\0\x0B\xF0\x06\0\0\0\xBF\x03\x02\0\x02\0\x0F\0\x04\xF0\0\0\0\0")
+    letter(mut s, 'c')
+    put(mut s, DRAWING, b"\x0F\0\x04\xF0\0\0\0\0")
+    letter(mut s, 'd')
+    let d = one([], s)?
+    assert d.text == "# S\n\na\n\nd\n"
+    assert [h.text.clone() for h in d.hidden] == ["b", "c"]
+}
+
+test "the numbers that a chart sheet keeps are no cells" {
+    let s: Vec<u8> = []
+    add(mut s, 0x203, 0, 0, 0, real(1.0))
+    let data = book([], [(0, "S", s.clone()), (0x200, "C", s.clone())])
+    // The second sheet says that it is a chart.
+    let last = data.len() - s.len() - 10
+    data[last] = 0x20
+    let d = open(data)?.document
+    assert d.text == "# S\n\n1\n" && d.parts.len() == 2
+}
+
+test "Excel 95 with Russian text, and Excel 2 without a list of sheets" {
+    let d: Vec<u8> = []
+    put(mut d, 0x809, words([0x500, 5, 0, 0]))
+    put(mut d, CODEPAGE, words([1251]))
+    put(mut d, BOUNDSHEET, b"\x22\0\0\0\0\0\x01\xCB")
+    put(mut d, EOF, [])
+    put(mut d, 0x809, words([0x500, 16, 0, 0]))
+    add(mut d, 0x204, 0, 0, 0, b"\x03\0\xC4\xE0!")
+    put(mut d, EOF, [])
+    assert open(d)?.document.text == "# Л\n\nДа!\n"
+    let old: Vec<u8> = []
+    put(mut old, 0x09, words([2, 16]))
+    put(mut old, 0x1E, b"\x04#0.0")
+    put(mut old, 0x1E, b"\x04#0%")
+    // Its cells say the format themselves: the second one here.
+    put(mut old, 0x02, b"\0\0\0\0\0\x01\0\x02\0")
+    put(mut old, 0x04, b"\0\0\x01\0\0\0\0\x02hi")
+    put(mut old, EOF, [])
+    assert open(old)?.document.text == "| 200% | hi |\n| --- | --- |\n"
+}
+
+/// What a password check says for the salt 0, 1, 2 ... 15.
+const SALT: [u8] = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F"
+
+priv fn api(version: [u8], cipher: u32, proof: [u8]) -> Vec<u8> {
+    let b = version.to_vec()
+    for x in [4u32, 32, 4, 0, cipher, 0x8004, 128, 1, 0, 0, 16] { b.push_u32_le(x) }
+    b.push_bytes(SALT)
+    b.push_bytes(proof[..16])
+    b.push_u32_le(20)
+    b.push_bytes(proof[16..])
+    b
+}
+
+/// Encrypts all that is, with the keys for the first and second 1024 bytes.
+priv fn lock(data: [u8], keys: [[u8]; 2]) -> Vec<u8> {
+    let zeros: [u8; 1024] = [0; 1024]
+    let pad = docread.pdf.rc4(keys[0], zeros[0..])
+    pad.push_bytes(docread.pdf.rc4(keys[1], zeros[0..]))
+    let out = data.to_vec()
+    let at: u64 = 0
+    while record(data, mut at) is .Some(r) {
+        if r.opens() || r.kind == FILEPASS { continue }
+        for i in (if r.kind == BOUNDSHEET { r.from + 4 } else { r.from })..r.to { out[i] = out[i] ^ pad[i] }
+    }
+    out
+}
+
+// The keys and proofs below come from another program.
+test "a workbook locked with Excel's own password opens, and with another one does not" {
+    let s: Vec<u8> = []
+    for i in 0u32..80 { add(mut s, 0x203, i, 0, 0, real(i.to_f64())) }
+    let proof = b"\x45\xB9\x0A\x41\x90\x22\x42\x3E\xB8\x80\xF3\x65\x29\x34\x34\xDF\x57\x1C\x82\x63\xF6\x48\xC8\xD0\x0F\x8C\x5E\x46\x22\x56\xD1\xF0"
+    let old: Vec<u8> = []
+    put(mut old, FILEPASS, join(b"\x01\0\x01\0\x01\0", join(SALT, proof)))
+    let data = lock(book(old, [(0, "S", s.clone())]), [b"\xE0\xF0\xF3\xAB\x5B\x2C\x55\xA6\xFF\xF6\xD9\x9A\xE3\x06\x91\xFB", b"\xCD\xB2\x35\xC5\x84\xCC\x32\x83\xC7\x4F\x39\x70\xBA\xAC\x00\x43"])
+    assert open(data)?.document.text.contains("79")
+    let new: Vec<u8> = []
+    put(mut new, FILEPASS, api(b"\x01\0\x02\0\x02\0", RC4, b"\xE4\x60\xE6\xD1\x95\x5C\x90\x9D\x2F\x6F\x2D\x8D\x83\xB3\x45\x45\x94\xFB\x67\x32\x88\x20\x21\xEE\xD7\x09\xF7\x6B\xE8\xE3\xFA\xE0\x33\x91\x6D\xB9"))
+    data = lock(book(new, [(0, "S", s)]), [b"\xAC\x2A\x7B\x17\x24\x74\xC7\x9C\x0B\x12\x92\xE5\x58\xDF\xD9\xB1", b"\xF5\x64\x8B\xFC\xF2\xDC\x15\xFF\x7D\xD4\x17\xB6\xAF\x54\x2B\xCB"])
+    assert open(data)?.document.text.contains("79")
+    // Another salt, so another password.
+    data[70] = data[70] ^ 1
+    assert (try open(data)) is .Err(.Encrypted)
+}
+
+test "sheets that share their bytes, and counts that are not true, stay bounded" {
+    let s: Vec<u8> = []
+    for i in 0u32..400 { add(mut s, 0x203, i, 0, 0, real(1.0)) }
+    let many: Vec<(u32, str, Vec<u8>)> = [(0, "S", s)]
+    for _ in 0..300 { many.push((0, "S", [])) }
+    let data = book([], many)
+    let at: u64 = 0
+    let first: u32 = 0
+    while record(data, mut at) is .Some(r) {
+        if r.kind != BOUNDSHEET { continue }
+        if first == 0 { first = docread.ole.u32_at(data, r.from) }
+        for i in 0u64..4 { data[r.from + i] = (first >> (i * 8).to_u32() & 255).to_u8() }
+    }
+    let r = open(data)?
+    assert r.warnings.len() == 1 && r.warnings[0] is .Truncated
+    assert r.document.blocks.len() < 20
+    let g: Vec<u8> = []
+    put(mut g, SST, b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00ab")
+    let t: Vec<u8> = []
+    add(mut t, LABELSST, 0, 0, 0, b"\0\0\0\0")
+    add(mut t, LABELSST, 1, 0, 0, b"\xFF\xFF\xFF\xFF")
+    assert one(g, t)?.text == "# S\n\nab\n"
+}
+
+test "many cells and comments cannot multiply one long text" {
+    let s: Vec<u8> = []
+    put(mut s, OBJ, words([0x15, 18, 0x19, 9]))
+    put(mut s, TXO, words([0, 0, 0, 0, 0, 4, 0, 0, 0]))
+    put(mut s, CONTINUE, b"\0note")
+    for i in 0u32..3 { put(mut s, NOTE, words([i, 0, 0, 9, 0])) }
+    for _ in 0..9 { put(mut s, HEADER, b"\x04\0\0&A&A") }
+    let d = one([], s)?
+    assert d.text.split("note").len() == 2 && d.running.len() == 6
+    let g: Vec<u8> = []
+    let long: Vec<u8> = b"\x01\0\0\0\x01\0\0\0\xE8\x03\x00".to_vec()
+    for _ in 0..1000 { long.push('a') }
+    put(mut g, SST, long)
+    let t: Vec<u8> = []
+    for i in 0u32..99 { add(mut t, LABELSST, i, 0, 0, b"\0\0\0\0") }
+    let r = read(book(g, [(0, "S", t.clone()), (0, "T", t)]), docread.opc.Limits { text_bytes: 50_000 }, .None)?
+    assert r.warnings.len() == 1 && r.warnings[0] is .Truncated
+    assert r.document.text.len() < 53_000
+}
+
+test "tables and conditional formats tell where they are" {
+    let s: Vec<u8> = []
+    put(mut s, CONDFMT, words([1, 0, 0, 9, 0, 9, 2, 0, 1, 2, 2, 5, 5, 0, 0]))
+    put(mut s, CONDFMT_12, words([0x879, 1, 7, 7, 1, 1, 1, 0, 7, 7, 1, 1, 1, 7, 7, 1, 1]))
+    put(mut s, TABLE, words([0x872, 1, 3, 4, 1, 2, 5, 0, 0, 0]))
+    let data = book([], [(0, "S", s)])
+    let out = docread.xlsx.Sheet.new()
+    let steps = data.len()
+    let _ = read_sheet(data, globals(data, .None).tabs[0].at, globals(data, .None), 100, mut steps, mut out)
+    assert [(a.row0, a.row1, a.col0, a.col1) for a in out.painted] == [(1, 2, 3, 3), (6, 6, 1, 1), (8, 8, 2, 2), (4, 5, 2, 3)]
+}
+
+test "what is inside the properties of a shape is not read as shapes" {
+    let drawn = Drawn { row: 0, col: 0, kind: 0, id: 0, texts: Map.new(), notes: [] }
+    // Properties of version 15, which says that there is more inside, and an anchor in them.
+    anchor(words([0x0F, 0xF00B, 26, 0, 0, 0xF010, 18, 0, 0, 7, 0, 7, 0, 0, 0, 0, 0]), mut drawn)
+    assert drawn.row == 0
+}

@@ -1,9 +1,6 @@
 /// Stream filters: Flate, LZW, ASCIIHex, ASCII85, RunLength, and the PNG/TIFF predictors.
 namespace docread.pdf
 
-/// The most one stream may expand to, so a small file cannot exhaust memory.
-const MAX_STREAM: u64 = 268_435_456
-
 /// One step of decoding a stream.
 @derive(Copy)
 pub enum Filter {
@@ -33,23 +30,31 @@ pub struct Stored {
     filters: Vec<Filter>
 }
 
-pub fn Stored.open(s: Stored) -> Vec<u8> { decode(s.bytes, s.filters) }
+pub fn Stored.open(s: Stored, mut work: u64) -> Vec<u8> { decode(s.bytes, s.filters, MAX_FONT, mut work) }
 
-/// Undoes `filters` in order.
-pub fn decode(raw: [u8], filters: Vec<Filter>) -> Vec<u8> {
-    if filters.is_empty() { return raw.to_vec() }
-    let cur = apply(raw, filters[0])
-    for i in 1..filters.len() { cur = apply(cur, filters[i]) }
-    cur
+/// The most that a font's own program may unpack to.
+const MAX_FONT: u64 = 67_108_864
+
+/// Undoes `filters` in order, as far as the result stays below about `most` bytes. Takes the steps from `work`.
+pub fn decode(raw: [u8], filters: Vec<Filter>, most: u64, mut work: u64) -> Vec<u8> {
+    let cur: Option<Vec<u8>> = .None
+    for f in filters {
+        if f is .Same { continue }
+        let from = match cur { .Some(c) => c.len(), .None => raw.len() }
+        let next = match cur { .Some(c) => apply(c, f, most, mut work), .None => apply(raw, f, most, mut work) }
+        spend(mut work, 1 + (from + next.len()) / 16)
+        cur = .Some(next)
+    }
+    cur ?? raw.to_vec()
 }
 
-priv fn apply(raw: [u8], f: Filter) -> Vec<u8> {
+priv fn apply(raw: [u8], f: Filter, most: u64, mut work: u64) -> Vec<u8> {
     match f {
-        .Flate { undo } => unpredict(flate(raw), undo),
-        .Lzw { early, undo } => unpredict(lzw(raw, early), undo),
+        .Flate { undo } => unpredict(flate(raw, most, mut work), undo),
+        .Lzw { early, undo } => unpredict(lzw(raw, early, most), undo),
         .Hex => ascii_hex(raw),
-        .Base85 => ascii85(raw),
-        .Runs => run_length(raw),
+        .Base85 => ascii85(raw, most),
+        .Runs => run_length(raw, most),
         .Same => raw.to_vec(),
         .Opaque => [],
     }
@@ -82,27 +87,28 @@ priv fn Predictor.of(parms: Vec<Dict>, i: u64) -> Predictor {
 }
 
 /// Inflates zlib data. A damaged or truncated stream yields the bytes decoded before the fault.
-pub fn flate(raw: [u8]) -> Vec<u8> {
+pub fn flate(raw: [u8], most: u64, mut work: u64) -> Vec<u8> {
     let out: Vec<u8> = []
-    let opts = std.compress.deflate.Options { max_out: MAX_STREAM, size_hint: std.num.min(raw.len() * 4, MAX_STREAM) }
+    let opts = std.compress.deflate.Options { max_out: most, size_hint: std.num.min(raw.len() * 4, most) }
     if (try std.compress.deflate.inflate_zlib_into(raw, opts, mut out)).is_ok() { return out }
     // Past the header, a zlib stream is raw deflate. Some producers leave the header off.
     if raw.len() > 2 && (raw[0] & 15) == 8 && (raw[0].to_u64() * 256 + raw[1].to_u64()) % 31 == 0 {
-        salvage(raw[2..], opts)
+        salvage(raw[2..], opts, mut work)
     } else {
-        salvage(raw, opts)
+        salvage(raw, opts, mut work)
     }
 }
 
 /// What can be decoded of a raw deflate stream that is cut short or goes bad partway.
-priv fn salvage(raw: [u8], opts: std.compress.deflate.Options) -> Vec<u8> {
+priv fn salvage(raw: [u8], opts: std.compress.deflate.Options, mut work: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     if inflate_part(raw, opts, mut out) { return out }
     // A cut stream decodes up to the cut but a bad one fails whole, so find the longest good start.
     let good: u64 = 0
     let bad = raw.len()
-    while good + 1 < bad {
+    while good + 1 < bad && work > 0 {
         let mid = good + (bad - good) / 2
+        spend(mut work, (mid + out.len()) / 16)
         if inflate_part(raw[..mid], opts, mut out) { good = mid } else { bad = mid }
     }
     let _ = inflate_part(raw[..good], opts, mut out)
@@ -121,12 +127,12 @@ pub fn ascii_hex(raw: [u8]) -> Vec<u8> {
     out
 }
 
-pub fn ascii85(raw: [u8]) -> Vec<u8> {
+pub fn ascii85(raw: [u8], most: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     let acc: u64 = 0
     let k: u64 = 0
     for c in raw {
-        if c == '~' { break }
+        if c == '~' || out.len() > most { break }
         if c == 'z' && k == 0 {
             for _ in 0..4 { out.push(0) }
             continue
@@ -155,11 +161,11 @@ priv fn push_be(acc: u64, count: u64, mut out: Vec<u8>) {
     }
 }
 
-pub fn run_length(raw: [u8]) -> Vec<u8> {
+pub fn run_length(raw: [u8], most: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     let n = raw.len()
     let at: u64 = 0
-    while at < n && out.len() < MAX_STREAM {
+    while at < n && out.len() < most {
         let c = raw[at].to_u64()
         at += 1
         if c == 128 { break }
@@ -176,7 +182,7 @@ pub fn run_length(raw: [u8]) -> Vec<u8> {
 }
 
 /// LZW with 9 to 12 bit codes, most significant bit first. `early` is PDF's /EarlyChange.
-pub fn lzw(raw: [u8], early: u64) -> Vec<u8> {
+pub fn lzw(raw: [u8], early: u64, most: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     // Entry `c` is the output bytes [starts[c], starts[c] + lens[c]).
     let starts: Vec<u64> = Vec.filled(4097, 0)
@@ -201,7 +207,7 @@ pub fn lzw(raw: [u8], early: u64) -> Vec<u8> {
             has_prev = false
             continue
         }
-        if out.len() > MAX_STREAM { break }
+        if out.len() > most { break }
         let start = out.len()
         if code < 256 {
             out.push(code.to_u8())

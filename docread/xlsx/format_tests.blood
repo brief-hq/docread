@@ -8,6 +8,7 @@ priv fn shown(raw: str, code: str) -> str {
 
 test "General keeps Excel's digits" {
     assert shown("0.30000000000000004", "General") == "0.3"
+    assert shown("1e-9223372036854775808", "General").len() > 0
     assert shown("1234567.891234", "General") == "1234567.891"
     assert shown("0.33333333333333331", "General") == "0.333333333"
     assert shown("-5", "General") == "-5"
@@ -33,6 +34,7 @@ test "digits, groups, percent and currency" {
     assert shown("12345", "0.00E+00") == "1.23E+04"
     assert shown("99999", "0.0E+0") == "1.0E+5"
     assert shown("1.25", "# ?/?") == "1 1/4"
+    assert shown("0.97", "# ??/??") == "32/33"
     assert shown("-3.14159265358979", "0;\\-# #/#####") == "-3 14093/99532"
     assert shown("0.75", "?/4") == "3/4"
     assert shown("5551234567", "(000) 000-0000") == "(555) 123-4567"
@@ -49,4 +51,12 @@ test "dates and times" {
     assert shown("0.000011574", "mm:ss.0") == "00:01.0"
     assert shown("45291.999999", "yyyy-mm-dd hh:mm:ss") == "2024-01-01 00:00:00"
     assert shown("-1", "yyyy") == "-1"
+}
+
+test "a format that is longer than Excel allows counts as none, and a long denominator has a limit" {
+    let long = "0"
+    for _ in 0..255 { long.push(",") }
+    assert shown("1234567.5", long) == "1234567.5"
+    assert shown("1.5", "#/9000000000000000000000000000000") == "1350000/900000"
+    assert shown("1234567", "#,##0,") == "1,235"
 }

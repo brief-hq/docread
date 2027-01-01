@@ -1,16 +1,18 @@
-/// The visible text of a Word document (`.docx`).
+/// Word documents (`.docx`, `.docm`, `.dotx`).
 namespace docread.docx
 
 @derive(Copy)
 pub struct Limits {
     /// Most files inside the document.
-    pub entries: u64 = 16_384
-    /// Most bytes one XML part may unpack to. At most five parts are unpacked.
-    pub part_bytes: u64 = 67_108_864
+    pub entries: u64 = 65_536
+    /// Most bytes one XML part may unpack to.
+    pub part_bytes: u64 = 134_217_728
+    /// Most bytes all parts together may unpack to.
+    pub total_bytes: u64 = 536_870_912
     /// Most bytes of text returned. Longer text is cut and gets a warning.
     pub text_bytes: u64 = 67_108_864
-    /// Most XML elements inside one another.
-    pub depth: u64 = 512
+    /// Most XML elements inside one another, without counting those that are skipped.
+    pub depth: u64 = 65_536
 }
 
 @derive(Copy, Eq, Show)
@@ -22,9 +24,9 @@ pub enum Error {
     /// A Word 97-2003 `.doc` or another OLE file.
     LegacyDoc
     /// The ZIP container is damaged or over a limit.
-    Zip { error: zip.Error }
-    /// A part isn't well-formed XML in UTF-8 or UTF-16. `at` is in the part as UTF-8.
-    BadXml { at: u64 }
+    Zip { error: docread.unzip.Error }
+    /// Nothing could be read before the part stopped being well-formed XML in UTF-8 or UTF-16.
+    BadXml
     TooDeep
 }
 
@@ -35,8 +37,12 @@ pub enum Warning {
     HiddenText
     /// A symbol font character without a Unicode equivalent became U+FFFD.
     UnknownSymbol
-    /// Another document is embedded in place (`w:altChunk`). Its text was left out.
+    /// Another document is embedded in this one. Its text was left out.
     EmbeddedDocument
+    /// A chart or diagram was left out.
+    Drawing
+    /// A part is missing or damaged. What could be read of it is there.
+    Damaged
     /// The text reached `Limits.text_bytes`.
     Truncated
 }
@@ -49,11 +55,11 @@ pub struct Text {
 /// The text of the document body, then its footnotes and endnotes in the order they are cited.
 ///
 /// Every paragraph and table row ends with a newline, and a tab separates the cells of a row.
-/// Tracked changes are read as accepted. Headers, footers, comments and list numbers are left out.
+/// Tracked changes are read as accepted. Headers, footers, comments, charts and list numbers are left out.
 pub fn text(data: [u8], limits: Limits) -> Text fails { Error } {
-    let (archive, main, options) = unpack(data, limits)?
+    let (p, main) = open(data, limits)?
     let story = Story.new()
-    tell(mut story, archive, main, options, limits)?
+    tell(mut story, mut p, main, limits)?
     let out = story.out
     if out.len() > limits.text_bytes {
         out.truncate(std.bytes.utf8_safe_prefix_len(out, limits.text_bytes))
@@ -67,194 +73,162 @@ pub struct Reading {
     pub document: docread.model.Document
     /// Hidden text is in `document.hidden`, so there is no `Warning.HiddenText`.
     pub warnings: Vec<Warning>
-    /// The file has comments, which are left out.
-    pub comments: bool
-    /// The file has page headers or footers, which are left out.
-    pub headers: bool
 }
 
-/// The document as Markdown: headings, lists with the numbers Word shows, tables, web links and notes.
+/// The document as Markdown: headings, lists with the numbers Word shows, tables, charts, links, notes and comments.
 ///
 /// Tracked changes are read as accepted. Text that Word does not show, or that no one could see, is in
-/// `document.hidden`. Pages are not known, so a `Place` only has the row and column of a table cell.
+/// `document.hidden`, and page headers and footers are in `document.running`. Pages are not known, so a `Place` only
+/// has the row and column of a table cell.
 pub fn read(data: [u8], limits: Limits) -> Reading fails { Error } {
-    let (archive, main, options) = unpack(data, limits)?
-    let (dir, rels_name) = rels_of(main)
-    let a = Around { targets: Map.new(), styles: "", numbering: "", comments: false, headers: false }
+    let (p, main) = open(data, limits)?
+    let rels = p.rels(main) catch { _ => [] }
     // Without these parts the text is still good, so damage in them does not matter.
-    let _ = try a.load(archive, rels_name, dir, options)
-    let styles = (try loaded_styles(archive, a.styles, options)).ok() ?? Styles.new()
-    let numbers = (try loaded_numbers(archive, a.numbering, options)).ok() ?? Numbering.new()
+    let styles = Styles.new()
+    let numbers = Numbering.new()
+    let found = p.part(docread.opc.of_kind(rels, "styles")) catch { _ => .None }
+    let theme = Theme { colours: [] }
+    let look = p.part(docread.opc.of_kind(rels, "theme")) catch { _ => .None }
+    if look is .Some(d) { if (try docread.opc.Tree.parse(move d, docread.opc.Limits {})) is .Ok(t) { theme = Theme.load(t) } }
+    if found is .Some(d) { styles = Styles.load(d, move theme) } else { styles.theme = theme }
+    found = p.part(docread.opc.of_kind(rels, "numbering")) catch { _ => .None }
+    if found is .Some(d) { numbers = Numbering.load(d) }
     let story = Story.new()
     story.marking = true
-    story.m = Marks.new(move styles, a.targets)
-    tell(mut story, archive, main, options, limits)?
+    let settings = p.part(docread.opc.of_kind(rels, "settings")) catch { _ => .None }
+    if settings is .Some(d) { story.tinted = std.bytes.find(d, 0, d.len(), "displayBackgroundShape") < d.len() }
+    story.m = Marks.new(move styles, Map.new())
+    tell(mut story, mut p, main, limits)?
+    let unseen: Vec<docread.model.Hidden> = []
+    let margins = story.margins(mut p, rels, mut unseen, limits)
+    if p.is_damaged() { warn(mut story.warnings, .Damaged) }
     let document = blocks(mut story, move numbers, limits)
-    Reading { document, warnings: story.warnings, comments: a.comments, headers: a.headers }
-}
-
-/// What the relationships of the body lead to.
-priv struct Around {
-    /// The web address of each link, by id.
-    targets: Map<str, str>
-    styles: str
-    numbering: str
-    comments: bool
-    headers: bool
-}
-
-priv fn Around.load(mut a: Around, archive: zip.Archive, rels_name: str, dir: str, options: zip.Options) fails { Error } {
-    let .Some(rels) = part(archive, rels_name, options)? else { return }
-    let src = Source.new(move rels)
-    while src.next()? is .Some(t) {
-        let b = src.buffer()
-        if !(t.kind is .StartTag || t.kind is .EmptyTag) || !t.named(b, "Relationship") { continue }
-        let kind = value(t, b, "Type")
-        let to = value(t, b, "Target")
-        if kind.ends_with("/hyperlink") {
-            if is_web(to) { a.targets.insert(value(t, b, "Id"), to) }
-        } else if kind.ends_with("/styles") { a.styles = resolve(dir, to) }
-        else if kind.ends_with("/numbering") { a.numbering = resolve(dir, to) }
-        else if kind.ends_with("/comments") { a.comments = true }
-        else if kind.ends_with("/header") || kind.ends_with("/footer") { a.headers = true }
-    }
-}
-
-priv fn loaded_styles(archive: zip.Archive, name: str, options: zip.Options) -> Styles fails { Error } {
-    let .Some(p) = part(archive, name, options)? else { return Styles.new() }
-    Styles.load(move p)?
-}
-
-priv fn loaded_numbers(archive: zip.Archive, name: str, options: zip.Options) -> Numbering fails { Error } {
-    let .Some(p) = part(archive, name, options)? else { return Numbering.new() }
-    Numbering.load(move p)?
+    for h in unseen { document.hidden.push(h.clone()) }
+    for m in margins { document.running.push(docread.model.Cell { text: m.clone(), place: docread.model.Place {} }) }
+    Reading { document, warnings: story.warnings }
 }
 
 /// Opens the file and finds the part with the document body.
-priv fn unpack(data: [u8], limits: Limits) -> (zip.Archive, str, zip.Options) fails { Error } {
-    if data.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
-        let name = b"E\0n\0c\0r\0y\0p\0t\0e\0d\0P\0a\0c\0k\0a\0g\0e\0"
-        if std.bytes.find(data, 0, data.len, name) < data.len { fail .Encrypted }
-        fail .LegacyDoc
-    }
-    if !data.starts_with(b"PK") { fail .NotDocx }
-    // Only the parts below are unpacked, so the size of the others doesn't matter.
-    let options = zip.Options {
-        max_entries: limits.entries, max_archive_bytes: std.u64.MAX, max_entry_bytes: std.u64.MAX,
-        max_inflated_bytes: std.u64.MAX, max_inflate_bytes: limits.part_bytes, validate_paths: false,
-    }
-    let archive = zip.Archive.from_bytes_with(data, options) catch { e => fail Error.Zip { error: e } }
-    let main = "word/document.xml"
-    if part(archive, "_rels/.rels", options)? is .Some(rels) {
-        if target(move rels, "", "/officeDocument", limits)? is .Some(t) { main = t }
-    }
-    (archive, main, options)
+priv fn open(data: [u8], limits: Limits) -> (docread.opc.Package, str) fails { Error } {
+    let shared = docread.opc.Limits { entries: limits.entries, part_bytes: limits.part_bytes, total_bytes: limits.total_bytes, text_bytes: limits.text_bytes }
+    let p = docread.opc.Package.open(data, shared) catch { e => fail from_opc(e) }
+    let main = docread.opc.of_kind(p.rels("") catch { _ => [] }, "officeDocument")
+    (p, if main == "" { "word/document.xml" } else { main })
 }
 
-/// Reads the body, then the notes it cites.
-priv fn tell(mut story: Story, archive: zip.Archive, main: str, options: zip.Options, limits: Limits) fails { Error } {
-    let .Some(body) = part(archive, main, options)? else { fail .NotDocx }
-    story.read(move body, "document", limits)?
-    if story.foot.len() + story.end.len() > 0 {
-        let (dir, rels_name) = rels_of(main)
-        if part(archive, rels_name, options)? is .Some(rels) {
-            if target(rels.clone(), dir, "/footnotes", limits)? is .Some(t) {
-                if part(archive, t, options)? is .Some(p) { story.notes(move p, "footnotes", limits)? }
-            }
-            if target(move rels, dir, "/endnotes", limits)? is .Some(t) {
-                if part(archive, t, options)? is .Some(p) { story.notes(move p, "endnotes", limits)? }
-            }
+priv fn from_opc(e: docread.opc.Error) -> Error {
+    match e {
+        .WrongFormat => .NotDocx,
+        .Encrypted => .Encrypted,
+        .Legacy => .LegacyDoc,
+        .Zip { error } => Error.Zip { error },
+        .BadXml => .BadXml,
+        .TooDeep => .TooDeep,
+        .TooLarge => Error.Zip { error: .TooLarge },
+        .Protected => .NotDocx,
+    }
+}
+
+/// Reads the body, then the notes it cites. For `read`, also the comments.
+priv fn tell(mut s: Story, mut p: docread.opc.Package, main: str, limits: Limits) fails { Error } {
+    let found = p.part(main) catch { e => fail from_opc(e) }
+    let .Some(body) = found else { fail from_opc(p.missing()) }
+    let rels = p.rels(main) catch { _ => [] }
+    if s.marking && docread.opc.of_kind(rels, "comments") != "" {
+        s.notes_from(mut p, docread.opc.of_kind(rels, "comments"), "comments", limits)
+    }
+    if s.marking { s.m.targets = p.links(main) catch { _ => Map.new() } }
+    s.read(body, docread.markup.code("document"), limits)?
+    s.load_drawings(mut p, rels)
+    // A note that is not cited is hidden text.
+    if !s.foot.is_empty() || s.marking && docread.opc.of_kind(rels, "footnotes") != "" { s.notes_from(mut p, docread.opc.of_kind(rels, "footnotes"), "footnotes", limits) }
+    if !s.end.is_empty() || s.marking && docread.opc.of_kind(rels, "endnotes") != "" { s.notes_from(mut p, docread.opc.of_kind(rels, "endnotes"), "endnotes", limits) }
+    s.tell_comments()
+    if p.is_damaged() { warn(mut s.warnings, .Damaged) }
+}
+
+/// Reads a part with notes or comments. The body is good without it.
+priv fn Story.notes_from(mut s: Story, mut p: docread.opc.Package, path: str, root: str, limits: Limits) {
+    let found = p.part(path) catch { _ => .None }
+    let .Some(data) = found else {
+        warn(mut s.warnings, .Damaged)
+        return
+    }
+    // Relationship ids are those of the part.
+    if s.marking { s.m.targets = p.links(path) catch { _ => Map.new() } }
+    let first = s.m.drawings.len()
+    let ok = try s.notes(data, root, limits)
+    if ok is .Err(_) { warn(mut s.warnings, .Damaged) }
+    if s.m.drawings.len() > first {
+        let rels = p.rels(path) catch { _ => [] }
+        s.load_drawings(mut p, rels)
+    }
+}
+
+/// Cells in all charts together. After that the rest is left out.
+const MAX_CHARTED: u64 = 500_000
+
+/// Reads the charts and diagrams that were met since the last call, whose relationships are `rels`.
+priv fn Story.load_drawings(mut s: Story, mut p: docread.opc.Package, rels: Vec<docread.opc.Rel>) {
+    if s.loaded == s.m.drawings.len() { return }
+    let paths = docread.opc.by_id(rels)
+    for i in s.loaded..s.m.drawings.len() {
+        let .Later { chart, id } = s.m.drawings[i] else { continue }
+        let found = p.part(paths.lookup(id) ?? "") catch { _ => .None }
+        let tree: Option<docread.opc.Tree> = .None
+        if found is .Some(d) { tree = (try docread.opc.Tree.parse(move d, docread.opc.Limits {})).ok() }
+        if tree is .Some(t) {
+            s.m.drawings[i] = if chart { .Chart { chart: docread.drawing.chart(t) } } else { .Diagram { items: docread.drawing.diagram(t) } }
+        } else { warn(mut s.warnings, .Damaged) }
+        if s.m.drawings[i] is .Chart { chart } { s.charted += chart.rows.len() * (if chart.rows.is_empty() { 0 } else { chart.rows[0].len() }) }
+        if s.charted > MAX_CHARTED {
+            warn(mut s.warnings, .Truncated)
+            break
         }
     }
+    s.loaded = s.m.drawings.len()
 }
 
-/// The folder of a part, and the name of the part with its relationships.
-priv fn rels_of(main: str) -> (str, str) {
-    let cut = main.len()
-    while cut > 0 && main.byte(cut - 1) != '/' { cut -= 1 }
-    let dir: str = main[..cut].clone()
-    let name = "${dir}_rels/${main[cut..]}.rels"
-    (dir, name)
+/// The text of the page headers and footers, each once. What nobody can see in them goes to `unseen`.
+priv fn Story.margins(mut s: Story, mut p: docread.opc.Package, rels: Vec<docread.opc.Rel>, mut unseen: Vec<docread.model.Hidden>, limits: Limits) -> Vec<str> {
+    let out: Vec<str> = []
+    let body = std.mem.take(mut s.out)
+    let room = limits.text_bytes
+    for i in 0..rels.len() {
+        let root = if rels[i].kind == "header" { code("hdr") } else if rels[i].kind == "footer" { code("ftr") } else { continue }
+        let found = p.part(rels[i].target) catch { _ => .None }
+        let .Some(data) = found else { continue }
+        let first = s.m.secrets.len()
+        let text = s.margin(data, root, mut room, limits)
+        if text != "" && !out.contains(text) { out.push(text) }
+        while first < s.m.secrets.len() {
+            let why = s.m.secrets[first].why
+            let all: Vec<u8> = []
+            while first < s.m.secrets.len() && s.m.secrets[first].why == why {
+                all.push_bytes(s.m.secrets[first].text)
+                first += 1
+            }
+            let own = std.text.from_utf8_lossy(all).trim().clone()
+            let known = own == ""
+            for h in unseen { if h.text == own { known = true } }
+            if !known { unseen.push(docread.model.Hidden { why: reason(why), text: own, place: docread.model.Place {} }) }
+        }
+    }
+    s.out = body
+    out
 }
+
+priv fn Story.margin(mut s: Story, data: [u8], root: u64, mut room: u64, limits: Limits) -> str {
+    let read = try s.read(data, root, Limits { text_bytes: room, ..limits })
+    if read is .Err(_) { warn(mut s.warnings, .Damaged) }
+    let all = std.mem.take(mut s.out)
+    room -= std.num.min(room, all.len())
+    only_text(all.view_of())
+}
+
+/// A marked story without its marks.
+fn only_text(story: [u8]) -> str { std.text.from_utf8_lossy(lines(story)).trim().clone() }
 
 fn warn(mut list: Vec<Warning>, w: Warning) {
     if !list.contains(w) { list.push(w) }
-}
-
-/// The part called `name` as UTF-8, or `.None`. Part names ignore ASCII case.
-priv fn part(archive: zip.Archive, name: str, options: zip.Options) -> Option<Vec<u8>> fails { Error } {
-    let found = archive.find(name)
-    if found is .None {
-        let entries = archive.entries()
-        for i in 0..entries.len {
-            if std.text.eq_ignore_ascii_case(entries[i].path, name) {
-                found = .Some(i)
-                break
-            }
-        }
-    }
-    let .Some(i) = found else { return .None }
-    let raw = archive.bytes_at(i, options) catch { e => fail Error.Zip { error: e } }
-    .Some(to_utf8(move raw)?)
-}
-
-/// Turns UTF-16 into UTF-8 and drops a byte order mark.
-priv fn to_utf8(move raw: Vec<u8>) -> Vec<u8> fails { Error } {
-    if raw.len() < 4 { return raw }
-    if raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { return raw[3..].to_vec() }
-    let high: u64 = if (raw[0] == 0xFE && raw[1] == 0xFF) || (raw[0] == 0 && raw[1] == '<') { 0 }
-        else if (raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == '<' && raw[1] == 0) { 1 }
-        else { return raw }
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let lead: u32 = 0
-    let i: u64 = if raw[0] >= 0xFE { 2 } else { 0 }
-    while i + 1 < raw.len() {
-        let unit = raw[i + high].to_u32() << 8 | raw[i + 1 - high].to_u32()
-        let is_low = unit >= 0xDC00 && unit < 0xE000
-        if is_low != (lead != 0) { fail Error.BadXml { at: out.len() } }
-        if is_low {
-            let _ = out.push_scalar(0x10000 + ((lead - 0xD800) << 10) + (unit - 0xDC00))
-            lead = 0
-        } else if unit >= 0xD800 && unit < 0xDC00 {
-            lead = unit
-        } else {
-            let _ = out.push_scalar(unit)
-        }
-        i += 2
-    }
-    if lead != 0 || i != raw.len() { fail Error.BadXml { at: out.len() } }
-    out.into_vec()
-}
-
-/// The part that the first relationship whose type ends in `kind` points to, seen from `dir`.
-priv fn target(move rels: Vec<u8>, dir: str, kind: str, limits: Limits) -> Option<str> fails { Error } {
-    let s = Source.new(move rels)
-    while s.next()? is .Some(t) {
-        if (t.kind is .StartTag || t.kind is .EmptyTag) && t.named(s.buffer(), "Relationship") {
-            let b = s.buffer()
-            if value(t, b, "Type").ends_with(kind) && value(t, b, "TargetMode") != "External" {
-                return .Some(resolve(dir, value(t, b, "Target")))
-            }
-        }
-    }
-    .None
-}
-
-/// Joins `target` to `dir` and removes `.` and `..`.
-priv fn resolve(dir: str, target: str) -> str {
-    let full = if target.starts_with("/") { target.clone() } else { "$dir$target" }
-    let kept: Vec<str> = []
-    for s in full.split("/") {
-        if s == ".." {
-            let _ = kept.pop() catch { _ => "" }
-        } else if s != "" && s != "." {
-            kept.push(s.clone())
-        }
-    }
-    std.text.join(kept, "/")
-}
-
-/// The attribute with local name `name`, or "".
-fn value(t: xml.Token, buf: [u8], name: str) -> str {
-    if t.attr(buf, name) is .Some(a) { a.value(buf) } else { "" }
 }

@@ -5,7 +5,7 @@
 <!-- The page may load only its own files and talk to no other server, so an opened file cannot leave the computer. -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'">
 <title>docread: what an AI reads in your file</title>
-<meta name="description" content="Open a PDF, Word, PowerPoint or Excel file to see its text as an AI gets it, where each line came from, and what is hidden in it.">
+<meta name="description" content="Open a PDF, Word, Excel, PowerPoint, OpenDocument, mail or other file to see its text as an AI gets it, where each line came from, and what is hidden in it.">
 <meta name="theme-color" content="#0a0a0a">
 <meta property="og:title" content="docread: what an AI reads in your file">
 <meta property="og:description" content="Text, structure, places and hidden text from PDF, Word, PowerPoint and Excel. Written in Blood.">
@@ -33,9 +33,9 @@
 <section id="hero">
   <div>
     <p class="lead">see what an <mark>AI reads</mark> in your file.<br>every line with its <mark>place</mark>.<br>and the text <mark>you can't see</mark>.</p>
-    <p class="soft"><b>alpha.</b> PDF, Word, PowerPoint and Excel. the file stays on your computer.</p>
+    <p class="soft"><b>alpha.</b> PDF, Word, Excel, PowerPoint, OpenDocument, mail, web pages, books. from 1987 to today. the file stays on your computer.</p>
     <div class="pick">
-      <label class="file">open a file<input id="file" type="file" accept=".pdf,.docx,.docm,.pptx,.pptm,.xlsx,.xlsm"></label>
+      <label class="file">open a file<input id="file" type="file" accept=".pdf,.docx,.docm,.dotx,.doc,.pptx,.pptm,.ppt,.xlsx,.xlsm,.xlsb,.xls,.csv,.tsv,.odt,.ott,.ods,.odp,.odg,.fodt,.fods,.fodp,.rtf,.html,.htm,.mht,.eml,.mbox,.msg,.epub"></label>
       <button id="sample">try a sample</button>
     </div>
     <p class="soft drop">or drop one anywhere on this page.</p>
@@ -51,7 +51,7 @@
       <button id="as-read" aria-pressed="true">reading view</button>
       <button id="as-markdown" aria-pressed="false">markdown</button>
     </div>
-    <label class="guess"><input id="guess" type="checkbox"> guess headings in PDFs (about 1 in 6 is wrong)</label>
+    <label class="guess"><input id="guess" type="checkbox"> guess headings in PDFs (about 1 in 8 is wrong)</label>
     <button id="copy">copy markdown</button>
   </div>
   <div class="panes">
@@ -70,9 +70,9 @@
   <table class="speed">
     <thead><tr><th scope="col">files</th><th scope="col"><b>docread</b></th><th scope="col"></th><th scope="col">docread</th><th scope="col">usual reader</th></tr></thead>
     <tbody>
-      <tr><th scope="row">41 PDF</th><td><svg class="meter" role="img" aria-label="145 of 1,771 ms"><rect width="100%" height="100%" fill="url(#rest)"/><rect width="8.2%" height="100%" fill="url(#done)"/></svg></td><td><b>12× faster</b></td><td>145 ms</td><td>1,771 ms <small>pdf-parse</small></td></tr>
-      <tr><th scope="row">95 Word</th><td><svg class="meter" role="img" aria-label="213 of 2,750 ms"><rect width="100%" height="100%" fill="url(#rest)"/><rect width="7.7%" height="100%" fill="url(#done)"/></svg></td><td><b>13× faster</b></td><td>213 ms</td><td>2,750 ms <small>mammoth</small></td></tr>
-      <tr><th scope="row">140 Excel</th><td><svg class="meter" role="img" aria-label="53 of 590 ms"><rect width="100%" height="100%" fill="url(#rest)"/><rect width="9.0%" height="100%" fill="url(#done)"/></svg></td><td><b>11× faster</b></td><td>53 ms</td><td>590 ms <small>read-excel-file</small></td></tr>
+      <tr><th scope="row">41 PDF</th><td><svg class="meter" role="img" aria-label="144 of 1,760 ms"><rect width="100%" height="100%" fill="url(#rest)"/><rect width="8.2%" height="100%" fill="url(#done)"/></svg></td><td><b>12× faster</b></td><td>144 ms</td><td>1,760 ms <small>pdf-parse</small></td></tr>
+      <tr><th scope="row">95 Word</th><td><svg class="meter" role="img" aria-label="130 of 2,714 ms"><rect width="100%" height="100%" fill="url(#rest)"/><rect width="4.8%" height="100%" fill="url(#done)"/></svg></td><td><b>20× faster</b></td><td>130 ms</td><td>2,714 ms <small>mammoth</small></td></tr>
+      <tr><th scope="row">140 Excel</th><td><svg class="meter" role="img" aria-label="56 of 567 ms"><rect width="100%" height="100%" fill="url(#rest)"/><rect width="9.9%" height="100%" fill="url(#done)"/></svg></td><td><b>10× faster</b></td><td>56 ms</td><td>567 ms <small>read-excel-file</small></td></tr>
     </tbody>
   </table>
 </section>

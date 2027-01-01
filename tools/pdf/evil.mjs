@@ -31,5 +31,21 @@ T['tags in a ring']=()=>tagged('<</Type/StructTreeRoot/K 7 0 R>>','<</S/Sect/Pg 
 T['tags 10^20']=()=>tagged('<</Type/StructTreeRoot/K 7 0 R>>',...Array.from({length:20},(_,i)=>`<</S/Sect/Pg 3 0 R/K[${`${8+i} 0 R `.repeat(10)}]>>`),'<</S/P/Pg 3 0 R/K 0>>');
 T['tagged table, one wide row']=()=>tagged('<</Type/StructTreeRoot/K 7 0 R>>',`<</S/Table/K[<</S/TR/K[${'<</S/TD/Pg 3 0 R/K 1/A<</ColSpan 60000/RowSpan 60000>>>>'.repeat(300)}]>>${'<</S/TR/K[<</S/TD/Pg 3 0 R/K 2>>]>>'.repeat(20000)}]>>`);
 T['20k tagged pieces']=()=>tagged('<</Type/StructTreeRoot/K 7 0 R>>',`<</S/Document/K[${N(20000,i=>`<</S/${['P','H1','LI'][i%3]}/Pg 3 0 R/K ${i}>>`)}]>>`);
+// Large things that are named many times, and small ones that unpack to large ones.
+const X=(k,res,...o)=>pdf([...page(st('BT /F 9 Tf 9 9 Td (a) Tj ET '+k),`<<${res}${res.includes('/Font')?'':'/Font<</F 5 0 R>>'}>>`),...o]),Z=(d,e='')=>st(zlib.deflateSync(Buffer.from(d),{level:9}),'/Filter/FlateDecode'+e),names=N(1e5,i=>`/A${i} 1`),MB='a'.repeat(1e6),top=(e,...o)=>pdf([page('')[0].replace('/Pages',e+'/Pages'),...page(st('/P<</MCID 0>>BDC BT /F 9 Tf 9 9 Td (a) Tj ET EMC')).slice(1),...o]);
+T['5k states among 100k']=()=>X('/X gs '.repeat(5000),`/ExtGState<<${names}>>`);
+T['form that unpacks to nothing']=()=>X('/X Do '.repeat(50),'/XObject<</X 6 0 R>>',st(bomb(250e6),'/Subtype/Form/Filter[/Fl/AHx]'));
+T['contents of 4 times 250 MB']=()=>pdf([...page('').slice(0,2),'<</Type/Page/Contents[4 0 R 4 0 R 4 0 R 4 0 R]>>',st(bomb(250e6),'/Filter/Fl')]);
+T['objects without an end']=()=>Buffer.from('%PDF-1.4\n'+'1 0 obj('.repeat(1e5));
+T['trailer of 40k names']=()=>Buffer.from(`%PDF-1.4\ntrailer<<${N(4e4,i=>`/a${i} 0`)}>>`.repeat(2));
+T['annotation of 1 MB, 4k times']=()=>pdf([...page('').slice(0,2),`<</Type/Page/Annots[${'4 0 R '.repeat(4000)}]>>`,`<</Subtype/Popup/X(${MB})>>`]);
+T['800 bookmarks share 1 MB']=()=>top('/Outlines<</First 7 0 R>>',`(${MB})`,...Array.from({length:800},(_,i)=>`<</Title 6 0 R/Next ${8+i} 0 R>>`));
+T['5k roles among 100k']=()=>top('/StructTreeRoot 6 0 R',`<</RoleMap 7 0 R/K[${'<</S/Q>>'.repeat(5000)}]>>`,`<<${names}/Q/Q>>`);
+T['one text, tagged 100k times']=()=>pdf([page('')[0].replace('/Pages','/StructTreeRoot 6 0 R/Pages'),...page(st(`/P<</MCID 0>>BDC BT /F 9 Tf 9 9 Td (${'word '.repeat(1e4)}) Tj ET EMC`)).slice(1),`<</K[${'<</S/P/Pg 3 0 R/K 0>>'.repeat(1e5)}]>>`]);
+T['1k pages share 200 KB in place']=()=>pdf(['<</Type/Catalog/Pages 2 0 R>>',`<</Type/Pages/Resources<</Font<<${names.slice(0,2e5)}>>>>/Kids[${'<</Type/Page>>'.repeat(1000)}]>>`]);
+T['8M states kept']=()=>pdf(page(Z('BT /F 9 Tf 9 9 Td (a) Tj ET '+'q '.repeat(8e6))));
+T['4M letters, each alone']=()=>pdf(page(Z('BT /F 9 Tf 9 9 Td '+'(a) Tj 9 0 Td '.repeat(4e6))));
+T['30M operands']=()=>pdf(page(Z('1 '.repeat(3e7))));
+T['1k fonts of one map']=()=>X(N(1000,i=>`/F${i} 9 Tf`),`/Font<<${N(1000,i=>`/F${i} ${9+i} 0 R`)}>>`.replace('/Font<<','/Font<</F 5 0 R '),st('beginbfrange <0000><FFFF><0000> endbfrange'),st('begincidrange <0000><FFFF> 0 endcidrange'),'<</W[0 65535 500]>>',...Array(1000).fill('<</Subtype/Type0/Encoding 7 0 R/DescendantFonts[8 0 R]/ToUnicode 6 0 R>>'));
 const[part,parts]=(process.argv[2]??'0/1').split('/').map(Number);let n=0;
 for(const k in T){if(n++%parts!==part)continue;const D=T[k]();const out=[];for(const[name,f]of[['text',()=>docread.text(D).text],['read',()=>docread.read(D).markdown],['guessing',()=>docread.read(D,{guessHeadings:true}).markdown]]){const t=Date.now();let r;try{r=f().length}catch(e){r=e.code??'TRAP '+e.message}out.push(`${name} ${Date.now()-t} ms ${r}`)}console.log(k.padEnd(28),(D.length/1e6).toFixed(2).padStart(6)+' MB ',out.join(' | '))}

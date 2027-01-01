@@ -1,0 +1,145 @@
+/// The records of a PowerPoint file. Each has a type and a length, and some hold other records.
+namespace docread.ppt
+
+@derive(Copy)
+struct Rec {
+    kind: u32
+    /// Tells records of one type apart.
+    of: u32
+    from: u64
+    to: u64
+}
+
+/// The record at `at`, which moves past it. What a record claims to hold past `end` is cut.
+fn next_rec(d: [u8], mut at: u64, end: u64) -> Option<Rec> {
+    if at + 8 > end { return .None }
+    let from = at + 8
+    let to = std.num.min(from + docread.ole.u32_at(d, at + 4).to_u64(), end)
+    let r = Rec { kind: docread.ole.u16_at(d, at + 2), of: docread.ole.u16_at(d, at) >> 4, from, to }
+    at = to
+    .Some(r)
+}
+
+/// The first record of a type inside `r`.
+fn first(d: [u8], r: Rec, kind: u32) -> Option<Rec> {
+    let at = r.from
+    while next_rec(d, mut at, r.to) is .Some(x) { if x.kind == kind { return .Some(x) } }
+    .None
+}
+
+// Types of records.
+const DOCUMENT: u32 = 0x03E8
+const DOCUMENT_ATOM: u32 = 0x03E9
+const SLIDE: u32 = 0x03EE
+const SLIDE_ATOM: u32 = 0x03EF
+const NOTES: u32 = 0x03F0
+const ENVIRONMENT: u32 = 0x03F2
+const SLIDE_ENTRY: u32 = 0x03F3
+const MASTER: u32 = 0x03F8
+const SHOW_INFO: u32 = 0x03F9
+const LINKS: u32 = 0x0409
+const INFO: u32 = 0x07D0
+const DRAWING: u32 = 0x040C
+const COLOURS: u32 = 0x07F0
+const FONTS: u32 = 0x07D5
+const FONT: u32 = 0x0FB7
+const PLACEHOLDER: u32 = 0x0BC3
+const OUTLINE_REF: u32 = 0x0F9E
+const TEXT_HEADER: u32 = 0x0F9F
+const TEXT_WIDE: u32 = 0x0FA0
+const TEXT_STYLE: u32 = 0x0FA1
+const MASTER_STYLE: u32 = 0x0FA3
+const TEXT_NARROW: u32 = 0x0FA8
+const TEXT_STYLE_9: u32 = 0x0FAC
+const OUTLINE_STYLES_9: u32 = 0x0FAE
+const OUTLINE_STYLE_9: u32 = 0x0FAF
+const STRING: u32 = 0x0FBA
+const LINK_ATOM: u32 = 0x0FD3
+const LINK: u32 = 0x0FD7
+const SLIDE_NUMBER: u32 = 0x0FD8
+const HEADERS: u32 = 0x0FD9
+const HEADERS_ATOM: u32 = 0x0FDA
+const ACTION_RANGE: u32 = 0x0FDF
+const SLIDE_LIST: u32 = 0x0FF0
+const ACTION: u32 = 0x0FF2
+const ACTION_ATOM: u32 = 0x0FF3
+const USER_EDIT: u32 = 0x0FF5
+const DATE_1: u32 = 0x0FF7
+const DATE_2: u32 = 0x0FF8
+const HEADER_MARK: u32 = 0x0FF9
+const FOOTER_MARK: u32 = 0x0FFA
+const DATE_3: u32 = 0x1015
+const TAGS: u32 = 0x1388
+const TAG: u32 = 0x138A
+const TAG_DATA: u32 = 0x138B
+const COMMENT: u32 = 0x2EE0
+const EDIT_TABLE: u32 = 0x1772
+const ENCRYPTION: u32 = 0x2F14
+/// A chart or a file from another program.
+const OBJECT: u32 = 4113
+// The drawing has the record types that Word and Excel use too.
+const PAGE: u32 = 0xF002
+const GROUP: u32 = 0xF003
+const SHAPE: u32 = 0xF004
+const GROUP_FRAME: u32 = 0xF009
+const SHAPE_ATOM: u32 = 0xF00A
+const PROPERTIES: u32 = 0xF00B
+const TEXT_BOX: u32 = 0xF00D
+const CHILD_ANCHOR: u32 = 0xF00F
+const ANCHOR: u32 = 0xF010
+const SHAPE_DATA: u32 = 0xF011
+const PROPERTIES_2: u32 = 0xF121
+const PROPERTIES_3: u32 = 0xF122
+
+/// What the file knows about its parts. PowerPoint adds changed parts at the end, and a newer table names those.
+struct Parts { at: Map<u32, u64>, document: Option<u64> }
+
+/// Follows the saves from the last one back to the first. `start` is where the last one is, or 0 to look for it.
+fn load_parts(d: [u8], start: u64, mut left: u64) -> Parts {
+    let p = Parts { at: Map.new(), document: .None }
+    let edit = start
+    if docread.ole.u16_at(d, edit + 2) != USER_EDIT {
+        edit = d.len
+        let at: u64 = 0
+        let before = at
+        while next_rec(d, mut at, d.len) is .Some(r) {
+            if r.kind == USER_EDIT { edit = before }
+            before = at
+        }
+    }
+    // Each save is after the one before it, so this ends.
+    while edit + 28 <= d.len && docread.ole.u16_at(d, edit + 2) == USER_EDIT {
+        let at = docread.ole.u32_at(d, edit + 20).to_u64()
+        if p.document is .None { p.document = .Some(docread.ole.u32_at(d, edit + 24).to_u64()) }
+        if docread.ole.u16_at(d, at + 2) == EDIT_TABLE && next_rec(d, mut at, d.len) is .Some(r) {
+            // Each part takes more memory here than in the file.
+            let cost = (r.to - r.from) * 8
+            if cost > left { break }
+            left -= cost
+            let i = r.from
+            while i + 4 <= r.to {
+                let head = docread.ole.u32_at(d, i)
+                i += 4
+                for k in 0..head >> 20 {
+                    if i + 4 > r.to { break }
+                    let id = (head & 0xF_FFFF) + k
+                    if !p.at.contains(id) { p.at.insert(id, docread.ole.u32_at(d, i).to_u64()) }
+                    i += 4
+                }
+            }
+        }
+        let last = docread.ole.u32_at(d, edit + 16).to_u64()
+        if last >= edit || last == 0 { break }
+        edit = last
+    }
+    p
+}
+
+/// The record that a part starts with, if it is one of these types.
+fn Parts.part(p: Parts, d: [u8], id: u32, kinds: [u32]) -> Option<Rec> {
+    let at = p.at.lookup(id) ?? std.u64.MAX
+    if at >= d.len { return .None }
+    let r = next_rec(d, mut at, d.len)
+    if r is .Some(x) { for k in kinds { if x.kind == k { return r } } }
+    .None
+}

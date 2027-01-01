@@ -1,0 +1,18 @@
+namespace docread_wasm_office
+
+/// Bit 0 of `flags` is for guessed headings in PDFs, and bit 1 for a file known to be a table in plain text.
+priv fn limits(flags: u32) -> docread.Limits { docread.Limits { csv: flags & 2 == 2 } }
+
+/// Reads a document.
+@export("docread_read")
+pub fn docread_read(data: [u8], flags: u32, mut out: [u8]) -> i32 { docread.answer(try docread.read_office(data, limits(flags)), mut out) }
+
+/// Reads the plain text.
+@export("docread_text")
+pub fn docread_text(data: [u8], flags: u32, mut out: [u8]) -> i32 { docread.answer_text(try docread.text_office(data, limits(flags)), mut out) }
+
+/// The bytes of a file inside the document.
+@export("docread_attachment")
+pub fn docread_attachment(data: [u8], index: u32, mut out: [u8]) -> i32 { docread.answer_attachment(docread.attachment_office(data, index.to_u64(), limits(0)), mut out) }
+
+pub fn root() -> u8 { 0 }

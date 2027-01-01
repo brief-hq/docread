@@ -1,0 +1,9 @@
+/// The WebAssembly build of `docread` for PDF alone. Not part of the library.
+Package {
+    name: "docread_wasm_pdf"
+    src: "."
+    entry: "docread_wasm_pdf.root"
+    caps: []
+    ffi: Ffi { symbols: ["docread_read", "docread_text"] }
+    deps: [Dep { name: "docread", caps: [] }]
+}

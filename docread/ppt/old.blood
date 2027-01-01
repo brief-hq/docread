@@ -1,0 +1,126 @@
+/// PowerPoint 95. Its records have longer headers than the later ones, and the slides are whole in one place.
+namespace docread.ppt
+
+/// A container says this where others say what they are of.
+priv const HOLDS: u32 = 0xFFFF
+priv const HEAD: u64 = 16
+/// The string that is the text of a shape.
+priv const TEXT: u32 = 2030
+priv const OWN_TEXT: u32 = 53
+/// Only some of the types of records have the same number later.
+priv const SHAPE_KIND: u32 = 3011
+
+/// Lists of slides, of masters and of what belongs to all.
+priv const PAGES: u32 = 2000
+priv const SLIDES: u32 = 10
+
+/// The texts of a slide, each with the placeholder it is in, and of its notes.
+struct OldSlide { texts: Vec<(u8, str)>, notes: str }
+
+/// Whether `d` starts like a presentation from PowerPoint 95.
+fn is_old(d: [u8]) -> bool { docread.ole.u32_at(d, 0) == 3 && docread.ole.u32_at(d, 4) == HOLDS && docread.ole.u32_at(d, 16) == DOCUMENT }
+
+@derive(Copy)
+struct OldRec { kind: u32, holds: bool, of: u32, from: u64, to: u64 }
+
+/// Goes from record to record through a container and all that it holds.
+struct Walk { at: u64, open: Vec<u64> }
+
+/// The next record, which starts at `w.at`. `enter` goes into it and `skip` past it.
+priv fn Walk.next(mut w: Walk, d: [u8]) -> Option<OldRec> {
+    while w.open.len() > 0 {
+        let end = w.open[w.open.len() - 1]
+        if w.at + HEAD <= end {
+            let from = w.at + HEAD
+            let to = std.num.min(from + docread.ole.u32_at(d, w.at + 8).to_u64(), end)
+            return .Some(OldRec { kind: docread.ole.u32_at(d, w.at), holds: docread.ole.u32_at(d, w.at + 4) == HOLDS, of: docread.ole.u32_at(d, w.at + 12), from, to })
+        }
+        w.at = end
+        w.open.truncate(w.open.len() - 1)
+    }
+    .None
+}
+
+priv fn Walk.skip(mut w: Walk, r: OldRec) { w.at = r.to }
+
+priv fn Walk.enter(mut w: Walk, r: OldRec) {
+    w.at = r.to
+    if w.open.len() < MAX_DEPTH {
+        w.at = r.from
+        w.open.push(r.to)
+    }
+}
+
+/// The text of every slide. How it looks, lists and tables are not read.
+fn read_old(d: [u8], page: docread.codepage.Page, limits: docread.opc.Limits) -> docread.opc.Reading {
+    let b = docread.model.Builder.new()
+    let warnings: Vec<docread.opc.Warning> = []
+    let w = Walk { at: 0, open: [d.len] }
+    while w.next(d) is .Some(r) {
+        if r.kind == SLIDE {
+            write_old(old_slide(d, r, page), mut b)
+            w.skip(r)
+        } else if r.holds && r.kind != MASTER && (r.kind != PAGES || r.of == SLIDES) { w.enter(r) } else { w.skip(r) }
+        if b.size() > limits.text_bytes {
+            docread.opc.warn(mut warnings, .Truncated)
+            break
+        }
+    }
+    docread.opc.Reading { document: b.finish(), warnings }
+}
+
+/// Goes through everything in a slide. Each text comes after the record that says what its shape is for.
+priv fn old_slide(d: [u8], slide: OldRec, page: docread.codepage.Page) -> OldSlide {
+    let s = OldSlide { texts: [], notes: "" }
+    let notes: Vec<u8> = []
+    let notes_end: u64 = 0
+    let holder: u8 = 0
+    let w = Walk { at: slide.from, open: [slide.to] }
+    while w.next(d) is .Some(r) {
+        if r.kind == NOTES { notes_end = r.to }
+        // Shapes are numbered from 3000 on.
+        if r.holds && r.kind >= 3000 && r.kind < 3100 { holder = 0 }
+        if r.kind == SHAPE_KIND && r.from < r.to { holder = d[r.from] }
+        if r.kind == TEXT && r.of == OWN_TEXT {
+            let text: Vec<u8> = []
+            page.decode(d[r.from..r.to], mut text)
+            let own = std.text.from_utf8_lossy(text).replace("\r", "\n").replace("\x0B", "\n").trim().clone()
+            // A star alone is a number or a date.
+            if own != "" && own != "*" {
+                if r.from < notes_end {
+                    notes.push_str(own)
+                    notes.push('\n')
+                } else { s.texts.push((holder, own)) }
+            }
+        }
+        if r.holds { w.enter(r) } else { w.skip(r) }
+    }
+    s.notes = std.text.from_utf8_lossy(notes)
+    s
+}
+
+priv fn write_old(s: OldSlide, mut b: docread.model.Builder) {
+    b.parts.push(docread.model.Part { name: "", width: 720.0, height: 540.0 })
+    let n = b.parts.len()
+    let place = docread.model.Place { part: n }
+    for titles in [true, false] {
+        for t in s.texts {
+            if (t.0 == 13 || t.0 == 15) != titles { continue }
+            if titles && b.parts[n - 1].name == "" { b.parts[n - 1].name = t.1.replace("\n", " ") }
+            if titles { b.block(.Heading { level: 1 }, place, t.1, []) } else { for l in t.1.split("\n") { b.block(.Paragraph, place, l.trim_end(), []) } }
+        }
+    }
+    b.block(.Note, place, s.notes.trim(), [])
+}
+
+/// The code page that the description of a file names, or the western one.
+fn page_of(d: [u8]) -> u32 {
+    let at = docread.ole.u32_at(d, 44).to_u64()
+    for i in 0..std.num.min(docread.ole.u32_at(d, at + 4), 64).to_u64() {
+        if docread.ole.u32_at(d, at + 8 + i * 8) == 1 {
+            let page = docread.ole.u16_at(d, at + docread.ole.u32_at(d, at + 12 + i * 8).to_u64() + 4)
+            return if page == 0 || page == 1200 { 1252 } else { page }
+        }
+    }
+    1252
+}

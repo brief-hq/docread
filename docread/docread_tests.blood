@@ -1,0 +1,78 @@
+namespace docread
+
+/// A package whose parts are in the folder `dir`, so that only its content says what it is.
+priv fn workbook(dir: str) -> Vec<u8> fails { zip.Error } {
+    let z = zip.Archive.new()
+    z.put("_rels/.rels", "<Relationships><Relationship Id=\"a\" Type=\"x/officeDocument\" Target=\"${dir}workbook.xml\"/></Relationships>", .Deflated)?
+    z.put("${dir}workbook.xml", "<workbook xmlns:r=\"r\"><sheets><sheet name=\"S\" r:id=\"r1\"/></sheets></workbook>", .Deflated)?
+    z.put("${dir}_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"r1\" Type=\"x/worksheet\" Target=\"s.xml\"/></Relationships>", .Deflated)?
+    z.put("${dir}s.xml", "<worksheet><sheetData><row><c><v>7</v></c></row></sheetData></worksheet>", .Deflated)?
+    zip.Archive.to_bytes(z)
+}
+
+test "a workbook is known by what is in it, not by its folders" {
+    let r = read(workbook("")?, Limits {})?
+    assert r.kind == .Xlsx && r.document.text == "# S\n\n7\n"
+}
+
+test "a table in plain text is the last thing tried, and then only if it looks like one" {
+    assert read(b"a\t1\nb\t2\n", Limits {})?.kind == .Csv
+    assert (try read(b"just words\n", Limits {})) is .Err(.UnknownFormat)
+    assert read(b"just words\n", Limits { csv: true })?.kind == .Csv
+    assert read(workbook("xl/")?, Limits { csv: true })?.kind == .Xlsx
+}
+
+// The key and the proof come from another program.
+test "a package locked with Excel's own password opens" {
+    let plain = workbook("xl/")?
+    let info: Vec<u8> = []
+    info.push_bytes(b"\x04\0\x02\0")
+    for x in [0x24u32, 32, 0x24, 0, 0x660E, 0x8004, 128, 24, 0, 0, 16] { info.push_u32_le(x) }
+    for i in 0u32..16 { info.push(i.to_u8()) }
+    info.push_bytes(b"\x3F\x29\xC2\x44\xD7\x90\x3C\xC9\xE6\x7C\x04\xD6\x63\x34\x79\x52")
+    info.push_u32_le(20)
+    info.push_bytes(b"\xE0\x77\x15\x6F\xC8\x60\x91\x87\xEC\xDB\xE6\x6B\x9C\x1F\x6D\xAC\x83\xEB\xB1\xE3\xBB\xC3\xA7\x52\x09\x61\x16\x58\xAB\x31\xDF\x68")
+    let aes = pdf.Aes.new(b"\xA8\x17\x42\x95\xE8\xB2\x70\xD1\x05\x80\xD3\x57\x83\x90\xFD\x5E")
+    let sealed: Vec<u8> = []
+    sealed.push_u64_le(plain.len())
+    let zero: [u8; 16] = [0; 16]
+    let at: u64 = 0
+    while at < plain.len() {
+        let block = plain[at..std.num.min(at + 16, plain.len())].to_vec()
+        while block.len() < 16 { block.push(0) }
+        sealed.push_bytes(aes.encrypt(block, zero[0..]))
+        at += 16
+    }
+    let r = read(ole.compound([("EncryptionInfo", info.clone()), ("EncryptedPackage", sealed.clone())]), Limits {})?
+    assert r.kind == .Xlsx && r.document.text == "# S\n\n7\n"
+    // Another salt, so another password.
+    info[50] = info[50] ^ 1
+    assert (try read(ole.compound([("EncryptionInfo", info), ("EncryptedPackage", sealed)]), Limits {})) is .Err(.NeedsPassword)
+}
+
+// Found by damaging files: the position after the wrong byte was inside a character.
+test "bytes that are not UTF-8 do not move what comes after them" {
+    let d: Vec<u8> = []
+    d.push_bytes(b"<office:document xmlns:office=\"o\" xmlns:text=\"t\"><office:body><office:text><text:p>a\xFF\xFEb</text:p><text:p>c\xE9")
+    d.push_bytes(std.bytes.of_str("é</text:p></office:text></office:body></office:document>"))
+    let r = read(d, Limits {})?.document
+    assert r.text == "a\u{FFFD}\u{FFFD}b\n\nc\u{FFFD}é\n"
+    for b in r.blocks { assert r.text.is_char_boundary(b.from) && r.text.is_char_boundary(b.to) }
+    assert r.blocks[1].to == r.text.len() - 1
+}
+
+test "a page that Word shows as part of its text is listed, and opens" {
+    let z = zip.Archive.new()
+    z.put("_rels/.rels", "<Relationships><Relationship Id=\"a\" Type=\"x/officeDocument\" Target=\"word/document.xml\"/></Relationships>", .Deflated)?
+    z.put("word/document.xml", "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><w:body><w:p><w:r><w:t>Before</w:t></w:r></w:p><w:altChunk r:id=\"c\"/></w:body></w:document>", .Deflated)?
+    z.put("word/media/picture.png", "x", .Stored)?
+    z.put("word/afchunk.htm", "<html><body><h1>Inside</h1></body></html>", .Deflated)?
+    z.put("word/embeddings/..\\obj\u{202E}ect1.bin", "y", .Stored)?
+    let d = zip.Archive.to_bytes(z)
+    let r = read(d, Limits {})?
+    assert r.document.text == "Before\n" && r.notes.left_out
+    assert [f.name.clone() for f in r.attachments] == ["afchunk.htm", "object1.bin"] && r.attachments[0].media == "text/html"
+    let page = attachment(d, 0, Limits {}) ?? []
+    assert read(page, Limits {})?.document.text == "# Inside\n"
+    assert (attachment(d, 1, Limits {}) ?? []) == [121u8] && attachment(d, 2, Limits {}) is .None
+}

@@ -1,1 +1,1 @@
-Workspace { toolchain: "0.0.29", members: ["docread", "wasm", "wasm_cjk"] }
+Workspace { toolchain: "0.0.29", members: ["docread", "wasm", "wasm_cjk", "wasm_pdf", "wasm_office", "wasm_old", "wasm_open", "wasm_web", "wasm_md"] }

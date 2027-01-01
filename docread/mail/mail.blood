@@ -1,0 +1,417 @@
+/// Mail (`.eml`, `.mbox`, Outlook's `.msg`) and web pages saved as mail (`.mht`) as Markdown.
+///
+/// Nothing is fetched: pictures and style sheets that are elsewhere stay there. Attached files are only listed. Whoever wants
+/// one asks for its bytes, which are never more than the mail has, and reads them like any other file.
+namespace docread.mail
+
+pub struct Limits {
+    /// Most bytes of text returned. Longer text is cut and gets a warning.
+    pub text_bytes: u64 = 67_108_864
+    /// Most parts of a mail, in all its parts together.
+    pub parts: u64 = 10_000
+    /// Most parts inside one another.
+    pub depth: u64 = 30
+    pub html: docread.html.Limits = docread.html.Limits {}
+    /// The most that reading the container of an Outlook message may take.
+    pub ole: docread.ole.Limits = docread.ole.Limits {}
+    /// Tables for Chinese, Japanese and Korean text that is not in Unicode: `docread.cjk.pages()`.
+    pub cjk: Option<docread.cjk.Pages> = .None
+}
+
+/// A file in a mail. What the mail says about it need not be true.
+pub struct Attachment {
+    /// Without folders, or "". It is a label to show, not a path to write to.
+    pub name: str
+    /// Such as `application/pdf`, or "".
+    pub media: str
+    pub size: u64
+}
+
+pub enum Error {
+    /// Neither a mail nor an Outlook message.
+    NotMail
+    Damaged
+}
+
+pub struct Mail {
+    pub document: docread.model.Document
+    pub attachments: Vec<Attachment>
+    /// It was a web page, not a mail.
+    pub page: bool
+    /// Reading stopped at a limit.
+    pub truncated: bool
+    /// A mail has its text in a further form that is not used, such as AMP.
+    pub left_out: bool
+}
+
+/// Names of fields that only mail has, as web servers also answer with fields.
+priv const FIELDS: str = " from to cc subject received return-path delivered-to reply-to message-id mime-version x-mailer in-reply-to envelope-to sender content-transfer-encoding "
+
+/// Whether this starts like a mail or a mailbox.
+pub fn is_mail(data: [u8]) -> bool {
+    let d = data[0..std.num.min(data.len, 65_536)]
+    let i = start_of(d)
+    if docread.html.has_at(d, i, "from ") { i = after_line(d, i, d.len) }
+    for n in 0u64..60 {
+        if is_empty_line(d, i, d.len) { return false }
+        let end = name_end(d, i, d.len)
+        if end > i {
+            let name = " ${std.text.ascii_lower_str(std.text.from_utf8_lossy(d[i..std.num.min(end, i + 40)]))} "
+            if FIELDS.contains(name) || name == " content-type " && std.bytes.find(d, i, std.num.min(i + 40, d.len), "multipart/") < std.num.min(i + 40, d.len) { return true }
+        } else if n == 0 || d[i] != ' ' && d[i] != '\t' { return false }
+        i = after_line(d, i, d.len)
+    }
+    false
+}
+
+/// Whether this is a message from Outlook.
+pub fn is_outlook(data: [u8]) -> bool { is_ole(data) && (try open_store(data, Limits {})).ok() is .Some(_) }
+
+priv fn is_ole(data: [u8]) -> bool { docread.ole.u32_at(data, 0) == 0xE011CFD0 }
+
+priv fn start_of(d: [u8]) -> u64 {
+    let i: u64 = if d.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    while i < d.len && docread.html.is_blank(d[i]) { i += 1 }
+    i
+}
+
+/// Reads one mail, or all mails of a mailbox, each as a part of its own. The mail's fields come first, as far as people look at them.
+///
+/// When a mail has its text twice, plain and as a web page, mail programs show the page. The plain text is easier to read, so
+/// it is used if it says the same. If not, the page is the text, and what only the plain text says is hidden text.
+pub fn read(data: [u8], limits: Limits) -> Mail fails { Error } {
+    if is_ole(data) { return read_outlook(data, limits)? }
+    if !is_mail(data) { fail .NotMail }
+    let w = Writer.new(limits)
+    let p = parts(limits)
+    let page = false
+    let from = start_of(data)
+    while from < data.len {
+        let end = next_mail(data, from)
+        page = w.mail(data, from, end, mut p) || page
+        if w.full() { break }
+        from = end
+    }
+    w.truncated = w.truncated || p.truncated
+    let files = std.mem.take(mut p.files)
+    w.end(move files, page, p.left_out)
+}
+
+/// The bytes of an attached file, counted from 0 in the order of `Mail.attachments`.
+///
+/// An Outlook message inside another has no bytes of its own. For one the result is a copy of the whole file that opens at
+/// that message, for `read`.
+pub fn attachment(data: [u8], index: u64, limits: Limits) -> Option<Vec<u8>> {
+    if is_ole(data) { return outlook_file(data, index, limits) }
+    if !is_mail(data) { return .None }
+    let p = parts(limits)
+    let from = start_of(data)
+    while from < data.len && p.held.len() <= index {
+        let end = next_mail(data, from)
+        let _ = p.mail(data, fields(data, from, end), end, limits.depth)
+        from = end
+    }
+    if index < p.held.len() { .Some(p.held.view_of()[index].bytes(data)) } else { .None }
+}
+
+priv fn parts(limits: Limits) -> Parts { Parts { files: [], held: [], sheets: [], events: [], left: limits.parts, k: docread.charset.Decoder.new(limits.cjk), truncated: false, left_out: false } }
+
+/// The end of the mail at `from`: where a mailbox has the line that starts the next one.
+priv fn next_mail(d: [u8], from: u64) -> u64 {
+    if !docread.html.has_at(d, from, "from ") { return d.len }
+    let i = from
+    while i < d.len {
+        i = std.num.min(std.bytes.find(d, i, d.len, "\nFrom "), d.len - 1) + 1
+        // After an empty line, and with the time in it.
+        let blank = i >= 2 && (d[i - 2] == '\n' || d[i - 2] == '\r' && i >= 3 && d[i - 3] == '\n')
+        let end = after_line(d, i, d.len)
+        if i == d.len || blank && std.bytes.find_byte(d, i, end, ':') < end { return i }
+    }
+    d.len
+}
+
+/// Writes mails into a document.
+struct Writer {
+    b: docread.model.Builder
+    limits: Limits
+    k: docread.charset.Decoder
+    truncated: bool
+    /// What all pages together may still spend on style sheets.
+    work: u64
+}
+
+fn Writer.new(limits: Limits) -> Writer { Writer { work: 3 * limits.html.work, b: docread.model.Builder.new(), limits: limits.clone(), k: docread.charset.Decoder.new(limits.cjk), truncated: false } }
+
+fn Writer.full(mut w: Writer) -> bool {
+    if w.b.size() >= w.limits.text_bytes { w.truncated = true }
+    w.truncated
+}
+
+fn Writer.end(move w: Writer, move files: Vec<Attachment>, page: bool, left_out: bool) -> Mail {
+    Mail { truncated: w.truncated, left_out, document: w.b.finish(), attachments: files, page }
+}
+
+fn Writer.place(w: Writer) -> docread.model.Place { docread.model.Place { part: w.b.parts.len() } }
+
+/// What stands above the text of a mail.
+struct Head {
+    subject: str
+    /// Labels and what they say.
+    lines: Vec<(str, str)>
+}
+
+/// Starts a part with the head of a mail.
+fn Writer.head(mut w: Writer, h: Head, files: [Attachment]) {
+    w.b.parts.push(docread.model.Part { name: h.subject.clone(), width: 0.0, height: 0.0 })
+    w.b.block(.Heading { level: 1 }, w.place(), cut(h.subject, 10_000), [])
+    let text: Vec<u8> = []
+    let styles: Vec<docread.model.Styled> = []
+    let add = h.lines.clone()
+    for f in files {
+        let media = if f.media == "" { "" } else { "${f.media}, " }
+        add.push(("Attachment", "${if f.name == "" { "no name" } else { f.name.clone() }} ($media${f.size} bytes)"))
+    }
+    for (label, value) in add {
+        if value == "" { continue }
+        if text.len() > 0 { text.push('\n') }
+        styles.push(docread.model.Styled { from: text.len(), to: text.len() + label.len() + 1, style: .Bold })
+        text.push_str("$label: ${cut(value, 1_000_000)}")
+    }
+    w.b.styled(.Paragraph, w.place(), std.text.from_utf8_lossy(text), [], styles)
+}
+
+priv fn cut(s: str, most: u64) -> str { if s.len() > most { std.text.from_utf8_lossy(std.bytes.of_str(s)[0..most]) } else { s.clone() } }
+
+/// Adds the mail at `from..to`. True if it is a saved web page.
+priv fn Writer.mail(mut w: Writer, d: [u8], from: u64, to: u64, mut p: Parts) -> bool {
+    let f = fields(d, from, to)
+    let first = p.files.len()
+    let (page, pieces) = p.mail(d, f, to, w.limits.depth)
+    if page {
+        w.b.parts.push(docread.model.Part { name: words(f.get(d, "subject"), mut w.k), width: 0.0, height: 0.0 })
+    } else {
+        let lines = [("From", people(f.all(d, "from"), mut w.k)), ("To", people(f.all(d, "to"), mut w.k)), ("Cc", people(f.all(d, "cc"), mut w.k)), ("Date", words(f.get(d, "date"), mut w.k))].to_vec()
+        for l in p.events { add_event(l.text(l.bytes(d), mut w.k), mut lines) }
+        w.head(Head { subject: words(f.get(d, "subject"), mut w.k), lines }, p.files.view_of()[first..])
+    }
+    p.events.clear()
+    let sheet: Vec<u8> = []
+    for l in p.sheets {
+        sheet.push_bytes(w.k.decode(l.bytes(d), l.charset))
+        sheet.push('\n')
+    }
+    p.sheets.clear()
+    let css = std.text.from_utf8_lossy(sheet)
+    for x in pieces {
+        if w.full() { break }
+        if x.rich.is_empty() { for l in x.plain { w.leaf(d, l, css) } } else { w.choice(d, x) }
+    }
+    page
+}
+
+/// Adds what mail programs show of an invitation: what, when and where.
+priv fn add_event(text: str, mut lines: Vec<(str, str)>) {
+    let whole = text.replace("\r", "").replace("\n ", "")
+    let d: [u8] = whole
+    let f = fields(d, after_line(d, std.bytes.find(d, 0, d.len, "BEGIN:VEVENT"), d.len), d.len)
+    for (key, label) in [("summary", "Event"), ("dtstart", "Start"), ("dtend", "End"), ("location", "Place")] {
+        for x in f.list {
+            let name = std.text.from_utf8_lossy(d[x.name.from..x.name.to])
+            if !docread.html.has_at(d, x.name.from, key) || name.len() > key.len() && name.byte(key.len()) != ';' { continue }
+            let value = one_line(std.text.from_utf8_lossy(d[x.value.from..x.value.to])).replace("\\n", " ").replace("\\", "")
+            // Such as `DTSTART;TZID=Europe/Paris:20240411T110000`.
+            if key.starts_with("dt") && value.len() >= 15 && value.byte(8) == 'T' {
+                let zone = std.bytes.find(name, 0, name.len(), "TZID=") + 5
+                value = "${value[0..4]}-${value[4..6]}-${value[6..8]} ${value[9..11]}:${value[11..13]}${if value.ends_with("Z") { " UTC" } else if zone < name.len() { " ${name[zone..]}" } else { "" }}"
+            }
+            lines.push((label.clone(), value))
+            break
+        }
+    }
+}
+
+/// Whether the first part is a web page.
+priv fn page_in(d: [u8], from: u64, to: u64) -> bool {
+    let i = std.bytes.find(d, from, std.num.min(from + 4096, to), "Content-Location:")
+    i < std.num.min(from + 4096, to)
+}
+
+priv fn Writer.leaf(mut w: Writer, d: [u8], l: Leaf, sheet: str) {
+    let bytes = l.bytes(d)
+    if l.media != "text/plain" { w.page(bytes, l.charset, sheet) } else { w.plain(l.text(bytes, mut w.k)) }
+}
+
+/// Adds a web page.
+fn Writer.page(mut w: Writer, data: [u8], charset: str, sheet: str) {
+    let n = w.b.parts.len()
+    let text = w.k.decode(data, if charset == "" { docread.html.declared(data) } else { charset })
+    let limits = docread.html.Limits { text_bytes: w.limits.text_bytes - std.num.min(w.b.size(), w.limits.text_bytes), work: std.num.min(w.work, w.limits.html.work), ..w.limits.html.clone() }
+    let page = docread.html.append(text, docread.html.Source { charset: "utf-8", sheet: sheet.clone() }, n, limits, mut w.b)
+    w.work -= limits.work - page.work
+    w.truncated = w.truncated || page.truncated
+    if w.b.parts[n - 1].name == "" { w.b.parts[n - 1].name = page.title }
+    // Mail programs do not show it.
+    else if page.title != "" && page.title != w.b.parts[n - 1].name { w.b.hidden.push(docread.model.Hidden { why: .Marked, text: page.title, place: w.place() }) }
+}
+
+/// The text of a plain part, its long lines put together again.
+priv fn Leaf.text(l: Leaf, bytes: [u8], mut k: docread.charset.Decoder) -> str {
+    let d = k.decode(bytes, l.charset)
+    let out = Vec.with_capacity<u8>(d.len())
+    let i: u64 = 0
+    // The depth of the quote that the last line left open, when it goes on.
+    let open: Option<u64> = .None
+    while i < d.len() {
+        let next = after_line(d, i, d.len())
+        let end = next
+        while end > i && (d[end - 1] == '\n' || d[end - 1] == '\r') { end -= 1 }
+        let line = d.view_of()[i..end]
+        i = next
+        if !l.flowed {
+            out.push_bytes(line)
+            out.push('\n')
+            continue
+        }
+        let depth: u64 = 0
+        while depth < line.len && line[depth] == '>' { depth += 1 }
+        let text = line[depth..]
+        if text.len > 0 && text[0] == ' ' { text = text[1..] }
+        // A line with two dashes starts a signature, although it ends in a space.
+        let signature = text == b"-- "
+        if open != .Some(depth) || signature {
+            if open is .Some(_) { out.push('\n') }
+            out.push_bytes(line[0..depth])
+            if depth > 0 { out.push(' ') }
+        }
+        let goes_on = text.len > 0 && text[text.len - 1] == ' ' && !signature
+        out.push_bytes(if goes_on && l.glued { text[0..text.len - 1] } else { text })
+        open = if goes_on { .Some(depth) } else { .None }
+        if !goes_on { out.push('\n') }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Adds plain text. Empty lines end paragraphs.
+fn Writer.plain(mut w: Writer, text: str) { for p in paragraphs(text) { if !w.full() { w.b.block(.Paragraph, w.place(), text[p.from..p.to], []) } } }
+
+priv fn paragraphs(text: str) -> Vec<docread.html.Span> {
+    let d = std.bytes.of_str(text)
+    let out: Vec<docread.html.Span> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i <= d.len() {
+        let next = after_line(d, i, d.len())
+        if i == d.len() || std.bytes.trim_ascii(d[i..next]).len == 0 {
+            let to = i
+            while to > from && d[to - 1] <= ' ' { to -= 1 }
+            if to > from { out.push(docread.html.Span { from, to }) }
+            from = next
+            if i == d.len() { break }
+        }
+        i = next
+    }
+    out
+}
+
+/// Adds a text that is there twice. What nobody sees in the web page is listed either way.
+priv fn Writer.choice(mut w: Writer, d: [u8], x: Piece) {
+    let all: Vec<u8> = []
+    for l in x.plain {
+        all.push_str(l.text(l.bytes(d), mut w.k))
+        all.push('\n')
+    }
+    let plain = std.text.from_utf8_lossy(all)
+    let seen = Writer.new(w.limits)
+    seen.b.parts = w.b.parts.clone()
+    let source: Vec<u8> = []
+    seen.work = w.work
+    for l in x.rich {
+        seen.leaf(d, l, "")
+        source.push_bytes(l.bytes(d))
+    }
+    w.work = seen.work
+    w.truncated = seen.truncated
+    if !w.says_same(plain, seen.b.finish(), source) { for l in x.rich { w.leaf(d, l, "") } }
+}
+
+/// Uses `plain` if it has the same words in the same order as `seen`, what people see. If not, its paragraphs that say
+/// something else are hidden text, and the result is false. `source` is the page that `seen` is from.
+fn Writer.says_same(mut w: Writer, plain: str, move seen: docread.model.Document, source: [u8]) -> bool {
+    // Addresses count where they are written: plain text has to show those of its links.
+    let known: Map<u64, bool> = Map.new()
+    let _ = word_codes(seen.text, true, mut known)
+    let shown = word_codes(seen.plain(), true, mut known)
+    if word_codes(plain, false, mut known) == shown {
+        w.plain(plain)
+        for h in seen.hidden { w.b.hidden.push(h.clone()) }
+        return true
+    }
+    // Addresses of pictures are nothing to report.
+    let _ = word_codes(std.text.from_utf8_lossy(source), true, mut known)
+    for x in shown { known.insert(x, true) }
+    for i in 1..std.num.max(shown.len(), 1) { known.insert(pair(shown[i - 1], shown[i]), true) }
+    for p in paragraphs(plain) {
+        let text = plain[p.from..p.to]
+        let last: u64 = 0
+        let new = false
+        for x in word_codes(text, false, mut known) {
+            new = new || !known.contains(x) || last != 0 && !known.contains(pair(last, x))
+            last = x
+        }
+        if new { w.b.hidden.push(docread.model.Hidden { why: .Marked, text: text.trim().clone(), place: w.place() }) }
+    }
+    false
+}
+
+priv fn pair(a: u64, b: u64) -> u64 { (a ^ b.rotate_left(17)).wrapping_mul(0x100_0000_01B3) }
+
+priv fn mix(code: u64, c: u8) -> u64 { (code ^ (if std.text.is_ascii_upper(c) { c + 32 } else { c }).to_u64()).wrapping_mul(0x100_0000_01B3) | 1 }
+
+/// A number for each word of a text. Addresses only count if they are not in `known`, or are added to it with `learn`.
+priv fn word_codes(text: str, learn: bool, mut known: Map<u64, bool>) -> Vec<u64> {
+    let d: [u8] = text
+    let out: Vec<u64> = []
+    let code: u64 = 0
+    let i: u64 = 0
+    while i < d.len {
+        let c = d[i]
+        // What has no width does not split a word.
+        let none = docread.html.shapeless_row(d, i)
+        if none > 0 {
+            i += none
+            continue
+        }
+        let digit = i > 0 && std.text.is_ascii_digit(d[i - 1]) || i + 1 < d.len && std.text.is_ascii_digit(d[i + 1])
+        let within = i > 0 && i + 1 < d.len && std.text.is_ascii_alnum(d[i - 1]) && std.text.is_ascii_alnum(d[i + 1])
+        // From here on are scripts that have no spaces between words: each character counts.
+        let alone = c >= 0xE3 && c < 0xF0
+        // `1.50` is not `150`. Quotation marks and dashes are often not the same ones.
+        let blank = if c == 0xE2 && i + 2 < d.len && d[i + 1] == 0x80 { 3u64 } else { docread.html.blank_at(d, i) }
+        let is_part = std.text.is_ascii_alnum(c) || c >= 128 && !alone && blank == 0
+            || within && (c == '.' || c == ',' || c == ':' || c == '/' || c == '@' || c == '-') || digit && (c == '-' || c == '+' || c == '$' || c == '%')
+        if code == 0 && (docread.html.has_at(d, i, "http") || docread.html.has_at(d, i, "mailto:")) {
+            let to = i
+            while to < d.len && d[to] > ' ' && d[to] != '>' && d[to] != ')' && d[to] != ']' && d[to] != '"' { to += 1 }
+            let end = to
+            while end > i && !std.text.is_ascii_alnum(d[end - 1]) && d[end - 1] < 128 { end -= 1 }
+            for k in i..end { code = mix(code, d[k]) }
+            if learn { known.insert(code, true) } else if !known.contains(code) { out.push(code) }
+            code = 0
+            i = to
+            continue
+        }
+        if !is_part && code != 0 {
+            out.push(code)
+            code = 0
+        }
+        let end = std.num.min(i + (if alone { 3 } else { std.num.max(blank, 1) }), d.len)
+        if is_part || alone { for k in i..end { code = mix(code, d[k]) } }
+        if alone {
+            out.push(code)
+            code = 0
+        }
+        i = end
+    }
+    if code != 0 { out.push(code) }
+    out
+}

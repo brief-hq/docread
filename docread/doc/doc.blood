@@ -1,0 +1,281 @@
+/// Word documents from before 2007 (`.doc`): Word 97 to 2003, and Word 6 and 95.
+namespace docread.doc
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not an OLE file, or one that holds no Word document.
+    NotDoc
+    /// Needs a password.
+    Encrypted
+    /// Written by Word 2 or older.
+    TooOld
+    /// The header or the text can't be found, or the file is over a limit.
+    Damaged
+}
+
+/// Whether this is the start of a file from Word 1 or 2, which had no container.
+pub fn is_ancient(data: [u8]) -> bool { data.starts_with(b"\xDB\xA5") || data.starts_with(b"\x9B\xA5") || data.starts_with(b"\xDC\xA5") }
+
+/// The document as Markdown, with the same rules as for `.docx`.
+///
+/// Page headers and footers are in `document.running`. Comments are notes of their own. Hidden and deleted text is in `document.hidden`. Nothing is
+/// known about pages, so a `Place` only has the row and column of a table cell. Pictures and embedded files are left out. `cjk` is for the
+/// Chinese, Japanese and Korean text of Word 6 and 95.
+pub fn read(data: [u8], limits: docread.opc.Limits, cjk: Option<docread.cjk.Pages>) -> docread.opc.Reading fails { Error } {
+    if is_ancient(data) { fail .TooOld }
+    let f = docread.ole.File.open(data, docread.ole.Limits {}) catch {
+        docread.ole.Error.NotOle => fail Error.NotDoc
+        _ => fail Error.Damaged
+    }
+    let w = Word.open(mut f, data)?
+    let warnings: Vec<docread.opc.Warning> = []
+    let size = lengths(w)
+    // The text has the body first, then the other parts one after another.
+    let ends: Vec<u32> = []
+    let total: u64 = 0
+    for n in size {
+        total = std.num.min(total + n.to_u64(), std.u32.MAX.to_u64())
+        ends.push(total.to_u32())
+    }
+    w.load_pieces(size[0])
+    if w.pieces.is_empty() && size[0] > 0 { fail .Damaged }
+    w.chars = w.load_bins(12, false)
+    w.paras = w.load_bins(13, true)
+    w.load_fonts(65_536)
+    w.load_styles()
+    let sheet = w.sheet()
+    let numbers = w.load_lists(mut sheet)
+    let t = Teller { lines: [], row_ends: [], strays: [], cites: [], boxes: [], pages: [], cjk: if w.old { cjk.clone() } else { .None }, text: [], work: 0 }
+    if !w.load_lines(mut t, ends) { docread.opc.warn(mut warnings, .Truncated) }
+    w.old_lists(mut t, mut numbers)
+    let s = docread.docx.Story.new()
+    s.marking = true
+    s.m = docread.docx.Marks.new(move sheet, Map.new())
+    let most = limits.text_bytes
+    w.load_cites(mut t, mut s)
+    w.load_boxes(mut t, ends)
+    w.tell(mut t, mut s, 0, ends[0], docread.docx.WHITE, most)
+    // Boxes whose place in the text is not known.
+    for i in 0..t.boxes.len() {
+        let (a, z) = (t.boxes[i].from, t.boxes[i].to)
+        t.boxes[i].from = z
+        if a < z && a >= ends[6] && z <= ends[7] { w.tell(mut t, mut s, a, z, docread.docx.UNKNOWN, most) }
+    }
+    w.tell_notes(mut t, mut s, ends, most)
+    if w.cut { docread.opc.warn(mut warnings, .DamagedPart) }
+    if f.find("ObjectPool") is .Some(i) && f.entries[i].children.len() > 0 { docread.opc.warn(mut warnings, .LeftOut) }
+    let d = docread.docx.blocks(mut s, move numbers, docread.docx.Limits { text_bytes: most })
+    w.tell_headers(mut t, ends, mut d, most)
+    if s.warnings.len() > 0 || t.work > MAX_WORK { docread.opc.warn(mut warnings, .Truncated) }
+    docread.opc.Reading { document: d, warnings }
+}
+
+/// The lengths of the parts of the text, in the order they have in it: body, footnotes, headers, macros, comments, endnotes, text
+/// boxes, text boxes in headers.
+priv fn lengths(w: Word) -> [u32; 8] {
+    let at: u64 = if w.old { 0x34 } else { 0x4C }
+    let out = [0u32; 8]
+    for i in 0u64..8 {
+        let n = docread.ole.u32_at(w.main, at + i * 4)
+        out[i] = if n < 0x8000_0000 { n } else { 0 }
+    }
+    out
+}
+
+priv fn Word.open(mut f: docread.ole.File, data: [u8]) -> Word fails { Error } {
+    let .Some(i) = f.find("WordDocument") else { fail .NotDoc }
+    let main = f.read(data, i) catch { _ => fail Error.Damaged }
+    if main.len() < 0x200 { fail .Damaged }
+    let version = docread.ole.u16_at(main, 2)
+    let flags = docread.ole.u16_at(main, 10)
+    if flags & 0x100 != 0 { fail .Encrypted }
+    let w = Word {
+        main, table: [], data: [], old: version < 193, old_wide: version < 193 && flags & 0x1000 != 0, pieces: [], chars: Bins { from: [], page: [], paras: false }, paras: Bins { from: [], page: [], paras: true },
+        fonts: [], styles: [], page: 1252, far_page: 0, cut: false,
+    }
+    if w.old {
+        w.page = if docread.ole.u16_at(w.main, 0x14) == 256 { 10000 } else { page_of(docread.ole.u16_at(w.main, 6)) }
+        if is_far(w.page) { w.far_page = w.page }
+        return w
+    }
+    for name in [if flags & 0x200 != 0 { "1Table" } else { "0Table" }, if flags & 0x200 != 0 { "0Table" } else { "1Table" }] {
+        if w.table.is_empty() { w.table = (f.stream(data, name) catch { _ => fail Error.Damaged }) ?? [] }
+    }
+    w.data = (f.stream(data, "Data") catch { _ => fail Error.Damaged }) ?? []
+    w
+}
+
+/// The Windows code page for text in a language.
+fn page_of(language: u32) -> u32 {
+    match language & 0x3FF {
+        0x01 | 0x20 | 0x29 => 1256,
+        0x02 | 0x19 | 0x22 | 0x23 | 0x2F => 1251,
+        0x04 => if language == 0x404 || language == 0xC04 || language == 0x1404 { 950 } else { 936 },
+        0x05 | 0x0E | 0x15 | 0x18 | 0x1B | 0x1C | 0x24 => 1250,
+        0x1A => if language == 0xC1A { 1251 } else { 1250 },
+        0x08 => 1253,
+        0x0D => 1255,
+        0x11 => 932,
+        0x12 => 949,
+        0x1E => 874,
+        0x1F => 1254,
+        0x25 | 0x26 | 0x27 => 1257,
+        0x2A => 1258,
+        _ => 1252,
+    }
+}
+
+/// Finds where notes and comments are cited in the body.
+priv fn Word.load_cites(w: Word, mut t: Teller, mut s: docread.docx.Story) {
+    for x in [(2u64, 2u64, docread.docx.CITE_FOOT), (46, 2, docread.docx.CITE_END), (4, if w.old { 20 } else { 30 }, docread.docx.CITE_COMMENT)] {
+        let p = w.plc(x.0, x.1)
+        for k in 0..p.count {
+            let number = (k + 1).to_u32()
+            if x.2 == docread.docx.CITE_FOOT { s.m.foot.push(number) }
+            if x.2 == docread.docx.CITE_END { s.m.end.push(number) }
+            t.cites.push(Cite { at: w.pos(p, k), kind: x.2, number: if x.2 == docread.docx.CITE_COMMENT { number } else { k.to_u32() } })
+        }
+    }
+    std.sort.sort_by_key(mut t.cites) { c => c.at }
+}
+
+/// Writes the notes and comments after the body.
+priv fn Word.tell_notes(w: Word, mut t: Teller, mut s: docread.docx.Story, ends: Vec<u32>, most: u64) {
+    for x in [(3u64, 0u64, docread.docx.FOOT), (47, 4, docread.docx.END), (5, 3, docread.docx.COMMENT)] {
+        let p = w.plc(x.0, 0)
+        // The last position only ends the part.
+        for k in 0..if p.count > 0 { p.count - 1 } else { 0 } {
+            let start = ends[x.1]
+            let limit = ends[x.1 + 1]
+            let from = w.inside(p, k, start, limit)
+            let to = w.inside(p, k + 1, start, limit)
+            if from >= to { continue }
+            if s.out.len() > most || t.work > MAX_WORK { break }
+            s.mark(x.2, (k + 1).to_u32())
+            if x.2 == docread.docx.COMMENT {
+                let name = w.author(mut t, k)
+                if name.len() > 0 {
+                    name.push_str(": ")
+                    s.marked_text(name, 0)
+                }
+            }
+            w.tell(mut t, mut s, from, to, docread.docx.WHITE, most)
+        }
+    }
+}
+
+/// Who wrote comment `k`.
+priv fn Word.author(w: Word, mut t: Teller, k: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let p = w.plc(4, if w.old { 20 } else { 30 })
+    if k >= p.count { return out }
+    let d = p.item(k)
+    let names = w.part(36)
+    let skip = w.u16(d + (if w.old { 10 } else { 20 }))
+    let at = names.from
+    t.work += skip.to_u64()
+    for _ in 0..skip { if at < names.to { at += if w.old { (w.u16(at) & 0xFF).to_u64() + 1 } else { w.u16(at).to_u64() * 2 + 2 } } }
+    if at >= names.to { return out }
+    if w.old {
+        let n = (w.u16(at) & 0xFF).to_u64()
+        if at + 1 + n <= names.to { docread.codepage.Page.new(w.page, .None).decode(w.stream(.Table)[at + 1..at + 1 + n], mut out) }
+    } else {
+        let n = w.u16(at).to_u64() * 2
+        if at + 2 + n <= names.to && n < 512 { docread.ole.push_utf16(w.stream(.Table)[at + 2..at + 2 + n], mut out) }
+    }
+    out
+}
+
+/// Adds the page headers and footers, each different text once.
+priv fn Word.tell_headers(w: Word, mut t: Teller, ends: Vec<u32>, mut d: docread.model.Document, most: u64) {
+    let p = w.plc(11, 0)
+    let used: u64 = 0
+    // The first six are the lines above the footnotes. Then each section has six: headers before footers.
+    for footers in [false, true] {
+        for k in 6..if p.count > 0 { p.count } else { 6 } {
+            let of = (k - 6) % 6
+            if (of == 2 || of == 3 || of == 5) != footers { continue }
+            let from = w.inside(p, k, ends[1], ends[2])
+            let to = w.inside(p, k + 1, ends[1], ends[2])
+            if from >= to || used > most || d.running.len() > 1_000 { continue }
+            let s = docread.docx.Story.new()
+            s.marking = true
+            s.m = docread.docx.Marks.new(w.sheet(), Map.new())
+            w.tell(mut t, mut s, from, to, docread.docx.WHITE, most)
+            used += s.out.len() + w.styles.len() * 8
+            let found = docread.docx.blocks(mut s, docread.docx.Numbering.new(), docread.docx.Limits { text_bytes: most })
+            let text = found.plain().trim().clone()
+            let known = text == ""
+            for r in d.running { if r.text == text { known = true } }
+            if !known { d.running.push(docread.model.Cell { text, place: docread.model.Place {} }) }
+            for h in found.hidden { d.hidden.push(h.clone()) }
+        }
+    }
+}
+
+/// Finds the text boxes of the body and where they are anchored.
+priv fn Word.load_boxes(w: Word, mut t: Teller, ends: Vec<u32>) {
+    if w.old {
+        let p = w.plc(56, 20)
+        for k in 0..p.count { t.boxes.push(Box { at: std.u32.MAX, from: w.inside(p, k, ends[5], ends[6]), to: w.inside(p, k + 1, ends[5], ends[6]) }) }
+        return
+    }
+    let groups = w.groups()
+    for x in [(56u64, 40u64, 5u64, 0u32, ends[0]), (58, 41, 6, ends[1], ends[2])] {
+        let anchors: Vec<(u32, u32)> = []
+        let a = w.plc(x.1, 26)
+        for k in 0..a.count { anchors.push((w.u32(a.item(k)), w.inside(a, k, x.3, x.4))) }
+        std.sort.sort_by_key(mut anchors) { s => s.0 }
+        let p = w.plc(x.0, 22)
+        for k in 0..p.count {
+            let from = w.inside(p, k, ends[x.2], ends[x.2 + 1])
+            let to = w.inside(p, k + 1, ends[x.2], ends[x.2 + 1])
+            let shape = w.u32(p.item(k) + 14)
+            if from >= to || shape == 0 { continue }
+            t.boxes.push(Box { at: found(anchors, found(groups, shape) ?? shape) ?? std.u32.MAX, from, to })
+        }
+    }
+    std.sort.sort_by_key(mut t.boxes) { b => b.at }
+}
+
+/// What goes with `key` in a list that is sorted by it.
+priv fn found(v: Vec<(u32, u32)>, key: u32) -> Option<u32> {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if v[mid].0 < key { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < v.len() && v[lo].0 == key { .Some(v[lo].1) } else { .None }
+}
+
+/// For each shape in a group, the number of the outermost group, which is the one that is anchored in the text.
+priv fn Word.groups(w: Word) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let s = w.part(50)
+    // The ends of the open groups, and the shape that stands for the outermost.
+    let open: Vec<u64> = []
+    let top: u32 = 0
+    let at = s.from
+    while at + 8 <= s.to {
+        while open.len() > 0 && at >= open[open.len() - 1] { open.truncate(open.len() - 1) }
+        let kind = w.u16(at + 2)
+        let end = at + 8 + w.u32(at + 4).to_u64()
+        if kind == 0xF003 {
+            open.push(end)
+            at += 8
+            // The outermost group holds the whole drawing.
+            if open.len() == 2 { top = 0 }
+            continue
+        }
+        if kind == 0xF00A && open.len() > 1 {
+            if top == 0 { top = w.u32(at + 8) }
+            out.push((w.u32(at + 8), top))
+        }
+        // Inside are the shapes: the drawing and the shape itself. Each drawing has a byte in front.
+        if kind == 0xF002 || kind == 0xF004 { at += 8 } else { at = end }
+        if kind == 0xF000 || open.is_empty() && at < s.to && w.u16(at) & 0xFF < 2 && w.u16(at + 3) == 0xF002 { at += 1 }
+    }
+    std.sort.sort_by_key(mut out) { x => x.0 }
+    out
+}

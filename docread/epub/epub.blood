@@ -1,0 +1,289 @@
+/// Electronic books (`.epub`, versions 2 and 3) as Markdown, chapter by chapter in reading order.
+///
+/// Each file of the book is a part with the name it has in the table of contents. Scripts, pictures, sound and addresses outside
+/// the book are not followed.
+namespace docread.epub
+
+/// Style sheets are read again for every chapter that uses them, up to this many bytes in all.
+const MAX_SHEET_BYTES: u64 = 33_554_432
+const MAX_CHAPTERS: u64 = 20_000
+const MAX_PATH: u64 = 2_000
+/// Most steps for style sheets in all chapters together.
+const MAX_WORK: u64 = 100_000_000
+
+const HREF: u64 = docread.markup.code("href")
+const TYPE: u64 = docread.markup.code("type")
+const ID: u64 = docread.markup.code("id")
+const MEDIA_TYPE: u64 = docread.markup.code("media-type")
+const FULL_PATH: u64 = docread.markup.code("full-path")
+const ALGORITHM: u64 = docread.markup.code("Algorithm")
+
+/// A file of the book, as its list of contents names it.
+struct Item {
+    path: str
+    kind: str
+    properties: str
+    /// The `id` of another item to read if this one can't be.
+    fallback: str
+}
+
+/// Whether a package is a book.
+pub fn is_package(mut p: docread.opc.Package) -> bool {
+    let name = p.part("mimetype") catch { _ => .None }
+    if name is .Some(n) { if std.bytes.trim_ascii(n) == b"application/epub+zip" { return true } }
+    let box = p.part("META-INF/container.xml") catch { _ => .None }
+    if box is .Some(c) { return root_of(c) != "" }
+    false
+}
+
+/// `cjk` is for old books in Chinese, Japanese or Korean that are not in Unicode.
+pub fn read(data: [u8], limits: docread.opc.Limits, cjk: Option<docread.cjk.Pages>) -> docread.opc.Reading fails { docread.opc.Error } {
+    let p = docread.opc.Package.open(data, limits)?
+    let .Some(box) = p.part("META-INF/container.xml")? else { fail .WrongFormat }
+    let root = root_of(box)
+    let locked: Map<str, bool> = Map.new()
+    if p.part("META-INF/encryption.xml")? is .Some(e) { locked = locked_files(e) }
+    if locked.contains(root) { fail .Protected }
+    let .Some(raw) = p.part(root)? else { fail .WrongFormat }
+    let (items, spine, contents) = read_list(as_utf8(move raw, cjk), folder(root))
+    if spine.is_empty() { fail .BadXml }
+
+    let warnings: Vec<docread.opc.Warning> = []
+    let names: Map<str, str> = Map.new()
+    for i in 0..items.len() {
+        let path = items[i].path.clone()
+        if items[i].kind != "application/x-dtbncx+xml" && !(" ${items[i].properties} ".contains(" nav ")) || locked.contains(path) { continue }
+        let toc = p.part(path) catch { _ => .None }
+        if toc is .Some(t) { read_contents(as_utf8(move t, cjk), folder(path), mut names) }
+    }
+    let b = docread.model.Builder.new()
+    let done: Map<str, bool> = Map.new()
+    let sheets = Sheets { known: Map.new(), left: MAX_SHEET_BYTES, whole: true }
+    let work = MAX_WORK
+    for id in spine {
+        let path = readable(items, contents, id)
+        if path == "" {
+            docread.opc.warn(mut warnings, .LeftOut)
+            continue
+        }
+        if done.contains(path) { continue }
+        if done.len() >= MAX_CHAPTERS || b.size() >= limits.text_bytes || work == 0 {
+            docread.opc.warn(mut warnings, .Truncated)
+            break
+        }
+        done.insert(path.clone(), true)
+        // A book is all or nothing: one without its chapters would look like a short book.
+        if locked.contains(path) { fail .Protected }
+        let found = p.part(path) catch {
+            docread.opc.Error.TooLarge => fail .TooLarge
+            docread.opc.Error.Encrypted => fail .Protected
+            _ => .None
+        }
+        let .Some(page) = found else {
+            docread.opc.warn(mut warnings, .DamagedPart)
+            continue
+        }
+        b.parts.push(docread.model.Part { name: names.lookup(path) ?? "", width: 0.0, height: 0.0 })
+        let n = b.parts.len()
+        let css = sheets.of_page(page, folder(path), mut p)
+        let most = docread.html.Limits { text_bytes: limits.text_bytes - b.size(), cjk: cjk.clone() }
+        most.work = std.num.min(most.work, work)
+        let r = docread.html.append(page, docread.html.Source { sheet: css, whole: sheets.whole, xml: true }, n, most, mut b)
+        work -= most.work - r.work
+        if b.parts[n - 1].name == "" { b.parts[n - 1].name = r.title }
+        if r.truncated { docread.opc.warn(mut warnings, .Truncated) }
+    }
+    if sheets.left == 0 { docread.opc.warn(mut warnings, .LeftOut) }
+    if p.is_damaged() { docread.opc.warn(mut warnings, .DamagedPart) }
+    docread.opc.Reading { document: b.finish(), warnings }
+}
+
+/// The path of the list of contents, or "".
+priv fn root_of(d: [u8]) -> str {
+    let at: u64 = 0
+    loop {
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .Eof || t.kind is .Broken { return "" }
+        if t.name != docread.markup.code("rootfile") || t.kind is .End { continue }
+        let kind = t.value(d, MEDIA_TYPE)
+        if kind == "" || kind == "application/oebps-package+xml" { return docread.opc.resolve("", t.value(d, FULL_PATH)) }
+    }
+}
+
+/// The files that are encrypted. Fonts that are only scrambled, which the standard allows, don't count.
+priv fn locked_files(d: [u8]) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    let at: u64 = 0
+    let how = ""
+    loop {
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .Eof || t.kind is .Broken { return out }
+        if t.kind is .End { continue }
+        if t.name == docread.markup.code("EncryptedData") { how = "" }
+        // The first is for the file, and others for its key.
+        if t.name == docread.markup.code("EncryptionMethod") && how == "" { how = t.value(d, ALGORITHM) }
+        if t.name == docread.markup.code("CipherReference") && how != "http://www.idpf.org/2008/embedding" && how != "http://ns.adobe.com/pdf/enc#RC" {
+            out.insert(inside("", t.value(d, docread.markup.code("URI"))), true)
+        }
+    }
+}
+
+/// The files of a book, the `id` of those to read in order, and where each `id` is in the list.
+priv fn read_list(d: [u8], dir: str) -> (Vec<Item>, Vec<str>, Map<str, u64>) {
+    let items: Vec<Item> = []
+    let spine: Vec<str> = []
+    let known: Map<str, u64> = Map.new()
+    let at: u64 = 0
+    loop {
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .Eof || t.kind is .Broken { return (items, spine, known) }
+        if t.kind is .End { continue }
+        if t.name == docread.markup.code("item") {
+            known.insert(t.value(d, ID), items.len())
+            items.push(Item {
+                path: inside(dir, t.value(d, HREF)), kind: t.value(d, MEDIA_TYPE), properties: t.value(d, docread.markup.code("properties")),
+                fallback: t.value(d, docread.markup.code("fallback")),
+            })
+        } else if t.name == docread.markup.code("itemref") { spine.push(t.value(d, docread.markup.code("idref"))) }
+    }
+}
+
+/// The path of an item, or of what stands in for it if that is a picture or the like, or "".
+priv fn readable(items: Vec<Item>, known: Map<str, u64>, id: str) -> str {
+    let next = id.clone()
+    for _ in 0..8 {
+        let .Some(i) = known.lookup(next) else { return "" }
+        let kind = items[i].kind.clone()
+        if kind == "" || kind.contains("html") || kind.contains("xml") || kind.starts_with("text/") { return items[i].path.clone() }
+        next = items[i].fallback.clone()
+    }
+    ""
+}
+
+/// Takes the names of files from a table of contents, which is a page with lists of links or, in older books, a file of its own kind.
+priv fn read_contents(d: [u8], dir: str, mut names: Map<str, str>) {
+    let at: u64 = 0
+    // Lists of pages and of landmarks have another type.
+    let counts = true
+    let label = ""
+    loop {
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .Eof || t.kind is .Broken { return }
+        if t.name == docread.markup.code("nav") { counts = t.kind is .End || " ${t.value(d, TYPE)} ".contains(" toc ") }
+        if t.name == docread.markup.code("pageList") && t.kind is .Start { docread.markup.skip(d, mut at) }
+        if t.kind is .Start && t.name == docread.markup.code("a") && counts {
+            let to = t.value(d, HREF)
+            name_file(inside(dir, to), label_of(d, mut at), mut names)
+        } else if t.kind is .Start && t.name == docread.markup.code("navLabel") { label = label_of(d, mut at) } else if t.name == docread.markup.code("content") && !(t.kind is .End) {
+            name_file(inside(dir, t.value(d, docread.markup.code("src"))), label, mut names)
+        }
+    }
+}
+
+/// The first entry for a file names it. Later ones are for places in it.
+priv fn name_file(path: str, label: str, mut names: Map<str, str>) {
+    if label != "" && !names.contains(path) { names.insert(path.clone(), label.clone()) }
+}
+
+/// The text of an element, whose start tag was just read, in one line.
+priv fn label_of(d: [u8], mut at: u64) -> str {
+    let all = std.bytes.Bytes.new()
+    let depth: u64 = 1
+    while depth > 0 {
+        let t = docread.markup.next(d, mut at)
+        match t.kind {
+            .Text | .Cdata => t.text(d, mut all),
+            .Start => depth += 1,
+            .End => depth -= 1,
+            .Empty => {}
+            _ => break,
+        }
+    }
+    let out: Vec<u8> = []
+    for c in all.view_of() {
+        if c > ' ' { out.push(c) } else if out.len() > 0 && out[out.len() - 1] != ' ' { out.push(' ') }
+    }
+    std.text.from_utf8_lossy(out).trim().clone()
+}
+
+struct Sheets {
+    known: Map<str, str>
+    /// How many more bytes of style sheets chapters may use.
+    left: u64
+    /// The last page got all that it names.
+    whole: bool
+}
+
+/// The style sheets that a page names, one after the other.
+priv fn Sheets.of_page(mut s: Sheets, page: [u8], dir: str, mut p: docread.opc.Package) -> str {
+    let out = ""
+    s.whole = true
+    let at: u64 = 0
+    loop {
+        let t = docread.markup.next(page, mut at)
+        if t.kind is .Eof || t.kind is .Broken || t.name == docread.markup.code("body") { return out }
+        if t.name != docread.markup.code("link") || t.kind is .End || !t.value(page, docread.markup.code("rel")).contains("stylesheet") { continue }
+        s.add(inside(dir, t.value(page, HREF)), 0, mut p, mut out)
+    }
+}
+
+/// Adds the style sheet at `path`, after those that it imports.
+priv fn Sheets.add(mut s: Sheets, path: str, depth: u64, mut p: docread.opc.Package, mut out: str) {
+    if !s.known.contains(path) {
+        let css = p.part(path) catch { _ => .None }
+        s.known.insert(path.clone(), if css is .Some(c) { std.text.from_utf8_lossy(c) } else { "" })
+    }
+    let css = s.known.lookup(path) ?? ""
+    if css == "" || depth > 8 { s.whole = false }
+    // Small ones cost something too: they can import each other many times.
+    s.left -= std.num.min(s.left, css.len() + 500)
+    if css == "" || depth > 8 || s.left == 0 { return }
+    let d = std.bytes.of_str(css)
+    let i = std.bytes.find(d, 0, d.len(), "@import")
+    while i < d.len() {
+        // `"a.css"`, `url(a.css)` or both.
+        let end = std.bytes.find_byte(d, i, d.len(), ';')
+        let from = i + 7
+        while from < end && (d[from] == ' ' || d[from] == '"' || d[from] == '\'') { from += 1 }
+        if docread.html.has_at(d, from, "url(") { from += 4 }
+        while from < end && (d[from] == ' ' || d[from] == '"' || d[from] == '\'') { from += 1 }
+        let to = from
+        while to < end && d[to] != '"' && d[to] != '\'' && d[to] != ')' { to += 1 }
+        s.add(inside(folder(path), css[from..to]), depth + 1, mut p, mut out)
+        i = std.bytes.find(d, end, d.len(), "@import")
+    }
+    out.push(css)
+    out.push("\n")
+}
+
+priv fn folder(path: str) -> str {
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
+    path[..cut].clone()
+}
+
+/// The path in the package that a relative address stands for, without the place in the file, or "" for one that leads elsewhere.
+priv fn inside(dir: str, url: str) -> str {
+    // No file of a book has such a name, and it would be put together for each link.
+    if dir.len() + url.len() > MAX_PATH { return "" }
+    let out: Vec<u8> = []
+    let d = std.bytes.of_str(url)
+    let i: u64 = 0
+    while i < d.len() && d[i] != '#' && d[i] != '?' {
+        if d[i] == ':' { return "" }
+        if d[i] == '%' && i + 2 < d.len() {
+            if docread.pdf.hex_val(d[i + 1]) is .Some(high) { if docread.pdf.hex_val(d[i + 2]) is .Some(low) {
+                out.push(high << 4 | low)
+                i += 3
+                continue
+            } }
+        }
+        out.push(d[i])
+        i += 1
+    }
+    if out.is_empty() { "" } else { docread.opc.resolve(dir, std.text.from_utf8_lossy(out)) }
+}
+
+priv fn as_utf8(move d: Vec<u8>, cjk: Option<docread.cjk.Pages>) -> Vec<u8> {
+    if std.bytes.is_valid_utf8(d) { d } else { docread.charset.decode(d, docread.html.declared(d), cjk) }
+}

@@ -1,0 +1,117 @@
+/// The national two-byte codes that older Chinese, Japanese and Korean files use, as glyph numbers of Adobe's collections.
+namespace docread.pdf
+
+@derive(Copy, Eq)
+enum Code {
+    /// Rows of 94 columns, both bytes from 0x21.
+    Seven
+    /// The same from 0xA1.
+    Euc
+    Sjis
+    Gbk
+    Big5
+    Uhc
+}
+
+/// Which code a predefined character map such as `90ms-RKSJ-H` reads.
+priv fn code_named(name: str) -> Option<Code> {
+    let n = name.len()
+    // All but the two plain ones end in their direction.
+    let s = if n > 2 && name.byte(n - 2) == '-' { name[..n - 2] } else { name[..n] }
+    if s == "H" || s == "V" || s == "78" || s == "Add" || s == "Ext" || s == "NWP" || s == "GB" || s == "GBT" || s == "KSC" { return .Some(.Seven) }
+    if s.ends_with("RKSJ") { return .Some(.Sjis) }
+    if s.starts_with("GBK") { return .Some(.Gbk) }
+    if s.starts_with("KSCms-UHC") { return .Some(.Uhc) }
+    if s.starts_with("ETen") || s.starts_with("B5") || s.starts_with("HK") { return .Some(.Big5) }
+    if s.starts_with("CNS") { return .None }
+    if s.ends_with("EUC") { .Some(.Euc) } else { .None }
+}
+
+/// Fills in the glyph number of every code of `name`, if it is such a map. `runs` is a `Collection`'s codes, and `by_cid`
+/// says what each glyph stands for.
+fn national_codes(name: str, runs: str, by_cid: Vec<u32>, mut font: Font) {
+    let .Some(kind) = code_named(name) else { return }
+    font.short = [c < 0x81 && kind != .Seven || c < 0x21 || kind == .Sjis && c >= 0xA0 && c < 0xE0 for c in 0..256]
+    font.cids = Vec.filled(65536, 0)
+    let half: u32 = if kind == .Sjis || name.starts_with("EUC") { 231 } else if kind == .Big5 { 13648 } else if name.starts_with("GB") { 814 } else { 8094 }
+    // Latin letters come in two widths, and these names ask for the one where they differ.
+    if name.starts_with("KSCms-UHC-H") && !name.contains("HW") || name.starts_with("GBKp") || name.starts_with("KSCpc") || name.contains("msp") || name.starts_with("ETenms") || name.contains("pc-") { half = 1 }
+    if kind != .Seven { for c in 0..95 { font.cids[32 + c] = half + c.to_u32() } }
+    if half == 814 { for c in 0..95 { font.cids[32 + c] = if c == 0 { 7716 } else { 813 + c.to_u32() } } }
+    if name.starts_with("90ms-") { font.cids[126] = 631 }
+    if kind == .Sjis { for c in 0..64 { font.cids[0xA0 + c] = 326 + c.to_u32() } }
+    if name.starts_with("EUC") { for c in 0..64 { font.cids[0x8EA0 + c] = 326 + c.to_u32() } }
+    let at: u64 = 0
+    let cid: u32 = 0
+    let parts: [u32; 3] = [0, 0, 0]
+    let k: u64 = 0
+    for c in runs.chars() {
+        parts[k] = coded(c)
+        k += 1
+        if k < 3 { continue }
+        k = 0
+        at += parts[0].to_u64()
+        cid = step(cid, parts[2])
+        for _ in 0..parts[1] {
+            let code = code_at(kind, at)
+            if code < 65536 { font.cids[code] = cid }
+            at += 1
+            cid += 1
+        }
+    }
+    if kind == .Uhc { for i in 0..8822 { font.cids[beyond_euc(i, 178, 26, 84, 0xA1)] = 9333 + i.to_u32() } }
+    if kind == .Gbk { add_gbk(by_cid, mut font) }
+}
+
+/// The code at place `i` of a table's rows.
+priv fn code_at(kind: Code, i: u64) -> u64 {
+    match kind {
+        .Seven => if i < 94 * 94 { 0x2121 + i / 94 * 256 + i % 94 } else { 65536 },
+        .Sjis => {
+            let t = i % 188
+            (i / 188 + (if i / 188 < 31 { 0x81 } else { 0xC1 })) * 256 + 0x40 + t + (if t < 63 { 0 } else { 1 })
+        }
+        .Big5 => {
+            let t = i % 157
+            (0xA1 + i / 157) * 256 + (if t < 63 { 0x40 + t } else { 0xA1 + t - 63 })
+        }
+        _ => 0xA1A1 + i / 94 * 256 + i % 94,
+    }
+}
+
+/// The `i`th code outside the rows of 94: 32 whole rows of `wide` codes, then what is free in the rows from `row` on.
+priv fn beyond_euc(i: u64, wide: u64, letters: u64, narrow: u64, row: u64) -> u64 {
+    let whole = 32 * wide
+    let (lead, t) = if i < whole { (0x81 + i / wide, i % wide) } else { (row + (i - whole) / narrow, (i - whole) % narrow) }
+    // Korean leaves out the codes between the capitals, the small letters and 0x81.
+    let trail = if letters == 26 { if t < 26 { 0x41 + t } else if t < 52 { 0x61 + t - 26 } else { 0x81 + t - 52 } } else { if t < 63 { 0x40 + t } else { 0x80 + t - 63 } }
+    lead * 256 + trail
+}
+
+/// GBK adds the other Chinese characters of Unicode 1.1, in Unicode order.
+priv fn add_gbk(by_cid: Vec<u32>, mut font: Font) {
+    let first: u64 = 0x4E00
+    let count: u64 = 20902
+    let cid_of: Vec<u32> = Vec.filled(count, 0)
+    for cid in 0..by_cid.len() {
+        let u = by_cid[cid].to_u64()
+        if u >= first && u < first + count { if cid_of[u - first] == 0 { cid_of[u - first] = cid.to_u32() } }
+    }
+    for cid in font.cids.clone() {
+        let u = if cid.to_u64() < by_cid.len() { by_cid[cid.to_u64()].to_u64() } else { 0 }
+        if u >= first && u < first + count { cid_of[u - first] = 0 }
+    }
+    let i: u64 = 0
+    for cid in cid_of {
+        if cid == 0 { continue }
+        let code = beyond_euc(i, 190, 0, 96, 0xAA)
+        if code < 65536 { font.cids[code] = cid }
+        i += 1
+    }
+    // Signs, and characters that Unicode has twice, as first code, last code and first CID.
+    for (from, to, cid) in [
+        (0xA840u64, 0xA87Eu64, 9907u32), (0xA880, 0xA895, 9970), (0xA940, 0xA957, 9992), (0xA959, 0xA95A, 10016), (0xA95C, 0xA95C, 10018),
+        (0xA960, 0xA97E, 10019), (0xA980, 0xA995, 10050), (0xA996, 0xA996, 7703), (0xFD9C, 0xFD9C, 22031), (0xFD9D, 0xFD9D, 2562), (0xFD9E, 0xFD9E, 16595),
+        (0xFD9F, 0xFD9F, 8204), (0xFDA0, 0xFDA0, 20611), (0xFE40, 0xFE40, 4697), (0xFE41, 0xFE7E, 22032), (0xFE80, 0xFEA0, 22094),
+    ] { for code in from..to + 1 { font.cids[code] = cid + (code - from).to_u32() } }
+}

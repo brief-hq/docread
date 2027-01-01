@@ -1,0 +1,227 @@
+/// The rich text of Outlook messages: how it is packed, and the web page or the plain text inside it.
+namespace docread.mail
+
+/// What the packing starts from, as MS-OXRTFCP gives it.
+priv const START: str = "{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript \\fdecor MS Sans SerifSymbolArialTimes New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \\pard\\plain\\f0\\fs20\\b\\i\\u\\tab\\tx"
+
+/// Unpacks rich text. What is damaged ends it early.
+fn unpacked(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if d.len < 16 { return out }
+    if docread.ole.u32_at(d, 8) != 0x75465A4C { return d[16..].to_vec() }
+    let window: Vec<u8> = Vec.filled(4096, 32)
+    let at: u64 = 0
+    for c in std.bytes.of_str(START) {
+        window[at] = c
+        at += 1
+    }
+    let i: u64 = 16
+    while i < d.len {
+        let flags = d[i]
+        i += 1
+        for bit in 0u8..8 {
+            if flags >> bit & 1 == 0 {
+                if i >= d.len { return out }
+                window[at] = d[i]
+                out.push(d[i])
+                at = (at + 1) & 4095
+                i += 1
+                continue
+            }
+            if i + 1 >= d.len { return out }
+            let from = d[i].to_u64() << 4 | d[i + 1].to_u64() >> 4
+            let count = (d[i + 1] & 15).to_u64() + 2
+            i += 2
+            if from == at { return out }
+            for k in 0..count {
+                let c = window[(from + k) & 4095]
+                window[at] = c
+                out.push(c)
+                at = (at + 1) & 4095
+            }
+        }
+    }
+    out
+}
+
+/// What holds inside one pair of braces.
+@derive(Copy)
+struct Group {
+    /// Nothing in it is text.
+    skip: bool
+    /// Inside a piece of the web page.
+    tag: bool
+    /// Only for programs that show the rich text, not the web page.
+    rtf_only: bool
+    hidden: bool
+    fonts: bool
+    /// How many characters follow a `\u` for programs that do not know it.
+    spare: u64
+    page: u32
+}
+
+struct Rich {
+    /// A web page if `html`, and otherwise plain text, as UTF-8.
+    text: Vec<u8>
+    html: bool
+}
+
+struct Unwrap {
+    out: Vec<u8>
+    /// Bytes in code page `page` that are not in `out` yet.
+    held: Vec<u8>
+    page: u32
+    /// The last of `held` is the first half of a character.
+    half: bool
+    /// The first half of a character in UTF-16.
+    high: u32
+}
+
+priv fn Unwrap.flush(mut u: Unwrap, mut k: docread.charset.Decoder) {
+    if u.held.len() == 0 { return }
+    u.out.push_bytes(k.from_page(u.held, u.page))
+    u.held.clear()
+    u.half = false
+}
+
+priv fn Unwrap.byte(mut u: Unwrap, c: u8, page: u32, tag: bool, mut k: docread.charset.Decoder) {
+    if c < 128 && !u.half {
+        u.flush(mut k)
+        // Outside its tags, the text of the page is only text.
+        if !tag && c == '<' { u.out.push_str("&lt;") } else if !tag && c == '&' { u.out.push_str("&amp;") } else { u.out.push(c) }
+        return
+    }
+    if page != u.page {
+        u.flush(mut k)
+        u.page = page
+    }
+    u.held.push(c)
+    u.half = !u.half && docread.codepage.is_lead(page, c)
+}
+
+priv fn Unwrap.unicode(mut u: Unwrap, n: u32, mut k: docread.charset.Decoder) {
+    u.flush(mut k)
+    if n >> 10 == 0x36 {
+        u.high = n
+        return
+    }
+    let c = if n >> 10 == 0x37 { if u.high != 0 { 0x10000 + ((u.high & 0x3FF) << 10) + (n & 0x3FF) } else { 0xFFFD } } else { n }
+    u.high = 0
+    let _ = u.out.push_scalar(docread.html.letter_of(c))
+}
+
+/// Takes the web page out of rich text that was made from one (MS-OXRTFEX), or the text out of any other.
+fn unwrap(d: [u8], mut k: docread.charset.Decoder) -> Rich {
+    let head = std.num.min(d.len, 1_000)
+    let html = std.bytes.find(d, 0, head, "\\fromhtml") < head
+    let u = Unwrap { out: [], held: [], page: 1252, half: false, high: 0 }
+    let groups: Vec<Group> = []
+    let g = Group { skip: false, tag: false, rtf_only: false, hidden: false, fonts: false, spare: 1, page: 1252 }
+    let fonts: Map<u64, u32> = Map.new()
+    let main: u32 = 1252
+    let font: u64 = 0
+    // Characters still to leave out after a `\u`.
+    let leave: u64 = 0
+    let i: u64 = 0
+    while i < d.len {
+        let c = d[i]
+        i += 1
+        let silent = g.skip || html && !g.tag && g.rtf_only || g.hidden
+        if c == '{' {
+            groups.push(g)
+            leave = 0
+            continue
+        }
+        if c == '}' {
+            g = groups.pop() catch { _ => break }
+            leave = 0
+            continue
+        }
+        if c == '\r' || c == '\n' { continue }
+        if c != '\\' || i >= d.len {
+            if leave > 0 { leave -= 1 } else if !silent { u.byte(c, g.page, g.tag || !html, mut k) }
+            continue
+        }
+        let sign = d[i]
+        if !std.text.is_ascii_alpha(sign) {
+            i += 1
+            if sign == '\'' {
+                let pair: Vec<u8> = []
+                push_hex(d[i - 1..std.num.min(i + 2, d.len)], '\'', mut pair)
+                i = std.num.min(i + 2, d.len)
+                if leave > 0 { leave -= 1 } else if !silent { u.byte(pair[0], g.page, g.tag || !html, mut k) }
+                continue
+            }
+            if sign == '*' {
+                // A group that programs leave out if they do not know it.
+                if !docread.html.has_at(d, i, "\\htmltag") { g.skip = true }
+                continue
+            }
+            if leave > 0 {
+                leave -= 1
+                continue
+            }
+            if silent { continue }
+            if sign == '~' { u.unicode(0xA0, mut k) } else if sign == '_' { u.byte('-', g.page, true, mut k) } else if sign == '\n' || sign == '\r' { u.byte('\n', g.page, true, mut k) } else if sign != '-' && sign != '|' && sign != ':' { u.byte(sign, g.page, g.tag || !html, mut k) }
+            continue
+        }
+        let from = i
+        while i < d.len && std.text.is_ascii_alpha(d[i]) { i += 1 }
+        let word = std.text.from_utf8_lossy(d[from..std.num.min(i, from + 32)])
+        let minus = i < d.len && d[i] == '-'
+        if minus { i += 1 }
+        let n: u64 = 0
+        let digits = i
+        while i < d.len && std.text.is_ascii_digit(d[i]) {
+            if n < 1_000_000_000 { n = n * 10 + (d[i] - '0').to_u64() }
+            i += 1
+        }
+        let given = i > digits
+        if i < d.len && d[i] == ' ' { i += 1 }
+        match word {
+            "htmltag" => {
+                g.tag = true
+                g.skip = false
+            }
+            "htmlrtf" => { g.rtf_only = !given || n != 0 }
+            "fonttbl" => {
+                g.fonts = true
+                g.skip = true
+            }
+            "colortbl" | "stylesheet" | "info" | "pict" | "object" | "header" | "footer" | "footnote" | "fldinst" | "listtable" | "listoverridetable" => { g.skip = true }
+            "v" => { g.hidden = !given || n != 0 }
+            "uc" => { g.spare = n }
+            "ansicpg" => {
+                main = n.to_u32()
+                g.page = main
+            }
+            "f" => {
+                font = n
+                if !g.fonts { g.page = fonts.get(n) ?? main }
+            }
+            "fcharset" => if g.fonts { fonts.insert(font, (if n < 2 { main } else { docread.codepage.of_charset(n.to_u32()) })) },
+            "bin" => { i = std.num.min(i + n, d.len) }
+            "u" => {
+                if !silent { u.unicode((if minus { 65_536 - std.num.min(n, 65_536) } else { n }).to_u32() & 0xFFFF, mut k) }
+                leave = g.spare
+            }
+            _ => if !silent {
+                let said: u32 = match word {
+                    "par" | "line" | "row" | "sect" | "page" => 10,
+                    "tab" | "cell" => 9,
+                    "lquote" => 0x2018,
+                    "rquote" => 0x2019,
+                    "ldblquote" => 0x201C,
+                    "rdblquote" => 0x201D,
+                    "bullet" => 0x2022,
+                    "endash" => 0x2013,
+                    "emdash" => 0x2014,
+                    _ => 0,
+                }
+                if said != 0 { u.unicode(said, mut k) }
+            },
+        }
+    }
+    u.flush(mut k)
+    Rich { text: u.out, html }
+}

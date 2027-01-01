@@ -46,9 +46,30 @@ fn moved(m: Mat, area: [f64; 4]) -> [f64; 4] {
     ]
 }
 
-fn add_fill(m: Mat, area: [f64; 4], ink: u32, clip: [f64; 4], mut out: PageText) {
-    let a = overlap(moved(m, area), clip)
-    if a[0] < a[2] && a[1] < a[3] && out.fills.len() < MAX_PIECES { out.fills.push(Fill { at: out.spans.len(), area: a, ink }) }
+/// Notes that `area` was painted with `ink`, and whether all of it.
+fn add_fill(area: [f64; 4], ink: u32, whole: bool, st: State, mut out: PageText) {
+    let a = overlap(area, st.clip)
+    if empty(a) { return }
+    if out.fills.len() >= MAX_PIECES {
+        out.full = true
+        return
+    }
+    let cover: Cover = if st.letters is .Some(from) { .Letters(from) } else if whole && !st.ragged { .All } else { .Part }
+    out.fills.push(Fill { at: out.spans.len(), area: a, ink: if cover is .Part { NO_INK } else { ink }, cover, picture: false })
+}
+
+/// Notes that a picture was painted where `ctm` puts it, and whether it hides what is below.
+fn add_picture(opaque: bool, st: State, mut out: PageText) {
+    let before = out.fills.len()
+    add_fill(moved(st.ctm, [0.0, 0.0, 1.0, 1.0]), NO_INK, opaque && !st.fill.sheer && upright(st.ctm), st, mut out)
+    if out.fills.len() > before { out.fills[before].picture = true }
+}
+
+/// Whether boxes stay boxes under `m`.
+priv fn upright(m: Mat) -> bool {
+    let side = (m.a * m.d).abs()
+    let cross = (m.b * m.c).abs()
+    std.f64.min(side, cross) <= std.f64.max(side, cross) * 0.0001
 }
 
 priv fn add_rule(a: [f64; 4], mut out: PageText) {
@@ -59,9 +80,17 @@ priv fn byte_of(v: f64) -> u32 { (std.f64.min(std.f64.max(v, 0.0), 1.0) * 255.0)
 
 priv fn rgb(r: f64, g: f64, b: f64) -> u32 { byte_of(r) << 16 | byte_of(g) << 8 | byte_of(b) }
 
-/// The colour that the last `parts` operands make.
+/// Ways to read the numbers of a colour besides counting them. `LAB` has a lightness and two that are 0 for greys, `TINTS`
+/// has how much of each ink, and `NUMBERED` is a place in a list.
+priv const LAB: u8 = 5
+priv const TINTS: u8 = 6
+priv const NUMBERED: u8 = 7
+/// The most colours to keep for a page.
+priv const MAX_COLOURS: u64 = 1_000_000
+
+/// The colour that the operands make, read as `parts` says.
 priv fn mix(items: Vec<Item>, parts: u8) -> u32 {
-    if items.len() < parts.to_u64() { return NO_INK }
+    if items.len() < (if parts == LAB { 3 } else if parts == TINTS { 1 } else { parts.to_u64() }) { return NO_INK }
     match parts {
         1 => rgb(num_at(items, 1), num_at(items, 1), num_at(items, 1)),
         3 => rgb(num_at(items, 3), num_at(items, 2), num_at(items, 1)),
@@ -69,56 +98,162 @@ priv fn mix(items: Vec<Item>, parts: u8) -> u32 {
             let k = 1.0 - num_at(items, 1)
             rgb((1.0 - num_at(items, 4)) * k, (1.0 - num_at(items, 3)) * k, (1.0 - num_at(items, 2)) * k)
         }
+        LAB => {
+            let l = num_at(items, 3) / 100.0
+            if num_at(items, 2).abs() + num_at(items, 1).abs() < 8.0 { rgb(l, l, l) } else { NO_INK }
+        }
+        TINTS => {
+            // Paper without ink is white. How the inks look is in a program.
+            for i in 1..items.len() + 1 { if num_at(items, i) != 0.0 { return NO_INK } }
+            0xFFFFFF
+        }
         _ => NO_INK,
     }
 }
 
-/// How many numbers a colour has in the colour space `name`, or 0 if they do not say how it looks.
-priv fn space_parts(mut doc: Doc, res: Dict, name: str) -> u8 {
-    match name {
-        "DeviceGray" | "G" => return 1,
-        "DeviceRGB" | "RGB" => return 3,
-        "DeviceCMYK" | "CMYK" => return 4,
-        _ => {}
-    }
-    let spaces = doc.get(res, "ColorSpace").to_dict()
-    match doc.get(spaces, name) {
-        .Name(n) => if n == "DeviceGray" { 1 } else if n == "DeviceRGB" { 3 } else if n == "DeviceCMYK" { 4 } else { 0 },
+/// How to read colours in the colour space `o`, or 0 if they do not say how they look.
+priv fn space_parts(mut doc: Doc, o: Obj) -> u8 {
+    let of: Vec<Obj> = []
+    let name = match o {
+        .Name(n) => n.clone(),
         .Arr(a) => {
-            if a.len() < 2 { return 0 }
-            match a[0] {
-                .Name(n) => match n {
-                    "CalGray" => 1,
-                    "CalRGB" => 3,
-                    "ICCBased" => {
-                        let count = doc.get(doc.resolve(a[1].clone()).to_dict(), "N").uint() ?? 0
-                        if count == 1 || count == 3 || count == 4 { count.to_u8() } else { 0 }
-                    }
-                    _ => 0,
-                },
-                _ => 0,
-            }
+            if a.is_empty() { return 0 }
+            of = a.clone()
+            match doc.resolve(a[0]) { .Name(n) => n, _ => return 0 }
+        }
+        _ => return 0,
+    }
+    match name {
+        "DeviceGray" | "G" | "CalGray" => 1,
+        "DeviceRGB" | "RGB" | "CalRGB" => 3,
+        "DeviceCMYK" | "CMYK" => 4,
+        "Lab" => LAB,
+        "Separation" | "DeviceN" => TINTS,
+        "Indexed" | "I" => NUMBERED,
+        "ICCBased" => {
+            if of.len() < 2 { return 0 }
+            let count = doc.get(doc.resolve(of[1]).to_dict(), "N").uint() ?? 0
+            if count == 1 || count == 3 || count == 4 { count.to_u8() } else { 0 }
         }
         _ => 0,
     }
 }
 
-/// Whether `o` is a layer that the file switches off.
+/// Keeps the colours that the colour space `o` numbers. Returns whether it has any that say how they look.
+priv fn keep_colours(mut doc: Doc, o: Obj, mut out: PageText) -> bool {
+    let .Arr(a) = o else { return false }
+    if a.len() < 4 || out.palette.len() > MAX_COLOURS { return false }
+    let parts = space_parts(mut doc, doc.resolve(a[1]))
+    let table = match doc.resolve(a[3]) {
+        .Str(s) => s,
+        .Stream { dict, at, id } => doc.stream_data(dict, at, id),
+        _ => return false,
+    }
+    doc.room += table.len()
+    if !(parts == 1 || parts == 3 || parts == 4) { return false }
+    let n = parts.to_u64()
+    for i in 0..256u64 {
+        let one: Vec<Item> = []
+        for k in i * n..i * n + n { one.push(.Num(if k < table.len() { table[k].to_f64() / 255.0 } else { 0.0 })) }
+        out.palette.push(mix(one, parts))
+    }
+    true
+}
+
+/// Whether the shading `o` paints all that it may: from one line to another, and on beyond both.
+priv fn shades_all(mut doc: Doc, o: Obj) -> bool {
+    let d = doc.resolve(o).to_dict()
+    if doc.get(d, "ShadingType").uint() != .Some(2) || d.has("BBox") { return false }
+    let .Arr(ends) = doc.get(d, "Extend") else { return false }
+    ends.len() == 2 && ends[0] is .Bool(true) && ends[1] is .Bool(true)
+}
+
+/// Handles the operator at `w` if it sets a colour: that of lines if it is in capitals.
+priv fn set_colour(mut doc: Doc, res: Dict, d: [u8], w: u64, len: u64, items: Vec<Item>, mut st: State, mut out: PageText) -> bool {
+    let k = d[w] | 32
+    let k2 = if len > 1 { d[w + 1] | 32 } else { 0 }
+    let space = len == 2 && k == 'c' && k2 == 's'
+    let numbers = k == 's' && k2 == 'c' && (len == 2 || len == 3 && (d[w + 2] | 32) == 'n')
+    let parts: u8 = if len == 1 && k == 'g' {
+        1
+    } else if len == 2 && k == 'r' && k2 == 'g' {
+        3
+    } else if len == 1 && k == 'k' {
+        4
+    } else {
+        0
+    }
+    if parts == 0 && !space && !numbers { return false }
+    let lines = d[w] < 'a'
+    let ink = if lines { st.stroke } else { st.fill }
+    if parts > 0 {
+        ink = Ink { rgb: mix(items, parts), parts, gaps: false, ..ink }
+    } else if space {
+        let name = last_name(d, items)
+        let named: Obj = .Name(name.clone())
+        ink.parts = space_parts(mut doc, named)
+        if ink.parts == 0 {
+            named = doc.resolve(doc.entry(res, "ColorSpace", name))
+            ink.parts = space_parts(mut doc, named)
+        }
+        ink.rgb = if ink.parts == 0 || ink.parts == TINTS { NO_INK } else { 0 }
+        ink.gaps = false
+        if ink.parts == NUMBERED {
+            let from = out.palette.len()
+            ink.parts = if !lines && keep_colours(mut doc, named, mut out) { NUMBERED } else { 0 }
+            if ink.parts == NUMBERED { st.colours = from }
+            ink.rgb = if ink.parts == NUMBERED { out.palette[from] } else { NO_INK }
+        }
+    } else if items.len() > 0 && items[items.len() - 1] is .Name(_) {
+        // A name at the end means a pattern.
+        let pattern = doc.resolve(doc.entry(res, "Pattern", last_name(d, items))).to_dict()
+        ink.rgb = NO_INK
+        ink.gaps = !pattern.has("Shading") || !shades_all(mut doc, pattern.at("Shading"))
+    } else if ink.parts == NUMBERED {
+        ink.rgb = if items.is_empty() { NO_INK } else { out.palette[st.colours + std.f64.clamp(num_at(items, 1), 0.0, 255.0).to_u64()] }
+    } else {
+        ink.rgb = mix(items, ink.parts)
+        ink.gaps = false
+    }
+    if lines { st.stroke = ink } else { st.fill = ink }
+    true
+}
+
+/// Whether `o` is a layer that the file switches off, or a group of layers that is out of sight because of them.
 pub fn Doc.turned_off(mut doc: Doc, o: Obj) -> bool {
     let .Ref { num, .. } = o else { return false }
-    if doc.layers_off is .None {
-        let off: Vec<u64> = []
+    if doc.layers.is_empty() {
+        doc.layers.insert(0, false)
         let root = doc.resolve(doc.trailer.at("Root")).to_dict()
-        let layers = doc.get(root, "OCProperties").to_dict()
-        let usual = doc.get(layers, "D").to_dict()
-        if doc.get(usual, "OFF") is .Arr(list) {
-            for x in list { if x is .Ref { num: id, .. } { off.push(id) } }
-        }
-        doc.layers_off = .Some(off)
+        let all = doc.get(root, "OCProperties").to_dict()
+        let usual = doc.get(all, "D").to_dict()
+        if usual.is_name("BaseState", "OFF") { doc.mark_layers(all, "OCGs", true) }
+        doc.mark_layers(usual, "ON", false)
+        doc.mark_layers(usual, "OFF", true)
     }
-    match doc.layers_off {
-        .Some(off) => off.contains(num),
-        .None => false,
+    if doc.layers.lookup(num) is .Some(off) { return off }
+    let d = doc.object(num).to_dict()
+    let off = false
+    if d.is_name("Type", "OCMD") && !d.has("VE") {
+        let list: Vec<Obj> = [d.at("OCGs")]
+        if doc.get(d, "OCGs") is .Arr(many) { list = many }
+        let hidden: u64 = 0
+        let shown: u64 = 0
+        for x in list {
+            if x is .Ref { num: id, .. } { if doc.layers.lookup(id) ?? false { hidden += 1 } else { shown += 1 } }
+        }
+        off = hidden + shown > 0 && match doc.get(d, "P") {
+            .Name(p) => if p == "AllOn" { hidden > 0 } else if p == "AnyOff" { hidden == 0 } else if p == "AllOff" { shown > 0 } else { shown == 0 },
+            _ => shown == 0,
+        }
+    }
+    doc.layers.insert(num, off)
+    off
+}
+
+priv fn Doc.mark_layers(mut doc: Doc, d: Dict, key: str, off: bool) {
+    if doc.get(d, key) is .Arr(list) {
+        for x in list { if x is .Ref { num, .. } { doc.layers.insert(num, off) } }
     }
 }
 
@@ -136,11 +271,10 @@ priv fn open_mark(mut doc: Doc, res: Dict, d: [u8], items: Vec<Item>, outer: Mar
         let q = from
         let key = read_name(d, mut q)
         if i == 1 && items.len() == 2 {
-            let listed = doc.get(res, "Properties").to_dict()
             if tag == "OC" {
-                if doc.turned_off(listed.at(key)) { m.off = true }
+                if doc.turned_off(doc.entry(res, "Properties", key)) { m.off = true }
             } else if depth == 0 {
-                if doc.get(doc.get(listed, key).to_dict(), "MCID").uint() is .Some(v) { m.id = std.num.min(v, 1_000_000_000).to_u32() }
+                if doc.get(doc.resolve(doc.entry(res, "Properties", key)).to_dict(), "MCID").uint() is .Some(v) { m.id = std.num.min(v, 1_000_000_000).to_u32() }
             }
         } else if key == "MCID" && i + 1 < items.len() && depth == 0 {
             if items[i + 1] is .Num(v) { if v >= 0.0 && v < 1.0e9 { m.id = v.to_u64().to_u32() } }
@@ -153,17 +287,16 @@ priv fn open_mark(mut doc: Doc, res: Dict, d: [u8], items: Vec<Item>, outer: Mar
 fn paint(mut doc: Doc, res: Dict, d: [u8], w: u64, len: u64, items: Vec<Item>, mut st: State, mut path: Path, mut marks: Vec<Mark>, mut mark: Mark, depth: u64, mut out: PageText) {
     let k = d[w]
     let k2: u8 = if len > 1 { d[w + 1] } else { 0 }
+    // Nothing that starts with these sets one.
+    if k != 'T' && k != 'B' && k != 'E' && set_colour(mut doc, res, d, w, len, items, mut st, mut out) { return }
     if len == 1 {
         match k {
-            'g' => { set_ink(mix(items, 1), 1, mut st) }
-            'k' => { set_ink(mix(items, 4), 4, mut st) }
+            'w' => { st.width = num_at(items, 1) }
+            'd' => { st.dashed = items.len() > 1 }
+            '\'' | '"' => { clip_letters(mut st, out) }
             'm' => {
                 let (x, y) = point(st.ctm, num_at(items, 2), num_at(items, 1))
-                if path.lines.len() > 0 && path.starts.len() < MAX_PIECES { path.starts.push(path.lines.len()) }
-                path.x = x
-                path.y = y
-                path.x0 = x
-                path.y0 = y
+                move_to(x, y, mut path)
             }
             'l' => {
                 let (x, y) = point(st.ctm, num_at(items, 2), num_at(items, 1))
@@ -172,12 +305,15 @@ fn paint(mut doc: Doc, res: Dict, d: [u8], w: u64, len: u64, items: Vec<Item>, m
             'h' => { line_to(path.x0, path.y0, mut path) }
             'c' | 'v' | 'y' => {
                 let (x, y) = point(st.ctm, num_at(items, 2), num_at(items, 1))
+                // The curve stays between its ends and the points that pull it.
+                if k == 'c' { pulled(point(st.ctm, num_at(items, 6), num_at(items, 5)), mut path) }
+                pulled(point(st.ctm, num_at(items, 4), num_at(items, 3)), mut path)
                 line_to(x, y, mut path)
                 path.odd = true
             }
-            'f' | 'F' => { finish(true, false, mut st, mut path, mut out) }
-            'S' | 's' => { finish(false, true, mut st, mut path, mut out) }
-            'B' | 'b' => { finish(true, true, mut st, mut path, mut out) }
+            'f' | 'F' => { finish(!mark.off, false, mut st, mut path, mut out) }
+            'S' | 's' => { finish(false, !mark.off, mut st, mut path, mut out) }
+            'B' | 'b' => { finish(!mark.off, !mark.off, mut st, mut path, mut out) }
             'n' => { finish(false, false, mut st, mut path, mut out) }
             'W' => { path.clips = true }
             _ => {}
@@ -188,42 +324,48 @@ fn paint(mut doc: Doc, res: Dict, d: [u8], w: u64, len: u64, items: Vec<Item>, m
         if k == 'r' && k2 == 'e' {
             let x = num_at(items, 4)
             let y = num_at(items, 3)
-            if path.boxes.len() < MAX_PIECES { path.boxes.push(moved(st.ctm, [x, y, x + num_at(items, 2), y + num_at(items, 1)])) }
-        } else if k == 'r' && k2 == 'g' {
-            set_ink(mix(items, 3), 3, mut st)
+            let box = [x, y, x + num_at(items, 2), y + num_at(items, 1)]
+            if upright(st.ctm) {
+                if path.boxes.len() < MAX_PIECES { path.boxes.push(moved(st.ctm, box)) } else { out.full = true }
+            } else {
+                let (x0, y0) = point(st.ctm, box[0], box[1])
+                move_to(x0, y0, mut path)
+                for (i, j) in [(2u64, 1u64), (2, 3), (0, 3), (0, 1)] {
+                    let (x1, y1) = point(st.ctm, box[i], box[j])
+                    line_to(x1, y1, mut path)
+                }
+                path.odd = true
+            }
         } else if k2 == '*' && (k == 'f' || k == 'B' || k == 'b') {
-            finish(true, k != 'f', mut st, mut path, mut out)
+            finish(!mark.off, k != 'f' && !mark.off, mut st, mut path, mut out)
         } else if k == 'W' && k2 == '*' {
             path.clips = true
-        } else if k == 'c' && k2 == 's' {
-            st.parts = space_parts(mut doc, res, last_name(d, items))
-            st.ink = if st.parts == 0 { NO_INK } else { 0 }
-        } else if k == 's' && k2 == 'c' {
-            st.ink = mix(items, st.parts)
+        } else if k == 'T' && (k2 == 'j' || k2 == 'J') {
+            clip_letters(mut st, out)
         } else if k == 's' && k2 == 'h' {
-            // A shading fills all it may.
-            add_fill(IDENTITY, out.crop, NO_INK, st.clip, mut out)
+            let whole = out.spans.len() > 0 && !st.fill.sheer && shades_all(mut doc, doc.entry(res, "Shading", last_name(d, items)))
+            if !mark.off && !st.fill.clear { add_fill(out.crop, NO_INK, whole, st, mut out) }
         } else if k == 'T' && k2 == 'r' {
             st.mode = (std.f64.min(std.f64.max(num_at(items, 1), 0.0), 7.0)).to_u64().to_u8()
         } else if k == 'g' && k2 == 's' {
-            let states = doc.get(res, "ExtGState").to_dict()
-            let gs = doc.get(states, last_name(d, items)).to_dict()
-            if doc.get(gs, "ca").num() is .Some(a) {
-                st.sheer = a < 0.95 || st.group_sheer
-                st.clear = a < 0.03 || st.group_clear
+            let gs = doc.resolve(doc.entry(res, "ExtGState", last_name(d, items))).to_dict()
+            for (key, lines) in [("ca", false), ("CA", true)] {
+                if doc.get(gs, key).num() is .Some(a) {
+                    let (sheer, clear) = (a < 0.95 || st.group_sheer, a <= 0.1 || st.group_clear)
+                    if lines { st.stroke = Ink { sheer, clear, ..st.stroke } } else { st.fill = Ink { sheer, clear, ..st.fill } }
+                }
             }
-            if gs.has("SMask") { if !gs.is_name("SMask", "None") { st.sheer = true } }
-            if gs.has("BM") { if !gs.is_name("BM", "Normal") && !gs.is_name("BM", "Compatible") { st.sheer = true } }
+            let blends = gs.has("BM") && !gs.is_name("BM", "Normal") && !gs.is_name("BM", "Compatible")
+            if blends || gs.has("SMask") && !gs.is_name("SMask", "None") {
+                st.fill.sheer = true
+                st.stroke.sheer = true
+            }
         }
         return
     }
     if len != 3 { return }
     let k3 = d[w + 2]
-    if k == 's' && k2 == 'c' && k3 == 'n' {
-        // A name at the end means a pattern.
-        let pattern = items.len() > 0 && items[items.len() - 1] is .Name(_)
-        st.ink = if pattern { NO_INK } else { mix(items, st.parts) }
-    } else if k == 'B' && (k2 == 'D' || k2 == 'M') && k3 == 'C' {
+    if k == 'B' && (k2 == 'D' || k2 == 'M') && k3 == 'C' {
         if marks.len() < 4096 { marks.push(mark) }
         mark = open_mark(mut doc, res, d, items, mark, depth)
     } else if k == 'E' && k2 == 'M' && k3 == 'C' {
@@ -231,9 +373,22 @@ fn paint(mut doc: Doc, res: Dict, d: [u8], w: u64, len: u64, items: Vec<Item>, m
     }
 }
 
-priv fn set_ink(ink: u32, parts: u8, mut st: State) {
-    st.ink = ink
-    st.parts = parts
+/// Letters that clip leave only themselves to be painted.
+priv fn clip_letters(mut st: State, out: PageText) {
+    if st.mode >= 4 && st.letters is .None { st.letters = .Some(out.spans.len()) }
+}
+
+/// Adds a point that the path bends towards but need not reach.
+priv fn pulled(p: (f64, f64), mut path: Path) {
+    if path.lines.len() < MAX_PIECES { path.lines.push([p.0, p.1, p.0, p.1]) }
+}
+
+priv fn move_to(x: f64, y: f64, mut path: Path) {
+    if path.lines.len() > 0 && path.starts.len() < MAX_PIECES { path.starts.push(path.lines.len()) }
+    path.x = x
+    path.y = y
+    path.x0 = x
+    path.y0 = y
 }
 
 priv fn line_to(x: f64, y: f64, mut path: Path) {
@@ -245,8 +400,8 @@ priv fn line_to(x: f64, y: f64, mut path: Path) {
 
 /// Paints the path and starts a new one.
 priv fn finish(fill: bool, stroke: bool, mut st: State, mut path: Path, mut out: PageText) {
-    let ink = if st.sheer || st.ragged { NO_INK } else { st.ink }
-    if fill && !st.clear {
+    let plain_fill = !st.fill.sheer && !st.fill.gaps
+    if fill && !st.fill.clear {
         path.starts.push(path.lines.len())
         let boxes = path.boxes.clone()
         // Pieces that are not boxes go last.
@@ -268,21 +423,18 @@ priv fn finish(fill: bool, stroke: bool, mut st: State, mut path: Path, mut out:
             for k in 0..std.num.min(boxes.len(), 64) {
                 if within(boxes[k], boxes[i]) { outer = true } else if within(boxes[i], boxes[k]) { inner = true }
             }
-            if !inner || thin(boxes[i]) { paint_box(boxes[i], if outer || i >= plain { NO_INK } else { ink }, st.clip, mut out) }
+            if !inner || thin(boxes[i]) { paint_box(boxes[i], plain_fill && !outer && i < plain, st, mut out) }
         }
     }
     if stroke {
-        for l in path.lines {
-            if (l[0] - l[2]).abs() <= 0.5 || (l[1] - l[3]).abs() <= 0.5 {
-                add_rule([std.f64.min(l[0], l[2]), std.f64.min(l[1], l[3]), std.f64.max(l[0], l[2]), std.f64.max(l[1], l[3])], mut out)
-            }
-        }
+        for l in path.lines { stroke_line(l, st, mut out) }
         for b in path.boxes {
-            add_rule([b[0], b[1], b[2], b[1]], mut out)
-            add_rule([b[0], b[3], b[2], b[3]], mut out)
-            add_rule([b[0], b[1], b[0], b[3]], mut out)
-            add_rule([b[2], b[1], b[2], b[3]], mut out)
+            stroke_line([b[0], b[1], b[2], b[1]], st, mut out)
+            stroke_line([b[0], b[3], b[2], b[3]], st, mut out)
+            stroke_line([b[0], b[1], b[0], b[3]], st, mut out)
+            stroke_line([b[2], b[1], b[2], b[3]], st, mut out)
         }
+        if wide(st) > THIN && path.odd { add_fill(grown(line_area(path.lines), wide(st) / 2.0), NO_INK, false, st, mut out) }
     }
     if path.clips && path.boxes.len() + path.lines.len() > 0 {
         let a = if path.lines.len() > 0 { line_area(path.lines) } else { path.boxes[0] }
@@ -295,6 +447,24 @@ priv fn finish(fill: bool, stroke: bool, mut st: State, mut path: Path, mut out:
     path.starts.clear()
     path.odd = false
     path.clips = false
+}
+
+/// How wide lines are on the page.
+priv fn wide(st: State) -> f64 { st.width * (st.ctm.a * st.ctm.d - st.ctm.b * st.ctm.c).abs().sqrt() }
+
+priv fn grown(a: [f64; 4], by: f64) -> [f64; 4] { [a[0] - by, a[1] - by, a[2] + by, a[3] + by] }
+
+/// Notes a line along or across the page, and the area it fills if it is a broad one.
+priv fn stroke_line(l: [f64; 4], st: State, mut out: PageText) {
+    let w = (l[0] - l[2]).abs()
+    let h = (l[1] - l[3]).abs()
+    if w > 0.5 && h > 0.5 || w + h == 0.0 { return }
+    let a = [std.f64.min(l[0], l[2]), std.f64.min(l[1], l[3]), std.f64.max(l[0], l[2]), std.f64.max(l[1], l[3])]
+    add_rule(a, mut out)
+    let half = wide(st) / 2.0
+    if half * 2.0 <= THIN || st.stroke.clear { return }
+    let area = if w > h { [a[0], a[1] - half, a[2], a[3] + half] } else { [a[0] - half, a[1], a[2] + half, a[3]] }
+    add_fill(area, st.stroke.rgb, !(st.dashed || st.stroke.sheer || st.stroke.gaps), st, mut out)
 }
 
 /// Whether all ends of some lines are corners of `a`, the box around them.
@@ -326,7 +496,9 @@ fn overlap(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     [std.f64.max(a[0], b[0]), std.f64.max(a[1], b[1]), std.f64.min(a[2], b[2]), std.f64.min(a[3], b[3])]
 }
 
-priv fn paint_box(b: [f64; 4], ink: u32, clip: [f64; 4], mut out: PageText) {
+fn empty(a: [f64; 4]) -> bool { a[0] >= a[2] || a[1] >= a[3] }
+
+priv fn paint_box(b: [f64; 4], whole: bool, st: State, mut out: PageText) {
     let w = b[2] - b[0]
     let h = b[3] - b[1]
     if h <= THIN && w > h {
@@ -336,82 +508,141 @@ priv fn paint_box(b: [f64; 4], ink: u32, clip: [f64; 4], mut out: PageText) {
         let x = (b[0] + b[2]) / 2.0
         add_rule([x, b[1], x, b[3]], mut out)
     } else {
-        add_fill(IDENTITY, b, ink, clip, mut out)
+        add_fill(b, st.fill.rgb, whole, st, mut out)
     }
 }
 
-/// How much checking of text against what is painted one page may cost.
-priv const MAX_CHECKS: u64 = 20_000_000
 /// Bands that a page's painted areas are sorted into, by height.
 priv const BANDS: u64 = 64
+/// How many looks at a painted area or a piece of text cost as much as one operator.
+priv const LOOKS: u64 = 16
 
-/// Marks the spans that nobody would see: tiny, painted over, or in the colour of what is behind them.
-fn judge(mut page: PageText) {
+
+/// Marks the spans that nobody would see: tiny, painted over, or in the colour of what is behind them. Takes the work from `ops`.
+fn judge(mut page: PageText, mut ops: u64) {
+    if page.spans.is_empty() { return }
     let low = page.crop[1]
     let tall = std.f64.max(page.crop[3] - low, 1.0)
     let bands: Vec<Vec<u64>> = []
     for _ in 0..BANDS { bands.push([]) }
+    let pictured: f64 = 0.0
     for i in 0..page.fills.len() {
         let a = page.fills[i].area
         for b in band(a[1], low, tall)..band(a[3], low, tall) + 1 { bands[b].push(i) }
+        let c = overlap(a, page.crop)
+        if page.fills[i].picture && !empty(c) { pictured += (c[2] - c[0]) * (c[3] - c[1]) }
     }
-    let left = MAX_CHECKS
-    for i in 0..page.spans.len() {
+    // Text under the picture of a whole page was recognised from it.
+    let scan = pictured > (page.crop[2] - page.crop[0]) * tall / 2.0
+    let looks: u64 = 0
+    // From the last to the first, as text that is out of sight itself does not stand in for what is below it.
+    let i = page.spans.len()
+    while i > 0 && looks / LOOKS <= ops {
+        i -= 1
         let s = page.spans[i]
         if s.unseen is .Some(.OffPage) || s.unseen is .Some(.Marked) { continue }
+        if page.fills.is_empty() && s.unseen is .None && s.size >= 1.0 && !s.small && !close(s.ink, 0xFF_FFFF) { continue }
         let box = span_box(s)
         let y = (box[1] + box[3]) / 2.0
         let x = (box[0] + box[2]) / 2.0
-        // White paper, unless something else is painted below.
-        let below: u32 = 0xFFFFFF
+        let list = bands[band(y, low, tall)].view_of()
+        let later = first_after(list, page, i)
+        let below = ground(page, list[..later], x, y, mut looks)
         let covered = false
         let unknown = false
-        for f in bands[band(y, low, tall)] {
-            if left == 0 { return }
-            left -= 1
+        for f in list[later..] {
+            looks += 1
             let p = page.fills[f]
-            if p.area[0] > x || p.area[2] < x || p.area[1] > y || p.area[3] < y { continue }
-            if p.at <= i {
-                below = p.ink
-            } else if p.ink != NO_INK && p.area[0] <= box[0] + 1.0 && p.area[2] >= box[2] - 1.0 && p.area[1] <= box[1] + s.size * 0.2 && p.area[3] >= box[3] - s.size * 0.2 {
-                covered = true
-            } else if p.ink == NO_INK {
-                unknown = true
+            if !holds(p.area, x, y) { continue }
+            match p.cover {
+                .Letters(from) => if from <= i {
+                    // The letters were a hole for this to show through.
+                    s.ink = p.ink
+                    if s.unseen is .Some(.Invisible) { s.unseen = .None }
+                },
+                .All => {
+                    if (!p.picture || !scan) && p.area[0] <= box[0] + 1.0 && p.area[2] >= box[2] - 1.0 && p.area[1] <= box[1] + s.size * 0.2 && p.area[3] >= box[3] - s.size * 0.2 {
+                        covered = true
+                        break
+                    }
+                    if p.ink == NO_INK { unknown = true }
+                }
+                .Part => { unknown = true }
             }
         }
         if s.unseen is .Some(.Invisible) {
             // The text layer of a scan lies over the scanned image.
-            if below == NO_INK || page.image && page.fills.len() > 0 && over_image(page, x, y) {
-                page.spans[i].unseen = .None
+            if below == NO_INK || over_image(page, list, x, y, mut looks) {
+                s.unseen = .None
                 page.scan += s.to - s.from
             }
         } else if covered {
-            if !drawn_again(page, i, mut left) { page.spans[i].unseen = .Some(.Covered) }
-        } else if s.size < 1.0 {
-            page.spans[i].unseen = .Some(.Tiny)
-        } else if !unknown && s.ink != NO_INK && below != NO_INK && close(s.ink, below) && !drawn_again(page, i, mut left) {
-            page.spans[i].unseen = .Some(.Faint)
+            if !drawn_again(page, i, mut looks) { s.unseen = .Some(.Covered) }
+        } else if s.size < 1.0 || s.small && below != NO_INK {
+            s.unseen = .Some(.Tiny)
+        } else if !unknown && close(s.ink, below) && lost_in(page, bands, i, box, mut looks) && !drawn_again(page, i, mut looks) {
+            s.unseen = .Some(.Faint)
         }
+        page.spans[i] = s
     }
+    spend(mut ops, looks / LOOKS)
 }
 
-/// Whether the text of span `i` is drawn once more in the same place.
-priv fn drawn_again(page: PageText, i: u64, mut left: u64) -> bool {
+/// The colour that the areas in `list` leave at a place. Paper is white.
+priv fn ground(page: PageText, list: [u64], x: f64, y: f64, mut looks: u64) -> u32 {
+    let k = list.len()
+    while k > 0 {
+        k -= 1
+        looks += 1
+        let p = page.fills[list[k]]
+        if !(p.cover is .Letters(_)) && holds(p.area, x, y) { return p.ink }
+    }
+    0xFFFFFF
+}
+
+/// Whether span `i`, which is lost in what is behind its middle, is so towards one of its ends too. A line may cross a word.
+priv fn lost_in(page: PageText, bands: Vec<Vec<u64>>, i: u64, box: [f64; 4], mut looks: u64) -> bool {
+    let s = page.spans[i]
+    for part in [0.15f64, 0.85] {
+        let flat = s.turn % 2 == 0
+        let x = box[0] + (box[2] - box[0]) * (if flat { part } else { 0.5 })
+        let y = box[1] + (box[3] - box[1]) * (if flat { 0.5 } else { part })
+        let list = bands[band(y, page.crop[1], std.f64.max(page.crop[3] - page.crop[1], 1.0))].view_of()
+        if close(s.ink, ground(page, list[..first_after(list, page, i)], x, y, mut looks)) { return true }
+    }
+    false
+}
+
+/// The first place in `list`, which is in the order of painting, whose area was painted after span `i`.
+priv fn first_after(list: [u64], page: PageText, i: u64) -> u64 {
+    let hi = list.len()
+    let lo = if hi > 0 && page.fills[list[hi - 1]].at <= i { hi } else { 0 }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if page.fills[list[mid]].at <= i { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn holds(a: [f64; 4], x: f64, y: f64) -> bool { a[0] <= x && a[2] >= x && a[1] <= y && a[3] >= y }
+
+/// Whether the text of span `i` is drawn once more in the same place, and can be seen there.
+priv fn drawn_again(page: PageText, i: u64, mut looks: u64) -> bool {
     let s = page.spans[i]
     for k in i + 1..page.spans.len() {
-        if left == 0 { return false }
-        left -= 1
+        looks += 1
         let t = page.spans[k]
-        if (t.v - s.v).abs() > s.size * 0.3 || t.u0 > s.u0 + s.size || t.u1 < s.u1 - s.size { continue }
+        if (t.v - s.v).abs() > s.size * 0.3 || t.u0 > s.u0 + s.size || t.u1 < s.u1 - s.size || t.unseen is .Some(_) { continue }
         let word = std.bytes.trim_ascii(page.bytes.view_of()[s.from..s.to])
         if word.len > 0 && std.text.from_utf8_lossy(page.bytes.view_of()[t.from..t.to]).contains(std.text.from_utf8_lossy(word)) { return true }
     }
     false
 }
 
-priv fn over_image(page: PageText, x: f64, y: f64) -> bool {
-    for p in page.fills {
-        if p.ink == NO_INK && p.area[0] <= x && p.area[2] >= x && p.area[1] <= y && p.area[3] >= y { return true }
+priv fn over_image(page: PageText, list: [u64], x: f64, y: f64, mut looks: u64) -> bool {
+    for f in list {
+        looks += 1
+        if page.fills[f].ink == NO_INK && holds(page.fills[f].area, x, y) { return true }
     }
     false
 }
@@ -423,6 +654,7 @@ priv fn band(y: f64, low: f64, tall: f64) -> u64 {
 
 /// Too little contrast to notice: every colour channel within 6% or so.
 priv fn close(a: u32, b: u32) -> bool {
+    if a == NO_INK || b == NO_INK { return false }
     for shift in [16u32, 8, 0] {
         let x = (a >> shift & 255).to_i64()
         let y = (b >> shift & 255).to_i64()

@@ -1,0 +1,195 @@
+/// Takes apart the parts of a mail, as RFC 2045 and 2046 describe them.
+namespace docread.mail
+
+@derive(Copy, Eq)
+enum Coding { Plain, Base64, Quoted }
+
+/// A part without parts of its own.
+struct Leaf {
+    /// Such as `text/plain`, in lower case.
+    media: str
+    charset: str
+    coding: Coding
+    /// The bytes of the part as they are in the mail.
+    at: docread.html.Span
+    /// Lines that end in a space go on in the next line (RFC 3676), and whether that space is dropped.
+    flowed: bool
+    glued: bool
+}
+
+fn Leaf.bytes(l: Leaf, d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let part = d[l.at.from..l.at.to]
+    match l.coding {
+        .Base64 => push_base64(part, mut out),
+        .Quoted => push_hex(part, '=', mut out),
+        .Plain => out.push_bytes(part),
+    }
+    out
+}
+
+/// How many bytes that gives.
+priv fn Leaf.size(l: Leaf, d: [u8]) -> u64 {
+    if l.coding == .Plain { return l.at.to - l.at.from }
+    if l.coding == .Quoted { return l.bytes(d).len() }
+    let n: u64 = 0
+    for c in d[l.at.from..l.at.to] { if sextet(c) < 64 { n += 1 } }
+    n * 3 / 4
+}
+
+/// A piece of the text that people see. With `rich`, both say the same and a mail program shows that one.
+struct Piece { plain: Vec<Leaf>, rich: Vec<Leaf> }
+
+struct Parts {
+    files: Vec<Attachment>
+    /// Where the bytes of `files` are.
+    held: Vec<Leaf>
+    /// Style sheets that web pages saved as one file bring along.
+    sheets: Vec<Leaf>
+    /// Invitations.
+    events: Vec<Leaf>
+    /// Parts that may still be read.
+    left: u64
+    k: docread.charset.Decoder
+    truncated: bool
+    /// A form of the text is not used.
+    left_out: bool
+}
+
+@derive(Copy)
+priv struct Around { depth: u64, related: bool, page: bool }
+
+/// Reads the parts of the mail with the fields `f`, which ends at `to`. True if it is a saved web page.
+fn Parts.mail(mut p: Parts, d: [u8], f: Fields, to: u64, depth: u64) -> (bool, Vec<Piece>) {
+    let page = f.get(d, "snapshot-content-location").len() > 0 || docread.html.has_at(f.get(d, "from"), 0, "<saved by") || f.get(d, "to").is_empty() && f.get(d, "received").is_empty() && docread.html.has_at(f.get(d, "content-type"), 0, "multipart/related") && page_in(d, f.body, to)
+    let first = p.files.len()
+    let pieces: Vec<Piece> = []
+    p.content(d, f, to, Around { depth, related: false, page }, mut pieces)
+    if page {
+        // What the page shows is no attachment.
+        p.files.truncate(first)
+        p.held.truncate(first)
+    }
+    (page, pieces)
+}
+
+/// Reads the part at `from..to`, whose fields start at `from`.
+priv fn Parts.part(mut p: Parts, d: [u8], from: u64, to: u64, around: Around, mut out: Vec<Piece>) {
+    let f = fields(d, from, to)
+    p.content(d, f, to, around, mut out)
+}
+
+fn Parts.content(mut p: Parts, d: [u8], f: Fields, to: u64, around: Around, mut out: Vec<Piece>) {
+    if p.left == 0 {
+        p.truncated = true
+        return
+    }
+    p.left -= 1
+    let content = f.get(d, "content-type")
+    let media = std.text.ascii_lower_str(std.text.from_utf8_lossy(std.bytes.trim_ascii(content.view_of()[0..std.bytes.find_byte(content, 0, content.len(), ';')])))
+    if !media.contains("/") { media = "text/plain" }
+    let body = docread.html.Span { from: std.num.min(f.body, to), to }
+    if media.starts_with("multipart/") {
+        let boundary = std.bytes.of_str(param(content, "boundary", mut p.k))
+        if boundary.len() > 0 && boundary.len() <= MAX_BOUNDARY && around.depth > 0 {
+            if p.multipart(d, body, boundary, media, Around { depth: around.depth - 1, ..around }, mut out) { return }
+        } else if around.depth == 0 { p.truncated = true }
+        // Without parts, what there is can only be text.
+        media = "text/plain"
+    }
+    let said = f.get(d, "content-disposition")
+    let name = param(said, "filename", mut p.k)
+    if name == "" { name = param(content, "name", mut p.k) }
+    let coding = f.get(d, "content-transfer-encoding")
+    let leaf = Leaf {
+        media, charset: param(content, "charset", mut p.k), at: body,
+        coding: if docread.html.has_at(coding, 0, "base64") { Coding.Base64 } else if docread.html.has_at(coding, 0, "quoted-printable") { Coding.Quoted } else { .Plain },
+        flowed: std.text.eq_ignore_ascii_case(param(content, "format", mut p.k), "flowed"), glued: std.text.eq_ignore_ascii_case(param(content, "delsp", mut p.k), "yes"),
+    }
+    let shown = leaf.media == "text/plain" || leaf.media == "text/html" || leaf.media == "application/xhtml+xml"
+    if around.page && leaf.media == "text/css" {
+        p.sheets.push(move leaf)
+        return
+    }
+    if shown && !around.related && !docread.html.has_at(said, 0, "attachment") {
+        out.push(Piece { plain: [leaf], rich: [] })
+        return
+    }
+    if leaf.media == "text/calendar" && !docread.html.has_at(said, 0, "attachment") { p.events.push(leaf.clone()) }
+    p.files.push(Attachment { name: file_name(name), media: one_line(leaf.media), size: leaf.size(d) })
+    p.held.push(move leaf)
+}
+
+priv const MAX_BOUNDARY: u64 = 1_000
+
+/// Reads the parts between the lines with `boundary`. False if there is no such line.
+priv fn Parts.multipart(mut p: Parts, d: [u8], body: docread.html.Span, boundary: Vec<u8>, media: str, around: Around, mut out: Vec<Piece>) -> bool {
+    let (found, next) = boundary_at(d, body.from, body.to, boundary)
+    if found == body.to { return false }
+    let versions: Vec<Vec<Piece>> = []
+    let related = false
+    let events = p.events.len()
+    while next < body.to && p.left > 0 {
+        let (end, after) = boundary_at(d, next, body.to, boundary)
+        let inner: Vec<Piece> = []
+        p.part(d, next, line_start(d, next, end), Around { related: around.related || related, ..around }, mut inner)
+        // The first part is the page, and the others are what it shows.
+        related = media == "multipart/related"
+        if media == "multipart/alternative" && inner.is_empty() {
+            if p.events.len() == events { p.left_out = true }
+            events = p.events.len()
+        }
+        versions.push(move inner)
+        next = after
+    }
+    if p.left == 0 { p.truncated = true }
+    if media == "multipart/alternative" {
+        let plain: Vec<Leaf> = []
+        let rich: Vec<Leaf> = []
+        for v in versions {
+            let leaves = best_of(v)
+            let html = false
+            for l in leaves { if l.media != "text/plain" { html = true } }
+            // Of two forms of one kind, one is not used.
+            if !(if html { rich } else { plain }).is_empty() && !leaves.is_empty() { p.left_out = true }
+            if html { rich = leaves } else if plain.is_empty() { plain = leaves }
+        }
+        if plain.len() + rich.len() > 0 { out.push(if plain.is_empty() { Piece { plain: rich, rich: [] } } else { Piece { plain, rich } }) }
+        return true
+    }
+    for v in versions { for x in v { out.push(x.clone()) } }
+    true
+}
+
+/// The leaves of a version, each choice inside it made.
+priv fn best_of(v: Vec<Piece>) -> Vec<Leaf> {
+    let out: Vec<Leaf> = []
+    for x in v { for l in (if x.rich.is_empty() { x.plain } else { x.rich }) { out.push(l.clone()) } }
+    out
+}
+
+/// The next line with `boundary`, and where the part after it starts: at the end if it is the last one.
+priv fn boundary_at(d: [u8], from: u64, to: u64, boundary: Vec<u8>) -> (u64, u64) {
+    let i = from
+    while i < to {
+        // Only at the start of a line.
+        let found = if i == from && docread.html.has_at(d, i, "--") { i } else { std.num.min(std.bytes.find(d, i, to, "\n--") + 1, to) }
+        if found == to { return (to, to) }
+        let start = found + 2
+        let end = start + boundary.len()
+        i = found + 1
+        if end > to || d[start..end] != boundary { continue }
+        let last = docread.html.has_at(d, end, "--")
+        let j = if last { end + 2 } else { end }
+        while j < to && (d[j] == ' ' || d[j] == '\t' || d[j] == '\r') { j += 1 }
+        if j < to && d[j] != '\n' { continue }
+        return (found, if last { to } else { std.num.min(j + 1, to) })
+    }
+    (to, to)
+}
+
+/// The end of a part whose boundary is at `i`: the line break before it belongs to the boundary.
+priv fn line_start(d: [u8], from: u64, i: u64) -> u64 {
+    if i == d.len || i <= from || d[i - 1] != '\n' { return i }
+    if i - 1 > from && d[i - 2] == '\r' { i - 2 } else { i - 1 }
+}

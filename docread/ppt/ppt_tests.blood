@@ -1,0 +1,210 @@
+namespace docread.ppt
+
+/// A record. Those in it are its `body`.
+fn rec(kind: u32, of: u32, body: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_u16_le((of << 4).to_u16())
+    v.push_u16_le(kind.to_u16())
+    v.push_u32_le(body.len.to_u32())
+    v.push_bytes(body)
+    v
+}
+
+fn all(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for p in parts { v.push_bytes(p) }
+    v
+}
+
+fn longs(v: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v { out.push_u32_le(x) }
+    out
+}
+
+fn text(kind: u32, s: str) -> Vec<u8> { all([rec(TEXT_HEADER, 0, longs([kind])), rec(TEXT_NARROW, 0, std.bytes.of_str(s))]) }
+
+/// A shape at `x`, `y`, 80 points wide and 20 high. `holder` is its kind of placeholder, or 0.
+fn shape(x: u16, y: u16, holder: u8, box: Vec<u8>) -> Vec<u8> {
+    let at: Vec<u8> = []
+    for v in [y, x, x + 80, y + 20] { at.push_u16_le(v * 8) }
+    let data: Vec<u8> = if holder == 0 { [] } else { rec(PLACEHOLDER, 0, [0, 0, 0, 0, holder, 0, 0, 0]) }
+    rec(SHAPE, 0, all([rec(ANCHOR, 0, at), rec(SHAPE_DATA, 0, data), rec(TEXT_BOX, 0, box)]))
+}
+
+fn drawing(shapes: Vec<u8>) -> Vec<u8> { rec(DRAWING, 0, rec(PAGE, 0, rec(GROUP, 0, all([rec(SHAPE, 0, []), shapes.clone()])))) }
+
+/// A slide with the master 7 and maybe notes.
+fn slide(shapes: Vec<u8>, notes: u32, hidden: bool) -> Vec<u8> {
+    let show: Vec<u8> = Vec.filled(16, 0)
+    if hidden { show[10] = 4 }
+    rec(SLIDE, 0, all([rec(SLIDE_ATOM, 0, longs([0, 0, 0, 7, notes, 7])), rec(SHOW_INFO, 0, show), drawing(shapes)]))
+}
+
+/// A list of slides, masters or notes: for each its part, its number and the texts that stand in the list.
+fn list(of: u32, v: [(u32, u32, Vec<u8>)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v {
+        out.push_bytes(rec(SLIDE_ENTRY, 0, longs([x.0, 0, 0, x.1, 0])))
+        out.push_bytes(x.2)
+    }
+    rec(SLIDE_LIST, of, out)
+}
+
+/// A presentation from its parts, which have the numbers from 1 on. The first is the document.
+fn deck(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let d: Vec<u8> = []
+    let table = longs([1 | parts.len().to_u32() << 20])
+    for p in parts {
+        table.push_u32_le(d.len().to_u32())
+        d.push_bytes(p)
+    }
+    let at = d.len().to_u32()
+    d.push_bytes(rec(EDIT_TABLE, 0, table))
+    let edit = d.len().to_u32()
+    d.push_bytes(rec(USER_EDIT, 0, longs([0, 0, 0, at, 1, 0, 0])))
+    docread.ole.compound([("PowerPoint Document", d), ("Current User", longs([0, 0, 20, 0xE391_C05F, edit]))])
+}
+
+/// Its body text has bullets at two levels, and it draws a text of its own.
+fn master() -> Vec<u8> {
+    let levels = b"\x02\0\x01\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0".to_vec()
+    rec(MASTER, 0, all([rec(MASTER_STYLE, 1, levels), drawing(shape(0, 500, 0, text(4, "Only on the master")))]))
+}
+
+fn open(data: [u8]) -> docread.model.Document fails { Error } { read(data, docread.opc.Limits {}, .None)?.document }
+
+fn talk() -> Vec<u8> {
+    let levels: Vec<u8> = []
+    // Four letters at the first level, and the rest at the second. Then the word "two" is bold.
+    for x in [4u16, 0, 0, 0, 0, 4, 0, 1, 0, 0] { levels.push_u16_le(x) }
+    for x in [4u16, 0, 0, 0, 4, 0, 1, 0, 1] { levels.push_u16_le(x) }
+    let body = all([text(1, "one\rtwo"), rec(TEXT_STYLE, 0, levels)])
+    let first = all([shape(20, 200, 14, rec(OUTLINE_REF, 0, longs([1]))), shape(20, 20, 13, rec(OUTLINE_REF, 0, longs([0])))])
+    deck([
+        rec(DOCUMENT, 0, all([list(0, [(4, 20, all([text(0, "First"), body])), (3, 21, [])]), list(1, [(2, 7, [])]), list(2, [(5, 30, [])])])),
+        master(),
+        slide(shape(20, 20, 13, text(0, "Secret")), 0, true),
+        slide(first, 30, false),
+        rec(NOTES, 0, drawing(shape(20, 300, 12, text(2, "say this")))),
+    ])
+}
+
+test "slides follow the list of slides, with titles, bullets and notes" {
+    let d = open(talk())?
+    assert d.text == "# First\n\n- one\n   - **two**\n\nsay this\n"
+    assert d.parts.len() == 2 && d.parts[0].name == "First" && d.parts[0].width == 720.0
+    assert d.hidden.len() == 1 && d.hidden[0].text == "Secret" && d.hidden[0].place.part == 2
+    assert d.blocks[1].place.x0 == 20.0 && d.blocks[1].place.y1 == 220.0
+}
+
+/// One slide with these shapes, in a document that also holds `more`.
+fn single(shapes: Vec<u8>, more: Vec<u8>) -> Vec<u8> {
+    deck([rec(DOCUMENT, 0, all([more.clone(), list(0, [(3, 20, [])]), list(1, [(2, 7, [])])])), master(), slide(shapes, 0, false)])
+}
+
+test "a table is a group of boxes that says so" {
+    let cells = all([shape(80, 0, 0, text(4, "b")), shape(0, 0, 0, text(4, "a")), shape(0, 20, 0, text(4, "c")), shape(80, 20, 0, text(4, "d|e"))])
+    let whole = rec(GROUP, 0, all([rec(SHAPE, 0, rec(PROPERTIES_3, 1, b"\x9F\x03\x01\0\0\0")), cells.clone()]))
+    let d = open(single(whole, []))?
+    assert d.text == "| a | b |\n| --- | --- |\n| c | d\\|e |\n"
+    assert d.spots[3].place.row == 2 && d.spots[3].place.col == 2
+    let plain = rec(GROUP, 0, all([rec(SHAPE, 0, []), cells]))
+    assert open(single(plain, []))?.text == "b\n\na\n\nc\n\nd|e\n"
+}
+
+fn wide(of: u32, s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for c in std.bytes.of_str(s) { v.push_u16_le(c.to_u16()) }
+    rec(STRING, of, v)
+}
+
+test "comments with their authors" {
+    let comment = rec(COMMENT, 0, all([wide(0, "Ann"), wide(1, "Is [this](https://b.example/) right?")]))
+    let tags = rec(TAGS, 0, rec(TAG, 0, all([wide(0, "___PPT10"), rec(TAG_DATA, 0, comment)])))
+    let d = deck([
+        rec(DOCUMENT, 0, list(0, [(3, 20, [])])), master(),
+        rec(SLIDE, 0, all([rec(SLIDE_ATOM, 0, longs([0, 0, 0, 7, 0, 7])), drawing(shape(20, 200, 0, text(4, "text"))), tags])),
+    ])
+    let d = open(d)?
+    assert d.plain() == "text\nAnn: Is [this](https://b.example/) right?"
+    assert d.text.contains("\n\n[^c1]: Ann:") && d.text.contains("[this]\\(https")
+}
+
+fn linked(address: str) -> Vec<u8> {
+    let links = rec(LINKS, 0, rec(LINK, 0, all([rec(LINK_ATOM, 0, longs([5])), wide(1, address)])))
+    let box = all([text(4, "see here"), rec(ACTION, 0, rec(ACTION_ATOM, 0, longs([0, 5, 0, 0]))), rec(ACTION_RANGE, 0, longs([4, 8]))])
+    single(shape(20, 200, 0, box), links)
+}
+
+test "links go to safe addresses only" {
+    assert open(linked("https://a.example/"))?.text == "see [here](https://a.example/)\n"
+    assert open(linked("javascript:run()"))?.text == "see here\n"
+}
+
+/// The stream of slides of a small presentation, and where its last save is.
+fn stream(data: [u8]) -> (Vec<u8>, u64) {
+    let f = docread.ole.File.open(data, docread.ole.Limits {}) catch { _ => return ([], 0) }
+    let d = (f.stream(data, "PowerPoint Document") catch { _ => return ([], 0) }) ?? []
+    let at = d.len() - 36
+    (d, at)
+}
+
+test "a later save replaces a slide, and saves that point to each other end" {
+    let (d, last) = stream(single(shape(20, 200, 0, text(4, "old")), []))
+    let new = d.len().to_u32()
+    d.push_bytes(slide(shape(20, 200, 0, text(4, "new")), 0, false))
+    let table = d.len().to_u32()
+    d.push_bytes(rec(EDIT_TABLE, 0, longs([3 | 1 << 20, new])))
+    let edit = d.len().to_u32()
+    d.push_bytes(rec(USER_EDIT, 0, longs([0, 0, last.to_u32(), table, 1, 0, 0])))
+    d.put_u32_le(last + 16, edit)
+    assert open(docread.ole.compound([("PowerPoint Document", d.clone()), ("Current User", longs([0, 0, 20, 0xE391_C05F, edit]))]))?.text == "new\n"
+    // Without a place to start from, the last save is looked for.
+    assert open(docread.ole.compound([("PowerPoint Document", d)]))?.text == "new\n"
+}
+
+test "a slide that is listed twice is read once, and so is a text that two shapes name" {
+    let list = list(0, [(3, 20, text(4, "once")), (3, 21, [])])
+    let box = shape(20, 200, 0, rec(OUTLINE_REF, 0, longs([0])))
+    let r = read(deck([rec(DOCUMENT, 0, list), master(), slide(all([box.clone(), box]), 0, false)]), docread.opc.Limits {}, .None)?
+    assert r.document.text == "once\n" && r.warnings.len() == 1 && r.warnings[0] is .DamagedPart
+}
+
+/// A record of PowerPoint 95.
+fn old(kind: u32, of: u32, holds: bool, body: [u8]) -> Vec<u8> {
+    let v = longs([kind, if holds { 0xFFFF } else { 0 }, body.len.to_u32(), of])
+    v.push_bytes(body)
+    v
+}
+
+test "PowerPoint 95: the text, with titles and notes" {
+    let title = old(3010, 19, true, all([old(3011, 0, false, [13, 0, 0, 0, 0, 0, 0, 0]), old(2030, 53, false, b"Caf\xE9")]))
+    let box = old(3008, 19, true, old(2030, 53, false, b"one\rtwo"))
+    let notes = old(1008, 37, true, old(3008, 19, true, old(2030, 53, false, b"say")))
+    let master = old(2000, 11, true, old(1006, 0, true, old(2030, 53, false, b"not this")))
+    let d = old(3, 0, true, old(1000, 0, true, all([master, old(2000, 10, true, old(1006, 16, true, all([notes, box, title])))])))
+    assert open(docread.ole.compound([("PowerPoint Document", d)]))?.text == "# Café\n\none\n\ntwo\n\nsay\n"
+}
+
+test "files that can't be read say why" {
+    let d = stream(talk()).0
+    assert (try open(docread.ole.compound([("PowerPoint Document", d.clone()), ("Current User", longs([0, 0, 20, 0xF3D1_C4DF, 0]))]))) is .Err(.Encrypted)
+    assert (try open(docread.ole.compound([("Workbook", d)]))) is .Err(.NotPpt)
+    assert (try open(docread.ole.compound([("PowerPoint Document", b"nothing here".to_vec())]))) is .Err(.TooOld)
+}
+
+test "damaged files end in a result or an error" {
+    let seed: u64 = 1
+    for data in [talk(), linked("https://a.example/")] {
+        for _ in 0..200 {
+            let d = data.clone()
+            for _ in 0..4 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                let at = seed >> 33
+                d[if at % 4 == 0 { at % d.len() } else { 512 + at % 1400 }] = (seed >> 24 & 0xFF).to_u8()
+            }
+            if (try open(d)) is .Ok(x) { assert x.text.len() < 100_000 }
+        }
+    }
+}

@@ -1,0 +1,77 @@
+namespace docread.epub
+
+priv const BOX: str = "<container><rootfiles><rootfile full-path=\"a/b.pdf\" media-type=\"application/pdf\"/><rootfile full-path=\"OPS/book.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+priv const XHTML: str = "media-type=\"application/xhtml+xml\""
+
+/// A book with these files besides its container. The first is the list of contents.
+priv fn book(parts: [(str, str)]) -> Vec<u8> {
+    let z = zip.Archive.new()
+    z.put("mimetype", "application/epub+zip", .Stored) catch { _ => {} }
+    z.put("META-INF/container.xml", BOX, .Deflated) catch { _ => {} }
+    for p in parts { z.put(p.0, p.1, .Deflated) catch { _ => {} } }
+    zip.Archive.to_bytes(z)
+}
+
+priv fn open(parts: [(str, str)]) -> docread.opc.Reading fails { docread.opc.Error } { read(book(parts), docread.opc.Limits {}, .None)? }
+
+priv fn names(r: docread.opc.Reading) -> str {
+    let out = ""
+    for p in r.document.parts { out.push("${p.name};") }
+    out
+}
+
+priv fn page(t: str) -> str { "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>T</title><link rel=\"stylesheet\" href=\"../s.css\"/></head><body><p>$t</p></body></html>" }
+
+/// Two chapters in folders, the second first.
+priv const LIST: str = "<package><manifest><item id=\"one\" href=\"t/o%20ne.xhtml\" $XHTML/><item id=\"two\" href=\"t/two.xhtml\" $XHTML/><item id=\"n\" href=\"n/nav.xhtml\" properties=\"nav\" $XHTML/><item id=\"x\" href=\"n/toc.ncx\" media-type=\"application/x-dtbncx+xml\"/></manifest><spine><itemref idref=\"two\"/><itemref idref=\"one\"/></spine></package>"
+
+test "chapters come in reading order, with their names from the table of contents" {
+    let nav = "<html><body><nav epub:type=\"landmarks\"><a href=\"../t/two.xhtml\">Start</a></nav><nav epub:type=\"toc\"><ol><li><a href=\"../t/o%20ne.xhtml#p\">First <i>one</i></a></li><li><a href=\"../t/o%20ne.xhtml#q\">Later</a></li></ol></nav></body></html>"
+    let r = open([("OPS/book.opf", LIST), ("OPS/n/nav.xhtml", nav), ("OPS/t/o ne.xhtml", page("1")), ("OPS/t/two.xhtml", page("2"))])?
+    assert r.document.text == "2\n\n1\n" && names(r) == "T;First one;" && r.warnings == []
+}
+
+test "older books name their chapters in a file of its own kind" {
+    let toc = "<ncx><navMap><navPoint><navLabel><text>Two</text></navLabel><content src=\"../t/two.xhtml\"/><navPoint><navLabel><text>One</text></navLabel><content src=\"../t/o%20ne.xhtml#a\"/></navPoint></navPoint></navMap><pageList><pageTarget><navLabel><text>7</text></navLabel><content src=\"../t/o%20ne.xhtml\"/></pageTarget></pageList></ncx>"
+    assert names(open([("OPS/book.opf", LIST), ("OPS/n/toc.ncx", toc), ("OPS/t/o ne.xhtml", page("1")), ("OPS/t/two.xhtml", page("2"))])?) == "Two;One;"
+}
+
+test "what a style sheet of the book hides is hidden" {
+    let r = open([("OPS/book.opf", LIST), ("OPS/s.css", ".h { display: none }"), ("OPS/t/two.xhtml", page("a<span class=\"h\">b</span>")), ("OPS/t/o ne.xhtml", page("c"))])?
+    assert r.document.text == "a\n\nc\n" && r.document.hidden[0].text == "b"
+}
+
+test "a book with locked chapters is refused, and one with scrambled fonts is not" {
+    let r = try open([("OPS/book.opf", LIST), ("META-INF/encryption.xml", locked("http://www.w3.org/2001/04/xmlenc#aes128-cbc", "OPS/t/two.xhtml")), ("OPS/t/two.xhtml", page("a"))])
+    assert r is .Err(docread.opc.Error.Protected)
+    let fonts = locked("http://www.idpf.org/2008/embedding", "OPS/f.otf")
+    assert open([("OPS/book.opf", LIST), ("META-INF/encryption.xml", fonts), ("OPS/t/two.xhtml", page("a"))])?.document.text == "a\n"
+}
+
+priv fn locked(how: str, path: str) -> str {
+    "<encryption><EncryptedData><EncryptionMethod Algorithm=\"$how\"/><KeyInfo><EncryptedKey><EncryptionMethod Algorithm=\"rsa\"/></EncryptedKey></KeyInfo><CipherData><CipherReference URI=\"$path\"/></CipherData></EncryptedData></encryption>"
+}
+
+test "pictures give way to what stands in for them, and addresses outside the book are not followed" {
+    let list = "<package><manifest><item id=\"p\" href=\"p.jpg\" media-type=\"image/jpeg\" fallback=\"q\"/><item id=\"q\" href=\"../../../OPS/q.xhtml\" $XHTML/><item id=\"r\" href=\"r.jpg\" media-type=\"image/jpeg\" fallback=\"r\"/><item id=\"w\" href=\"http://a.b/c.xhtml\" $XHTML/></manifest><spine><itemref idref=\"p\"/><itemref idref=\"q\"/><itemref idref=\"r\"/><itemref idref=\"w\"/></spine></package>"
+    let r = open([("OPS/book.opf", list), ("OPS/q.xhtml", page("q"))])?
+    assert r.document.text == "q\n" && r.warnings == [docread.opc.Warning.LeftOut]
+}
+
+test "a percent sign in an address need not stand for a byte" {
+    assert inside("a/", "b%20c%2f%zz%é%2") == "a/b c/%zz%é%2" && inside("a/", "http://x") == ""
+}
+
+test "chapters are XML, and all their style sheets count" {
+    let empty = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title/><script/><style/></head><body><p>a<i/>b</p></body></html>"
+    assert open([("OPS/book.opf", LIST), ("OPS/t/two.xhtml", empty)])?.document.text == "ab\n"
+    let r = open([("OPS/book.opf", LIST), ("OPS/s.css", "@import 'more.css';"), ("OPS/more.css", ".h { display: none }"), ("OPS/t/two.xhtml", page("a<span class=\"h\">b</span><i style=\"color:#fff\">c</i>"))])?
+    assert r.document.text == "a\n" && r.document.hidden.len() == 2 && r.document.hidden[1].why is .Faint
+}
+
+test "a book keeps to its limits over all chapters" {
+    let parts = [("OPS/book.opf", LIST), ("OPS/t/two.xhtml", page("a".repeat(600))), ("OPS/t/o ne.xhtml", page("b".repeat(600)))]
+    let r = read(book(parts), docread.opc.Limits { text_bytes: 1_000 }, .None)?
+    assert r.document.text.len() < 1_100 && r.document.text.contains("b") && r.warnings == [docread.opc.Warning.Truncated]
+    assert inside("${"a".repeat(3_000)}/", "b") == ""
+}

@@ -248,6 +248,79 @@ pub fn glyph_char(name: [u8]) -> u32 {
     0
 }
 
+/// `letter` with an accent that stands by itself, or 0 if there is no such character.
+fn accented(letter: u32, accent: u32) -> u32 {
+    let mark = match accent {
+        0x60 => "grave",
+        0xB4 => "acute",
+        0x2C6 => "circumflex",
+        0x2DC => "tilde",
+        0xA8 => "dieresis",
+        0xB8 => "cedilla",
+        0xAF | 0x2C9 => "macron",
+        0x2C7 => "caron",
+        0x2D8 => "breve",
+        0x2D9 => "dotaccent",
+        0x2DA => "ring",
+        0x2DB => "ogonek",
+        0x2DD => "hungarumlaut",
+        _ => return 0,
+    }
+    let plain = if letter == 0x131 { 105 } else if letter == 0x237 { 106 } else { letter }
+    if plain >= 128 || !is_letter(plain.to_u8()) { return 0 }
+    let name: Vec<u8> = [plain.to_u8()]
+    name.push_bytes(mark)
+    listed(name) ?? 0
+}
+
+/// The glyphs of ZapfDingbats by code, from 33: the numbers in their names. 0 is unassigned.
+const DINGBATS: [u8; 222] = [
+    1, 2, 202, 3, 4, 5, 119, 118, 117, 11, 12, 13, 14, 15, 16, 105, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 6, 7, 8, 9, 10,
+    29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+    61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 203, 75, 204, 76, 77, 78, 79, 81, 82, 83, 84, 97, 98, 99, 100, 0, 89,
+    90, 93, 94, 91, 92, 205, 85, 206, 86, 87, 88, 95, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 101, 102, 103,
+    104, 106, 107, 108, 112, 111, 110, 109, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136,
+    137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161,
+    163, 164, 196, 165, 192, 166, 167, 168, 169, 170, 171, 172, 173, 162, 174, 175, 176, 177, 178, 179, 193, 180, 199, 181, 200,
+    182, 0, 201, 183, 184, 197, 185, 194, 198, 186, 195, 187, 188, 189, 190, 191,
+]
+
+/// The character of ZapfDingbats at `code`; U+FFFD if there is none. Unicode took them over in the same order, apart from
+/// those it had already.
+fn dingbat(code: u32) -> u32 {
+    if code < 33 || code > 254 || DINGBATS[code - 33] == 0 { return 0xFFFD }
+    match code {
+        37 => 0x260E,
+        42 => 0x261B,
+        43 => 0x261E,
+        72 => 0x2605,
+        108 => 0x25CF,
+        110 => 0x25A0,
+        115 => 0x25B2,
+        116 => 0x25BC,
+        117 => 0x25C6,
+        119 => 0x25D7,
+        168 => 0x2663,
+        169 => 0x2666,
+        170 => 0x2665,
+        171 => 0x2660,
+        213 => 0x2192,
+        214 => 0x2194,
+        215 => 0x2195,
+        _ => if code < 128 { 0x26E0 + code } else if code < 142 { 0x26E8 + code } else if code >= 172 && code < 182 { 0x23B4 + code } else { 0x26C0 + code },
+    }
+}
+
+/// The character of a glyph name such as `a73`, or 0.
+fn dingbat_named(name: [u8]) -> u32 {
+    if name.len() < 2 || name[0] != 'a' { return 0 }
+    let at: u64 = 1
+    let n = read_uint(name, mut at) ?? 0
+    if n == 0 || at < name.len() { return 0 }
+    for i in 0..DINGBATS.len() { if DINGBATS[i].to_u64() == n { return dingbat((i + 33).to_u32()) } }
+    0
+}
+
 /// Decodes a text string from /Info: UTF-16 or UTF-8 with a byte order mark, else PDFDocEncoding.
 pub fn text_string(b: [u8]) -> str {
     let n = b.len()

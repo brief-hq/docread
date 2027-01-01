@@ -7,8 +7,34 @@ repository and choose "Report a vulnerability". Do not open a public issue.
 
 If a file causes the problem, attach it only if you may share it, and remove personal data first.
 
-Worth reporting: a file that crashes docread, makes it run for a very long time or use far more memory than the file
-should need, or makes it return text that is not in the file.
+Worth reporting: a file that crashes docread, makes it run for more than a few seconds or use far more memory than it
+should need, makes it return text that is not in the file, or puts a link or a mark into the Markdown that the document does
+not have. Also a way to hide text that is not in the list below.
 
 Decryption in `docread/pdf/crypt.blood` only opens PDFs that need no password. It has not been audited, and nothing in
 docread protects data.
+
+## Hidden text it does not find
+
+docread finds the usual ways to hide text. It does not draw the document, so these get past it, and the text comes out as if
+anybody could see it:
+
+- **Everywhere:** text in plain view that addresses an AI. Single characters without a shape, which some languages need; more
+  than three in a row are reported. Letters that look like others.
+- **PDF:** near-white grey, and colours from patterns, blend modes, soft masks or transfer functions; text of 2 to 3 points;
+  letters piled on one spot; text under several pieces that cover it together, under curves or boxes at an angle, or under a
+  picture that fills half the page or more; layers that depend on usage or on an expression; white form fields; and a font
+  whose own list of characters lies about what it draws.
+- **Word:** white text in a box without a fill, colours from the conditional part of a table style, patterns as
+  background, squeezed or raised characters, and text pushed off the page by indents or frames.
+- **RTF:** hidden table rows, squeezed text, and indents that lead off the page.
+- **PowerPoint and OpenDocument slides:** text under a rotated shape, under several shapes that cover it together, or under a
+  PNG picture, a table or a chart; text in animated shapes; colours that a table style or a formula gives. In `.ppt`,
+  anything that lies over text.
+- **OpenDocument text:** frames off the page, transparent text and conditional styles.
+- **Spreadsheets:** colours that a conditional format gives, a white or tiny part within a cell, rows and columns that are
+  without size by default, and text boxes. Text in a narrow column is not reported, as it can run on into the next cell.
+- **Web pages, mail and books:** nested CSS, `@container`, animations, `calc()`, `min()` and `clamp()`, masks, blur, rotation,
+  letter spacing and line height; an element that lies on top; newer colour notations such as `oklch()`; text in SVG drawings;
+  white text where a picture or a missing style sheet may be behind it. Closed `<details>` and all options of a list count as
+  shown.

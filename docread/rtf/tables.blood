@@ -1,0 +1,218 @@
+/// What an RTF file says before its text: fonts, colours, styles and lists.
+namespace docread.rtf
+
+/// Fonts, styles and lists are numbered up to 32,767. Larger numbers and longer tables are damaged or hostile.
+const MAX_NUMBER: i64 = 65_535
+const MAX_ENTRIES: u64 = 16_384
+/// An outline level that is not given.
+const UNSET: u8 = 255
+
+const UNKNOWN: u64 = std.u64.MAX
+
+struct Font {
+    name: Vec<u8>
+    /// The code page of its bytes, or 0 for that of the document.
+    page: u32
+}
+
+struct Style {
+    name: Vec<u8>
+    outline: u8
+    base: u64
+}
+
+struct Level {
+    /// How its numbers are written, and the first one.
+    format: u32
+    start: u32
+    /// The numbers of other levels are written 1, 2, 3 in the label.
+    legal: bool
+    /// The length of the label and then the label, in which characters 0 to 8 stand for the numbers of those levels.
+    text: Vec<u8>
+}
+
+/// `counts` has one more than the last number at each level, or 0.
+struct List { id: i64, levels: Vec<Level>, counts: [u32; 9] }
+
+/// The entries of a table, found by the number the file gives them.
+struct Numbered<T> {
+    list: Vec<T>
+    /// One more than the place in `list`.
+    at: Vec<u32>
+}
+
+fn Numbered.new<T>() -> Numbered<T> { Numbered { list: [], at: [] } }
+
+/// Adds an entry. Of two with one number the last counts.
+fn Numbered.add<T>(mut t: Numbered<T>, number: i64, move x: T) {
+    if number < 0 || number > MAX_NUMBER || t.list.len() >= MAX_ENTRIES { return }
+    let n = number.to_u64()
+    while t.at.len() <= n { t.at.push(0) }
+    t.list.push(x)
+    t.at[n] = t.list.len().to_u32()
+}
+
+/// Where the entry is in `list`.
+fn Numbered.find<T>(t: Numbered<T>, number: i64) -> Option<u64> {
+    if number < 0 || number.to_u64() >= t.at.len() { return .None }
+    let n = t.at[number.to_u64()].to_u64()
+    if n == 0 { .None } else { .Some(n - 1) }
+}
+
+struct Tables {
+    fonts: Numbered<Font>
+    styles: Numbered<Style>
+    /// `.None` is the automatic colour.
+    colours: Vec<Option<u32>>
+    /// The colour being read, and whether any part of it was given.
+    colour: u32
+    given: bool
+    lists: Vec<List>
+    /// What the list numbers of paragraphs stand for.
+    uses: Numbered<Use>
+    /// The list that the next number will be for.
+    pending: i64
+    starts: [u32; 9]
+    /// How many levels of the use have begun.
+    level: u64
+}
+
+/// `place` is where the list is in `lists`, once it has been looked for. Uses of one list count on from each other, except at levels where `starts` is not 0 yet.
+struct Use { list: i64, place: u64, starts: [u32; 9] }
+
+fn Tables.new() -> Tables {
+    Tables { fonts: Numbered.new(), styles: Numbered.new(), colours: [], colour: 0, given: false, lists: [], uses: Numbered.new(), pending: 0, starts: [0; 9], level: 0 }
+}
+
+/// Character data of the colour table: each semicolon ends a colour.
+fn Tables.end_colours(mut t: Tables, text: [u8]) {
+    for c in text {
+        if c != ';' { continue }
+        if t.colours.len() < MAX_ENTRIES { t.colours.push(if t.given { .Some(t.colour) } else { .None }) }
+        t.colour = 0
+        t.given = false
+    }
+}
+
+fn Tables.colour(t: Tables, n: i64) -> Option<u32> {
+    if n < 0 || n.to_u64() >= t.colours.len() { .None } else { t.colours[n.to_u64()] }
+}
+
+/// The heading level a style gives its paragraphs, from 0, or `UNSET`.
+fn Tables.outline(t: Tables, style: i64) -> u8 {
+    let n = style
+    // Word stops at ten or so steps; a loop has to end too.
+    for _ in 0..16 {
+        let .Some(i) = t.styles.find(n) else { break }
+        let s = t.styles.list.view_of()[i]
+        if s.outline != UNSET { return s.outline }
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(s.name)).trim().clone()
+        if name.starts_with("heading ") && name.len() == 9 && name.byte(8) >= '1' && name.byte(8) <= '9' { return name.byte(8) - '1' }
+        if name == "title" { return 0 }
+        if s.base.to_i64() == n { break }
+        n = s.base.to_i64()
+    }
+    UNSET
+}
+
+fn Tables.is_code(t: Tables, style: i64) -> bool {
+    let .Some(i) = t.styles.find(style) else { return false }
+    let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(t.styles.list[i].name))
+    match name.trim() { "html preformatted" | "preformatted text" | "source code" | "code" => true, _ => false }
+}
+
+/// The level being read: its list, and its place in that.
+fn Tables.newest(t: Tables) -> Option<(u64, u64)> {
+    let i = t.lists.len()
+    if i == 0 || t.lists[i - 1].levels.is_empty() { .None } else { .Some((i - 1, t.lists[i - 1].levels.len() - 1)) }
+}
+
+/// The list that a paragraph uses, if it has that level.
+priv fn Tables.list(mut t: Tables, use_at: u64, level: u64) -> Option<u64> {
+    let i = t.uses.list[use_at].place
+    if i == UNKNOWN {
+        i = 0
+        while i < t.lists.len() && t.lists[i].id != t.uses.list[use_at].list { i += 1 }
+        t.uses.list[use_at].place = i
+    }
+    if i < t.lists.len() && level < t.lists[i].levels.len() { .Some(i) } else { .None }
+}
+
+/// The label of an item from what the list says about it.
+priv fn Tables.label(t: Tables, list: u64, level: u64, counts: [u32; 9]) -> str {
+    let levels = t.lists[list].levels.view_of()
+    let text = levels[level].text.view_of()
+    let out: Vec<u8> = []
+    for i in 1..text.len {
+        let c = text[i]
+        if c >= 9 { out.push(c) } else if c.to_u64() < levels.len {
+            let l = levels[c.to_u64()]
+            // A level above that has had no item yet counts as its first.
+            let number = if counts[c.to_u64()] == 0 { l.start } else { counts[c.to_u64()] - 1 }
+            docread.docx.push_number(number, if levels[level].legal && c.to_u64() != level { .Decimal } else { format_of(l.format) }, mut out)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// What `\levelnfc` means.
+priv fn format_of(n: u32) -> docread.docx.Format {
+    match n { 1 => .BigRoman, 2 => .Roman, 3 => .BigLetter, 4 => .Letter, 22 => .Zero, 23 | 255 => .None, _ => .Decimal }
+}
+
+/// The code page that a font is for by its name, such as "Arial CE", or 0.
+fn page_of_name(name: str) -> u32 {
+    let words = name.trim().split(" ")
+    match words[words.len() - 1] {
+        "CE" => 1250,
+        "Cyr" | "CYR" => 1251,
+        "Greek" => 1253,
+        "Tur" | "TUR" => 1254,
+        "(Hebrew)" => 1255,
+        "(Arabic)" => 1256,
+        "Baltic" => 1257,
+        "(Vietnamese)" => 1258,
+        _ => 0,
+    }
+}
+
+/// The kind and the label of a list item. `written` is the label that the writing program left for others to use.
+fn Tables.item(mut t: Tables, list: i64, level: u8, written: str) -> (docread.model.BlockKind, str) {
+    let deep = std.num.min(level, 8)
+    let n = deep.to_u64()
+    let bullet = docread.model.BlockKind.Item { level: deep, number: 0 }
+    // How the numbers are written. 255 is a list without labels.
+    let format: Option<u32> = .None
+    let own = written.trim().clone()
+    if t.uses.find(list) is .Some(at) { if t.list(at, n) is .Some(l) {
+        let counts = t.lists[l].counts
+        let start = t.uses.list[at].starts[n]
+        t.uses.list[at].starts[n] = 0
+        // The count goes on even where the file has labels, for the items that lack one.
+        counts[n] = (if start > 0 { start } else if counts[n] == 0 { t.lists[l].levels[n].start } else { counts[n] }) + 1
+        for k in n + 1..9 { counts[k] = 0 }
+        t.lists[l].counts = counts
+        let f = t.lists[l].levels[n].format
+        format = .Some(f)
+        if own == "" && f != 23 && f != 255 { own = t.label(l, n, counts).trim().clone() }
+    } }
+    if format is .Some(f) {
+        if f == 23 { return (bullet, "") }
+        if f == 255 && own == "" { return (.Paragraph, "") }
+    }
+    if own == "" { return (bullet, "") }
+    let digits: u64 = 0
+    let number: u32 = 0
+    while digits < own.len() && digits < 7 && own.byte(digits) >= '0' && own.byte(digits) <= '9' {
+        number = number * 10 + (own.byte(digits) - '0').to_u32()
+        digits += 1
+    }
+    // `1.`, `1)` and `1` are all the same to Markdown.
+    let tail = own[digits..]
+    if number > 0 && own.byte(0) != '0' && (tail == "" || tail == "." || tail == ")") { return (docread.model.BlockKind.Item { level: deep, number }, "") }
+    for c in own.chars() {
+        let u: u32 = c
+        if u < 128 && (u >= '0' && u <= '9' || u | 32 >= 'a' && u | 32 <= 'z') || u >= 0xC0 && u < 0x2000 || u >= 0x3040 && u < 0xE000 { return (bullet, own.clone()) }
+    }
+    (bullet, "")
+}

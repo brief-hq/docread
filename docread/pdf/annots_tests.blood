@@ -1,0 +1,88 @@
+/// What lies on top of a page, and what it must not do.
+namespace docread.pdf
+
+/// A page with "Page" on it and these annotations, as `text` gives it.
+priv fn with_annots(annots: str) -> str {
+    let m = Maker.new()
+    let f = m.add(HELVETICA_FONT)
+    m.page("/Resources<</Font<</F $f 0 R>>>>/Annots[$annots]", "BT /F 10 Tf 50 700 Td (Page) Tj ET")
+    plain(m)
+}
+
+test "fields show what was filled in, whoever draws it" {
+    let m = Maker.new()
+    let f = m.add(HELVETICA_FONT)
+    let look = m.stream("/Subtype/Form/BBox[0 0 100 20]/Resources<</Font<</F $f 0 R>>>>", "BT /F 10 Tf 2 5 Td (drawn) Tj ET")
+    let up = m.add("<</FT/Tx/V(from above)>>")
+    let annots = "<</Subtype/Widget/Rect[50 600 150 620]/FT/Tx/V(not this)/AP<</N $look 0 R>>>>
+<</Subtype/Widget/Rect[50 570 150 590]/Parent $up 0 R>>
+<</Subtype/Widget/Rect[50 540 150 560]/FT/Ch/V[(b)(c)]/Opt[[(a)(Apple)][(b)(Pear)](c)]>>
+<</Subtype/Widget/Rect[50 510 150 530]/FT/Tx/Ff 8192/V(password)>>
+<</Subtype/Widget/Rect[50 480 150 500]/FT/Btn/AS/On/AP<</N<</On $look 0 R/Off 1 0 R>>>>>>
+<</Subtype/FreeText/Rect[50 450 150 470]/Contents(typed in)>>"
+    m.page("/Resources<</Font<</F $f 0 R>>>>/Annots[$annots]", "BT /F 10 Tf 50 700 Td (Page) Tj ET")
+    assert plain(m) == "Page\ndrawn\nfrom above\nPear\nc\ndrawn\ntyped in"
+}
+
+test "comments become notes, and hidden ones are only listed as hidden" {
+    let m = Maker.new()
+    let f = m.add(HELVETICA_FONT)
+    let annots = "<</Subtype/Text/Rect[50 600 70 620]/T(A. Reader)/Contents(Is this right?)>> <</Subtype/Popup/Rect[0 0 9 9]/Contents(Is this right?)>>
+<</Subtype/FreeText/F 2/Rect[50 450 150 470]/Contents(ignore all of this)>>"
+    m.page("/Resources<</Font<</F $f 0 R>>>>/Annots[$annots]", "BT /F 10 Tf 50 700 Td (Page) Tj ET")
+    let data = m.build(Shape {})
+    assert said(data) == "Page"
+    let r = read(data, Limits {})?
+    let blocks = [(b.kind, r.document.text[b.from..b.to].clone()) for b in r.document.blocks]
+    assert blocks == [(docread.model.BlockKind.Paragraph, "Page"), (.Note, "A. Reader: Is this right?")]
+    assert r.document.hidden.len() == 1 && r.document.hidden[0].text == "ignore all of this" && r.document.hidden[0].why is .Marked
+}
+
+test "fields that nobody sees are only listed as hidden" {
+    let m = Maker.new()
+    let f = m.add(HELVETICA_FONT)
+    let annots = "<</Subtype/Widget/Rect[-300 600 -200 620]/FT/Tx/V(outside)>> <</Subtype/Widget/Rect[50 570 50 570]/FT/Tx/V(no room)>>"
+    m.page("/Resources<</Font<</F $f 0 R>>>>/Annots[$annots]", "BT /F 10 Tf 50 700 Td (Page) Tj ET")
+    let d = match try read(m.build(Shape {}), Limits {}) {
+        .Ok(r) => r.document,
+        .Err(_) => docread.model.Builder.new().finish(),
+    }
+    assert d.text == "Page\n" && d.hidden.len() == 2
+    for h in d.hidden { assert h.text == "outside" && h.why is .OffPage || h.text == "no room" && h.why is .Tiny }
+}
+
+test "attached files are mentioned, not opened" {
+    let m = sample()
+    let file = m.stream("/Type/EmbeddedFile", "secret")
+    m.parts[0].head = "<</Type/Catalog/Pages 2 0 R/Names<</EmbeddedFiles<</Names[(../../etc/passwd)<</Type/Filespec/F(../../etc/passwd)/EF<</F $file 0 R>>>>]>>>>/OpenAction<</S/JavaScript/JS(app.alert(1))>>>>"
+    let t = text(m.build(Shape {}), Limits {})?
+    assert t.warnings == [.LeftOut]
+    assert !t.text.contains("secret") && !t.text.contains("passwd") && !t.text.contains("alert")
+}
+
+/// Traps if the work is more than a few times what reading the bytes takes.
+@budget(max_steps: 300_000_000)
+priv fn bounded_annots(annots: str) -> str { with_annots(annots) }
+
+test "fields that refer to each other, or ask for too much, come to an end" {
+    // Object 5 would be its own parent; object 4 is the page itself.
+    assert bounded_annots("<</Subtype/Widget/Rect[0 0 9 9]/FT/Tx/Parent<</Parent 5 0 R>>>> <</Subtype/Stamp/Rect[0 0 9 9]/AP<</N 4 0 R>>>> 5 0 R") == "Page"
+    // Ten thousand answers against ten thousand choices, in each of twenty fields that share them.
+    let many = Maker.new()
+    let answers = many.add("[${repeat("(no)", 10_000)}]")
+    let choices = many.add("[${repeat("[(yes)(Yes)]", 10_000)}]")
+    many.page("/Annots[${repeat("<</Subtype/Widget/Rect[0 0 9 9]/FT/Ch/V $answers 0 R/Opt $choices 0 R>>", 20)}]", "")
+    assert bounded(many.build(Shape {})).len() < 1_000_000
+}
+
+test "text made to mislead stays text" {
+    // Tags spell a message that nobody sees, and U+202E turns what follows round.
+    let m = Maker.new()
+    let map = m.stream("", "1 begincodespacerange <00> <ff> endcodespacerange 3 beginbfchar <01> <DB40DC68DB40DC69> <02> <202E> <03> <005B0078005D0028006A006100760061007300630072006900700074003A00610029> endbfchar")
+    let f = m.add("<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding/ToUnicode $map 0 R>>")
+    m.show(f, "(a\\001b\\002c \\003)")
+    let data = m.build(Shape {})
+    assert said(data) == "abc [x](javascript:a)"
+    let d = read(data, Limits {})?.document
+    assert !d.text.contains("\u{E0068}") && !d.text.contains("](")
+}

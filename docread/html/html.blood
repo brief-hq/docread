@@ -1,0 +1,815 @@
+/// Web pages (`.html`, `.xhtml`) as Markdown.
+///
+/// Not a full HTML5 tree builder: it keeps the stack of open elements with the rules that matter for real pages (tags that
+/// end others, tags that are missing, wrongly nested formatting), and skips those that only move nodes around.
+/// Nothing is fetched and nothing runs: scripts, external style sheets, frames and images are not followed.
+namespace docread.html
+
+pub struct Limits {
+    /// Most bytes of text returned. Longer text is cut and gets a warning.
+    pub text_bytes: u64 = 67_108_864
+    /// Most elements inside one another. Deeper ones count as being next to each other.
+    pub depth: u64 = 512
+    /// Most steps for what style sheets ask for.
+    pub work: u64 = 20_000_000
+    /// Whether to list scripts and style sheets with the hidden text. They are often longer than the page.
+    pub code: bool = false
+    /// Tables for Chinese, Japanese and Korean text that is not in Unicode: `docread.cjk.pages()`.
+    pub cjk: Option<docread.cjk.Pages> = .None
+}
+
+/// What `append` found besides the blocks.
+pub struct Page {
+    pub title: str
+    /// The text reached `Limits.text_bytes`, or there are too many style rules to follow.
+    pub truncated: bool
+    /// What is left of `Limits.work`.
+    pub work: u64
+}
+
+/// Whether this looks like a web page.
+pub fn is_html(data: [u8]) -> bool {
+    let (page, skip) = docread.charset.mark(data)
+    let head: Vec<u8> = []
+    if page == 0 || page == 65001 { head.push_bytes(data[skip..std.num.min(data.len, 4096)]) } else { head = docread.charset.decode(data[0..std.num.min(data.len & ~1u64, 4096)], "", .None) }
+    let d = head.view_of()
+    let i: u64 = 0
+    while i < d.len {
+        while i < d.len && is_blank(d[i]) { i += 1 }
+        if has_at(d, i, "<!--") || has_at(d, i, "<?xml") { i = after_comment(d, i) } else { break }
+    }
+    if has_at(d, i, "<!doctype html") { return true }
+    for name in ["<html", "<head", "<body", "<title", "<meta", "<style", "<script", "<table", "<div", "<p", "<h1", "<h2", "<br", "<a", "<span", "<font", "<center"] {
+        let end = i + name.len()
+        if has_at(d, i, name) && end < d.len && (is_blank(d[end]) || d[end] == '>' || d[end] == '/') { return true }
+    }
+    false
+}
+
+/// Reads one page. Anything can be read as HTML, so this never fails. The title is the name of the only part.
+///
+/// Text that a browser does not show, or that no one could see, goes to `hidden`. Tables that only serve the layout are
+/// read as what is in them.
+pub fn read(data: [u8], limits: Limits) -> docread.opc.Reading {
+    let b = docread.model.Builder.new()
+    b.parts.push(docread.model.Part { name: "", width: 0.0, height: 0.0 })
+    let page = append(data, Source {}, 1, limits, mut b)
+    b.parts[0].name = page.title
+    docread.opc.Reading { document: b.finish(), warnings: if page.truncated { [.Truncated] } else { [] } }
+}
+
+/// What the file around a page knows of it.
+pub struct Source {
+    /// What it calls the encoding, or "".
+    pub charset: str = ""
+    /// CSS that comes with the page in other files, or "".
+    pub sheet: str = ""
+    /// Whether `sheet` is all that the page names.
+    pub whole: bool = false
+    /// The page follows the rules of XML, even if it does not say so.
+    pub xml: bool = false
+}
+
+/// Adds the blocks of a page to `b`, with `part` in their places.
+pub fn append(data: [u8], from: Source, part: u64, limits: Limits, mut b: docread.model.Builder) -> Page {
+    let label = if from.charset == "" { declared(data) } else { from.charset.clone() }
+    let (mark, skip) = docread.charset.mark(data)
+    if (mark == 0 || mark == 65001) && std.bytes.is_valid_utf8(data) && docread.charset.may_be_utf8(label, data) { return page_of(data[skip..], from, part, limits, mut b) }
+    page_of(docread.charset.decode(data, label, limits.cjk), from, part, limits, mut b)
+}
+
+/// The encoding that the page itself names, or "".
+fn declared(data: [u8]) -> str {
+    let d = data[0..std.num.min(data.len, 65_536)]
+    if has_at(d, 0, "<?xml") {
+        let end = std.bytes.find(d, 0, d.len, "?>")
+        let i = std.bytes.find(d, 0, end, "encoding")
+        if i < end { return label_at(d, i + 8) }
+    }
+    let i: u64 = 0
+    while i < d.len {
+        i = std.bytes.find_byte(d, i, d.len, '<')
+        if has_at(d, i, "<!--") {
+            i = after_comment(d, i)
+            continue
+        }
+        if has_at(d, i, "<body") { return "" }
+        if has_at(d, i, "<meta") {
+            let end = std.bytes.find_byte(d, i, d.len, '>')
+            if end == d.len { return "" }
+            let j = i
+            while j < end {
+                if has_at(d, j, "charset") {
+                    let label = label_at(d, j + 7)
+                    if label != "" { return label }
+                }
+                j += 1
+            }
+            i = end
+        }
+        i += 1
+    }
+    ""
+}
+
+/// The word after an equals sign.
+priv fn label_at(d: [u8], at: u64) -> str {
+    let i = at
+    while i < d.len && is_blank(d[i]) { i += 1 }
+    if i >= d.len || d[i] != '=' { return "" }
+    i += 1
+    while i < d.len && (is_blank(d[i]) || d[i] == '"' || d[i] == '\'') { i += 1 }
+    let from = i
+    while i < d.len && i - from < 40 && !is_blank(d[i]) && d[i] != '"' && d[i] != '\'' && d[i] != ';' && d[i] != '>' && d[i] != '/' { i += 1 }
+    std.text.from_utf8_lossy(d[from..i])
+}
+
+@derive(Copy, Eq)
+enum Kind {
+    /// Anything that does not break the line, and unknown elements.
+    Inline
+    Block
+    Para
+    Heading { level: u8 }
+    List
+    Numbered
+    Item
+    /// `dt` and `dd`
+    Term
+    Table
+    Section
+    Row
+    Cell
+    HeadCell
+    Caption
+    Pre
+    Link
+    Bold
+    Italic
+    /// Text without tags, which is code.
+    Code
+    /// Text without tags, which is never shown.
+    Raw
+    /// Never shown, though tags inside count.
+    Secret
+    Dialog
+    Title
+    Text
+    Option
+    /// A box in the line.
+    Control
+    Ruby
+    /// Empty elements: those without an end.
+    Break
+    Rule
+    Image
+    Input
+    Sheet
+    Void
+    Svg
+    Body
+    Html
+    Font
+    Center
+}
+
+priv fn kind_of(name: str) -> Kind {
+    match name {
+        "a" => .Link,
+        "b" | "strong" => .Bold,
+        "i" | "em" | "cite" | "dfn" | "var" => .Italic,
+        "p" => .Para,
+        "br" => .Break,
+        "li" => .Item,
+        "ul" | "menu" | "dir" => .List,
+        "ol" => .Numbered,
+        "td" => .Cell,
+        "th" => .HeadCell,
+        "tr" => .Row,
+        "table" => .Table,
+        "thead" | "tbody" | "tfoot" => .Section,
+        "caption" => .Caption,
+        "img" | "image" => .Image,
+        "font" => .Font,
+        "center" => .Center,
+        "h1" => .Heading { level: 1 },
+        "h2" => .Heading { level: 2 },
+        "h3" => .Heading { level: 3 },
+        "h4" => .Heading { level: 4 },
+        "h5" => .Heading { level: 5 },
+        "h6" => .Heading { level: 6 },
+        "div" | "section" | "article" | "header" | "footer" | "main" | "nav" | "aside" | "address" | "blockquote" | "figure" | "figcaption" | "form" | "fieldset" | "legend" | "details" | "summary" | "dl" | "hgroup" | "search" | "optgroup" | "frameset" => .Block,
+        "dt" | "dd" => .Term,
+        "pre" | "listing" => .Pre,
+        "script" | "style" => .Code,
+        "iframe" | "noembed" | "noframes" => .Raw,
+        "template" | "noscript" | "datalist" | "object" | "video" | "audio" | "canvas" | "desc" | "metadata" | "annotation" | "annotation-xml" | "defs" | "symbol" | "rp" => .Secret,
+        "dialog" => .Dialog,
+        "title" => .Title,
+        "textarea" | "xmp" => .Text,
+        "option" => .Option,
+        "button" | "select" | "label" | "meter" | "progress" => .Control,
+        "rt" => .Ruby,
+        "hr" => .Rule,
+        "input" => .Input,
+        "link" => .Sheet,
+        "area" | "base" | "basefont" | "bgsound" | "col" | "embed" | "frame" | "keygen" | "meta" | "param" | "source" | "track" | "wbr" => .Void,
+        "svg" | "math" => .Svg,
+        "body" => .Body,
+        "html" => .Html,
+        _ => .Inline,
+    }
+}
+
+/// An open element.
+@derive(Copy)
+struct Frame {
+    kind: Kind
+    element: Element
+    look: Look
+    /// How it looks around it.
+    around: Look = Look {}
+    /// Whether it starts and ends a line.
+    block: bool
+    /// Items of this list so far.
+    count: u32 = 0
+    /// How many formatting elements were waiting when this cell was opened.
+    waiting: u64 = 0
+    /// Elements in it so far, and the last of them in `Styles.past`, from 1.
+    children: u32 = 0
+    last: u64 = 0
+    /// Text in a drawing, where all tags can be.
+    foreign: bool = false
+}
+
+/// Formatting elements that a browser opens again in the next block when they were not closed.
+priv fn is_format(k: Kind) -> bool { k is .Bold || k is .Italic || k is .Font || k is .Link }
+
+struct Reader {
+    tokens: Tokens
+    styles: Styles
+    frames: Vec<Frame>
+    /// Formatting elements to open again before the next text.
+    waiting: Vec<Frame>
+    w: Writer
+    title: str
+    depth: u64
+    code: bool
+    /// Open `svg` and `math` elements, whose children can close themselves.
+    drawings: u64
+    /// Whether a style sheet was not there to read, so colours that are not set here are not known.
+    bare: bool
+    /// Most bytes of one text.
+    most: u64
+    /// The place of an open `noscript` or frame, which nothing in it can close, or 0.
+    wall: u64 = 0
+}
+
+const MAX_WAITING: u64 = 64
+
+priv fn page_of(d: [u8], from: Source, part: u64, limits: Limits, mut b: docread.model.Builder) -> Page {
+    let r = Reader {
+        tokens: Tokens { at: 0, attrs: [], xml: from.xml || has_at(d, 0, "<?xml") }, styles: Styles.new(limits.work), frames: [], waiting: [],
+        w: Writer.new(part, b.size() + limits.text_bytes), title: "", depth: std.num.max(limits.depth, 8), code: limits.code, drawings: 0, bare: false, most: limits.text_bytes,
+    }
+    if from.sheet != "" { r.styles.add(from.sheet) }
+    r.start(d, from.whole, .None)
+    r.run(d, mut b)
+    r.w.finish(mut b)
+    Page { title: r.title, truncated: r.w.full || r.styles.work == 0 || r.styles.rules.len() >= MAX_RULES, work: r.styles.work }
+}
+
+/// Reads the style sheets of the page `d` and opens what is around it, which nobody sees if there is a `why`.
+priv fn Reader.start(mut r: Reader, d: [u8], whole: bool, why: Option<docread.model.Why>) {
+    let framed = r.find_styles(d, whole)
+    let plain = Look { why }
+    if r.bare {
+        plain.ink = .None
+        plain.paper = .None
+    }
+    let all = Element { tag: Span {}, id: Span {}, class: Span {} }
+    if !framed {
+        let sum = Sum { look: plain, around: plain.size, gone: false, flex: false, painted: r.styles.painted }
+        r.styles.apply(d, [], all, "html", r.tokens, mut sum)
+        plain = sum.end()
+    }
+    r.frames.push(Frame { kind: .Inline, element: all, look: plain, block: true })
+}
+
+/// Reads on to the end of `d`.
+priv fn Reader.run(mut r: Reader, d: [u8], mut b: docread.model.Builder) {
+    while !r.w.full {
+        let t = r.tokens.next(d)
+        match t.kind {
+            .End => break,
+            .Text | .Verbatim => {
+                // Of one text over the limit, what fits.
+                let s = d[t.from..t.to]
+                let cut = s.len > r.most
+                if cut { s = s[..std.bytes.utf8_safe_prefix_len(s, r.most)] }
+                r.text(s, t.kind is .Text, mut b)
+                if cut { r.w.full = true }
+            }
+            .Open => r.open(d, t, mut b),
+            .Close => r.close(d, t, mut b),
+        }
+    }
+}
+
+/// Reads the style sheets first: rules also hold for what comes before them. True if the page has an `html` element.
+/// `whole` if the style sheets that it only names are known.
+priv fn Reader.find_styles(mut r: Reader, d: [u8], whole: bool) -> bool {
+    let framed = false
+    let t = Tokens { at: 0, attrs: [], xml: r.tokens.xml }
+    loop {
+        let k = t.next(d)
+        if k.kind is .End { return framed }
+        if !(k.kind is .Open) { continue }
+        if t.attrs.len() > 0 { r.styles.note(d, k, t) }
+        if !whole && (d[k.from] | 32) == 'l' && has_at(d, k.from, "link") && k.to - k.from == 4 {
+            let rel = std.text.ascii_lower_str(t.value(d, "rel"))
+            // Fonts do not change colours.
+            if rel.contains("stylesheet") && !rel.contains("alternate") && !t.value(d, "href").contains("//fonts.") { r.bare = true }
+        }
+        let c = d[k.from] | 32
+        if c == 'h' && k.to - k.from == 4 && has_at(d, k.from, "html") { framed = true }
+        if c != 's' && c != 't' && c != 'n' { continue }
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(d[k.from..k.to]))
+        if k.empty && t.xml { continue }
+        // Browsers that run scripts take nothing from `noscript`.
+        if name == "script" || name == "title" || name == "textarea" || name == "noscript" { let _ = t.raw(d, name) }
+        if name == "style" {
+            let media = t.value(d, "media")
+            let body = t.raw(d, name)
+            if media != "" && !holds(media) { continue }
+            let css = d[body.from..body.to]
+            if t.xml { css = bare_xml(css) }
+            if std.bytes.find(css, 0, css.len, "@import") < css.len && std.bytes.find(css, 0, css.len, "//fonts.") == css.len { r.bare = true }
+            r.styles.add(css)
+        }
+    }
+}
+
+/// Notes whether a tag is for a picture or puts one or a colour behind something, and the custom properties it asks for.
+priv fn Styles.note(mut st: Styles, d: [u8], k: Token, t: Tokens) {
+    for name in ["img", "svg", "image", "video", "canvas", "object", "iframe", "embed"] { if k.to - k.from == name.len() && has_at(d, k.from, name) { st.painted = true } }
+    if t.attr(d, "bgcolor") is .Some(_) || t.attr(d, "background") is .Some(_) { st.painted = true }
+    let .Some(s) = t.attr(d, "style") else { return }
+    if !st.painted && std.bytes.find(d, s.from, s.to, "background") < s.to || std.bytes.find(d, s.from, s.to, "var(") < s.to {
+        let list: Vec<Said> = []
+        st.declarations(without_comments(d[s.from..s.to]), mut list)
+        st.painted = st.painted || paints(list)
+    }
+}
+
+/// The text in an XML section that has no marks.
+priv fn bare_xml(s: [u8]) -> [u8] from { s } {
+    let start = std.bytes.find(s, 0, s.len, "<![CDATA[")
+    if start == s.len { return s }
+    s[start + 9..std.bytes.find(s, start + 9, s.len, "]]>")]
+}
+
+priv fn Reader.look(r: Reader) -> Look { r.frames[r.frames.len() - 1].look }
+
+priv fn Reader.text(mut r: Reader, s: [u8], coded: bool, mut b: docread.model.Builder) {
+    if r.frames[r.frames.len() - 1].kind is .Code && !r.code { return }
+    if r.waiting.len() > 0 && !std.bytes.trim_ascii(s).is_empty() { r.reopen() }
+    r.w.text(s, coded, r.look(), mut b)
+}
+
+/// Opens the waiting formatting elements again.
+priv fn Reader.reopen(mut r: Reader) {
+    for f in std.mem.take(mut r.waiting) {
+        if r.frames.len() >= r.depth { break }
+        let up = r.look()
+        let own = f
+        own.look = mixed_look(up, f)
+        own.around = up
+        r.frames.push(own)
+    }
+}
+
+/// What the formatting element `f` looks like inside something else.
+priv fn mixed_look(up: Look, f: Frame) -> Look {
+    let l = up
+    if f.kind is .Bold { l.bold = true }
+    if f.kind is .Italic { l.italic = true }
+    if f.kind is .Link { l.link = f.look.link }
+    // The rest only if it is not from what was around it.
+    if l.why is .None && f.around.why is .None { l.why = f.look.why }
+    l.unseen = l.unseen || f.look.unseen && !f.around.unseen
+    if f.look.size != f.around.size { l.size = f.look.size }
+    if f.look.ink != f.around.ink { l.ink = f.look.ink }
+    l
+}
+
+/// Where the nearest open element of these kinds is, not looking out of a table cell.
+priv fn Reader.nearest(r: Reader, is_it: fn(Kind) -> bool) -> Option<u64> {
+    let i = r.frames.len()
+    while i > 1 {
+        i -= 1
+        if is_it(r.frames[i].kind) { return .Some(i) }
+        if is_wall(r.frames[i].kind) || i == r.wall { return .None }
+    }
+    .None
+}
+
+priv fn is_wall(k: Kind) -> bool { k is .Cell || k is .HeadCell || k is .Caption || k is .Table }
+
+priv fn is_para(k: Kind) -> bool { k is .Para }
+
+priv fn is_list(k: Kind) -> bool { k is .List || k is .Numbered }
+
+priv fn is_item(k: Kind) -> bool { k is .Item || is_list(k) }
+
+priv fn is_term(k: Kind) -> bool { k is .Term }
+
+priv fn is_link(k: Kind) -> bool { k is .Link }
+
+priv fn is_cell(k: Kind) -> bool { k is .Cell || k is .HeadCell || k is .Caption }
+
+priv fn is_open_table(k: Kind) -> bool { k is .Table }
+
+/// Ends the elements inside number `at`, and that one too. What is not closed by its own tag comes back.
+priv fn Reader.end(mut r: Reader, at: u64, mut b: docread.model.Builder) {
+    let keep: Vec<Frame> = []
+    while r.frames.len() > at {
+        let f = r.frames.pop() catch { _ => return }
+        if is_format(f.kind) && r.frames.len() > at && keep.len() + r.waiting.len() < MAX_WAITING { keep.push(f) }
+        if is_cell(f.kind) {
+            keep.clear()
+            r.waiting.truncate(std.num.min(f.waiting, r.waiting.len()))
+        }
+        let up = r.look()
+        if f.look.hidden() is .Some(_) && up.hidden() is .None { r.w.end_hidden(mut b) }
+        if f.kind is .Svg { r.drawings -= 1 }
+        if f.kind is .Table { r.w.end_table(mut b) }
+        if f.kind is .Cell || f.kind is .HeadCell { r.w.end_cell(mut b) }
+        if f.kind is .Control { r.w.gap() }
+        if f.kind is .Ruby { r.w.text(")", false, f.look, mut b) }
+        if f.block { r.w.end_block(f.kind is .Item || is_list(f.kind) || f.kind is .Heading(_) || f.kind is .Pre, mut b) }
+    }
+    while keep.len() > 0 { r.waiting.push(keep.pop() catch { _ => return }) }
+}
+
+/// Drops elements that the one being opened cannot be in.
+priv fn Reader.make_room(mut r: Reader, k: Kind, block: bool, mut b: docread.model.Builder) {
+    if k is .Link { if r.nearest(is_link) is .Some(i) { r.remove(i, mut b) } }
+    if k is .Link {
+        let i: u64 = 0
+        while i < r.waiting.len() { if r.waiting[i].kind is .Link { let _ = try r.waiting.remove(i) } else { i += 1 } }
+    }
+    if block && !(k is .Inline) && !(k is .Row || k is .Section || k is .Cell || k is .HeadCell || k is .Caption) { if r.nearest(is_para) is .Some(i) { r.end(i, mut b) } }
+    if k is .Item { if r.nearest(is_item) is .Some(i) { if r.frames[i].kind is .Item { r.end(i, mut b) } } }
+    if k is .Term { if r.nearest(is_term) is .Some(i) { r.end(i, mut b) } }
+    if k is .Option { if r.frames[r.frames.len() - 1].kind is .Option { r.end(r.frames.len() - 1, mut b) } }
+    if k is .Heading(_) { if r.frames[r.frames.len() - 1].kind is .Heading(_) { r.end(r.frames.len() - 1, mut b) } }
+    if k is .Section || k is .Row || k is .Cell || k is .HeadCell || k is .Caption {
+        // Down to the table, or to the row for a cell.
+        let i = r.frames.len()
+        while i > 1 && !(r.frames[i - 1].kind is .Table) { i -= 1 }
+        if i == 1 { return }
+        while i < r.frames.len() {
+            let f = r.frames[i].kind
+            let fine = f is .Section && !(k is .Section || k is .Caption) || f is .Row && (k is .Cell || k is .HeadCell)
+            if !fine { break }
+            i += 1
+        }
+        if i < r.frames.len() { r.end(i, mut b) }
+    }
+    // A table right inside another, outside any cell, ends it.
+    if k is .Table { if r.nearest(is_wall) is .Some(i) { if r.frames[i].kind is .Table { r.end(i, mut b) } } }
+}
+
+/// Takes a formatting element out of the middle.
+priv fn Reader.remove(mut r: Reader, at: u64, mut b: docread.model.Builder) {
+    let clear = true
+    for i in at + 1..r.frames.len() { if r.frames[i].block { clear = false } }
+    if clear {
+        let was = r.waiting.len()
+        r.end(at, mut b)
+        // They go on where they are.
+        if r.waiting.len() > was && was == 0 { r.reopen() }
+        return
+    }
+    let shown = r.look().hidden() is .None
+    let gone = r.frames.remove(at) catch { _ => return }
+    // The blocks inside go on without it.
+    for i in at..r.frames.len() {
+        let l = r.frames[i].look
+        let up = r.frames[i - 1].look
+        if gone.kind is .Bold { l.bold = up.bold || r.frames[i].kind is .Bold }
+        if gone.kind is .Italic { l.italic = up.italic || r.frames[i].kind is .Italic }
+        if gone.kind is .Link { l.link = up.link }
+        if gone.look.why is .Some(_) && up.why is .None { l.why = .None }
+        if gone.kind is .Font {
+            l.ink = up.ink
+            l.size = up.size
+        }
+        r.frames[i].look = l
+    }
+    if !shown && r.look().hidden() is .None { r.w.end_hidden(mut b) }
+}
+
+priv fn Reader.close(mut r: Reader, d: [u8], t: Token, mut b: docread.model.Builder) {
+    let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(d[t.from..t.to]))
+    let k = kind_of(name)
+    if k is .Break {
+        r.w.line(r.look(), mut b)
+        return
+    }
+    if k is .Body || k is .Html { return }
+    if is_format(k) {
+        // One that waits to be opened again is closed for good.
+        let i = r.waiting.len()
+        while i > 0 {
+            i -= 1
+            if same_name(d, r.waiting[i].element.tag, name) {
+                let _ = try r.waiting.remove(i)
+                return
+            }
+        }
+    }
+    let heading = k is .Heading(_)
+    let i = r.frames.len()
+    while i > r.wall + 1 {
+        i -= 1
+        let kind = r.frames[i].kind
+        if same_name(d, r.frames[i].element.tag, name) || heading && kind is .Heading(_) {
+            if is_format(k) { r.remove(i, mut b) } else { r.end(i, mut b) }
+            return
+        }
+        // A tag inside a cell closes nothing outside of it, unless it is part of the table.
+        if is_wall(kind) && !(k is .Table || k is .Row || k is .Section || is_cell(k)) { break }
+        if kind is .Table { break }
+    }
+    // An end without a start still breaks the line.
+    if k is .Para { r.w.end_block(false, mut b) }
+}
+
+priv fn same_name(d: [u8], a: Span, name: str) -> bool { a.to - a.from == name.len() && has_at(d, a.from, name) }
+
+priv fn Reader.open(mut r: Reader, d: [u8], t: Token, mut b: docread.model.Builder) {
+    let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(d[t.from..t.to]))
+    let k = kind_of(name)
+    let ends = t.empty && (r.tokens.xml || r.drawings > 0)
+    // In a drawing, a style sheet is no raw text, and a tag for text ends the drawing.
+    let drawn = r.drawings > 0 && !r.tokens.xml
+    if drawn { r.leave_drawing(k, name, mut b) }
+    let top = r.frames.len() - 1
+    r.frames[top].children += 1
+    let framed = name == "iframe" && r.wall == 0 && r.tokens.value(d, "srcdoc") != ""
+    match k {
+        .Code | .Raw => if !framed && !(drawn && name == "style") {
+            if ends { return }
+            let s = r.tokens.raw(d, name)
+            if r.code || k is .Raw { r.w.hide(d[s.from..s.to], false, .Marked, mut b) }
+            r.w.end_hidden(mut b)
+            return
+        }
+        .Title => {
+            if ends || r.drawings > 0 { return }
+            let s = r.tokens.raw(d, name)
+            if r.title == "" { r.title = one_line(d[s.from..s.to]) }
+            return
+        }
+        .Body | .Html => if r.frames.len() > 2 { return },
+        .Void => return,
+        .Sheet => return,
+        _ => {}
+    }
+    r.frames[top].children -= 1
+    let e = Element { tag: Span { from: t.from, to: t.to }, id: r.tokens.attr(d, "id") ?? Span {}, class: r.tokens.attr(d, "class") ?? Span {} }
+    let block = match k {
+        .Block | .Para | .Heading(_) | .List | .Numbered | .Item | .Term | .Table | .Row | .Cell | .HeadCell | .Caption | .Pre | .Body | .Center | .Rule | .Dialog | .Option | .Text => true,
+        _ => false,
+    }
+    r.make_room(k, block, mut b)
+    if r.waiting.len() > 0 && (is_format(k) || k is .Inline || k is .Image) { r.reopen() }
+    // Too deep: next to the last one instead of inside it.
+    if r.frames.len() >= r.depth { r.end(r.frames.len() - 1, mut b) }
+    top = r.frames.len() - 1
+    r.frames[top].children += 1
+    e.number = r.frames[top].children
+    e.before = r.frames[top].last
+    if r.styles.beside && r.styles.work > 16 {
+        r.styles.past.push(e)
+        r.styles.work -= 16
+        r.frames[top].last = r.styles.past.len()
+    }
+    let up = r.look()
+    let sum = Sum { look: Look { flex: false, ..up }, flex: up.flex, painted: r.styles.painted, around: up.size, gone: k is .Secret || k is .Code || r.tokens.attr(d, "hidden") is .Some(_) || r.tokens.attr(d, "popover") is .Some(_) || k is .Dialog && r.tokens.attr(d, "open") is .None }
+    r.set(d, k, mut sum)
+    r.styles.apply(d, r.frames, e, name, r.tokens, mut sum)
+    let look = sum.end()
+    // What comes next to it may be on top of it.
+    if sum.covers_others() || k is .Image && sum.afloat { r.frames[top].look.paper = .None }
+    // No style sheet shows these.
+    if k is .Secret && up.why is .None { look.why = .Some(.Marked) }
+    let f = Frame { kind: k, element: e, look, around: up, block: block || sum.block == .Some(true), waiting: r.waiting.len(), foreign: drawn && (name == "foreignobject" || name == "mtext" || name == "mi" || name == "mo" || name == "mn" || name == "ms") }
+    if f.block { r.w.end_block(k is .Item || is_list(k) || k is .Heading(_) || k is .Pre || k is .Rule, mut b) }
+    match k {
+        .Break => {
+            r.w.line(look, mut b)
+            return
+        }
+        .Rule => return,
+        .Image => {
+            r.image(d, look, mut b)
+            return
+        }
+        .Input => {
+            match std.text.ascii_lower_str(r.tokens.value(d, "type")) {
+                "checkbox" => if r.nearest(is_item) is .Some(_) { r.w.text(if r.tokens.attr(d, "checked") is .Some(_) { "[x] " } else { "[ ] " }, false, look, mut b) },
+                "hidden" | "radio" | "password" | "file" | "range" | "color" => {}
+                "image" => r.image(d, look, mut b),
+                _ => {
+                    let value = r.tokens.value(d, "value")
+                    r.w.gap()
+                    r.w.text(if value.trim() == "" { r.tokens.value(d, "placeholder") } else { value }, false, look, mut b)
+                    r.w.gap()
+                }
+            }
+            return
+        }
+        .Item => if look.hidden() is .None { r.item(d) },
+        .Numbered => { f.count = std.num.min(r.tokens.number(d, "start") ?? 1, 999_999_999).to_u32() }
+        .Table => r.w.start_table(is_layout(r.tokens.value(d, "role"))),
+        .Row => r.w.start_row(),
+        .Cell | .HeadCell => r.w.start_cell(k is .HeadCell, r.tokens.number(d, "colspan") ?? 1, r.tokens.number(d, "rowspan") ?? 1),
+        .Caption => r.w.start_caption(),
+        .Link => {
+            let to = r.tokens.value(d, "href").trim().clone()
+            f.look.link = if to != "" && to.len() <= 2_000 { r.w.start_link(move to) } else { 0 }
+        }
+        .Control => r.w.gap(),
+        .Ruby => r.w.text("(", false, look, mut b),
+        .Text => {
+            if !ends {
+                let s = r.tokens.raw(d, name)
+                r.w.text(d[s.from..s.to], name == "textarea", look, mut b)
+            }
+            r.w.end_block(false, mut b)
+            return
+        }
+        _ => {}
+    }
+    // A newline right after the tag is not part of the text.
+    if k is .Pre && r.tokens.at < d.len {
+        if d[r.tokens.at] == '\r' { r.tokens.at += 1 }
+        if r.tokens.at < d.len && d[r.tokens.at] == '\n' { r.tokens.at += 1 }
+    }
+    if k is .Svg { r.drawings += 1 }
+    r.frames.push(f)
+    if k is .Option || name == "optgroup" {
+        r.w.text(r.tokens.value(d, "label"), false, look, mut b)
+        r.w.gap()
+    }
+    if r.wall == 0 && !ends && (framed || name == "noscript" && !r.tokens.xml) {
+        r.wall = r.frames.len() - 1
+        let wall = r.wall
+        let waiting = r.waiting.len()
+        let html: Vec<u8> = []
+        if framed { html.push_str(r.tokens.value(d, "srcdoc")) }
+        let from = r.tokens.at
+        let to = r.tokens.raw(d, name).to
+        if framed { r.frame(html, mut b) } else {
+            // Browsers that run scripts end it at the first end tag, whatever is open in it.
+            r.tokens.at = from
+            r.run(d[..to], mut b)
+            r.tokens.at = to
+        }
+        r.wall = 0
+        r.end(wall, mut b)
+        r.waiting.truncate(std.num.min(waiting, r.waiting.len()))
+        return
+    }
+    if ends || t.empty && k is .Svg { r.end(r.frames.len() - 1, mut b) }
+}
+
+/// Reads a page in a frame, which has its own style sheets.
+priv fn Reader.frame(mut r: Reader, d: [u8], mut b: docread.model.Builder) {
+    let why = r.look().hidden()
+    let styles = std.mem.replace(mut r.styles, Styles.new(r.styles.work))
+    let tokens = std.mem.replace(mut r.tokens, Tokens { at: 0, attrs: [], xml: false })
+    let frames = std.mem.take(mut r.frames)
+    let waiting = std.mem.take(mut r.waiting)
+    let (drawings, bare) = (r.drawings, r.bare)
+    r.drawings = 0
+    r.start(d, false, why)
+    r.run(d, mut b)
+    r.end(1, mut b)
+    r.w.end_block(true, mut b)
+    styles.work = r.styles.work
+    r.styles = styles
+    r.tokens = tokens
+    r.frames = frames
+    r.waiting = waiting
+    r.drawings = drawings
+    r.bare = bare
+}
+
+/// Ends the drawing around a tag that can't be in one.
+priv fn Reader.leave_drawing(mut r: Reader, k: Kind, name: str, mut b: docread.model.Builder) {
+    let out = match k {
+        .Para | .Heading(_) | .List | .Numbered | .Item | .Term | .Table | .Pre | .Center | .Bold | .Italic | .Break | .Rule | .Body => true,
+        _ => name == "div" || name == "span" || name == "blockquote" || name == "img",
+    }
+    let i = r.frames.len()
+    while out && i > r.wall + 1 {
+        i -= 1
+        if r.frames[i].kind is .Svg {
+            r.end(i, mut b)
+            return
+        }
+        // In these, the page goes on.
+        if r.frames[i].kind is .Secret || r.frames[i].foreign { return }
+    }
+}
+
+priv fn is_layout(role: str) -> bool { role == "presentation" || role == "none" }
+
+/// What the element and its old attributes say about how it looks.
+priv fn Reader.set(mut r: Reader, d: [u8], k: Kind, mut sum: Sum) {
+    match k {
+        .Bold => { sum.look.bold = true }
+        .Italic => { sum.look.italic = true }
+        // Mail programs put `wrap` on plain text.
+        .Pre => { sum.look.pre = if r.tokens.attr(d, "wrap") is .Some(_) { LINES } else { CODE } }
+        .Text | .Input => {
+            if k is .Text { sum.look.pre = LINES }
+            // Boxes to type in have colours of their own.
+            if !r.bare {
+                sum.look.ink = .Some(0)
+                sum.look.paper = .Some(0xFFFFFF)
+            }
+            sum.look.size = 13.0
+        }
+        .Heading { level } => { sum.look.heading = level }
+        .Font | .Table | .Row | .Cell | .HeadCell | .Body | .Section => {
+            if r.tokens.attrs.is_empty() { return }
+            if k is .Font || k is .Body {
+                if r.tokens.attr(d, if k is .Font { "color" } else { "text" }) is .Some(s) {
+                    sum.look.ink = if colour(std.bytes.trim_ascii(d[s.from..s.to]), true) is .Plain { rgb, thin } { .Some(rgb) } else { .None }
+                }
+            }
+            if r.tokens.attr(d, "bgcolor") is .Some(s) {
+                sum.look.paper = if colour(std.bytes.trim_ascii(d[s.from..s.to]), true) is .Plain { rgb, thin } { .Some(rgb) } else { .None }
+            }
+            if r.tokens.attr(d, "background") is .Some(s) { if s.to > s.from { sum.look.paper = .None } }
+        }
+        // Shapes may be behind the letters, and CSS gives them other names.
+        .Svg => {
+            sum.look.ink = .None
+            sum.look.paper = .None
+            sum.look.size = 16.0
+        }
+        // Links have a colour of their own.
+        .Link => if r.tokens.attr(d, "href") is .Some(_) { sum.look.ink = .Some(0x0000EE) },
+        _ => {}
+    }
+}
+
+/// Numbers the item that was just opened.
+priv fn Reader.item(mut r: Reader, d: [u8]) {
+    let level: u64 = 0
+    let list: u64 = 0
+    let i = r.frames.len()
+    while i > 1 && !is_cell(r.frames[i - 1].kind) {
+        i -= 1
+        if is_list(r.frames[i].kind) {
+            if list == 0 { list = i } else { level += 1 }
+        }
+    }
+    let number: u32 = 0
+    if list > 0 && r.frames[list].kind is .Numbered {
+        number = r.frames[list].count
+        if r.tokens.number(d, "value") is .Some(v) { number = std.num.min(v, 999_999_999).to_u32() }
+        r.frames[list].count = number + 1
+    }
+    r.w.item = .Some((std.num.min(level, 20).to_u8(), number))
+}
+
+priv fn Reader.image(mut r: Reader, d: [u8], look: Look, mut b: docread.model.Builder) {
+    let alt = one_line(r.tokens.value(d, "alt"))
+    if alt == "" { return }
+    // Pictures of one pixel count visits.
+    let tiny = (r.tokens.number(d, "width") ?? 9) < 2 || (r.tokens.number(d, "height") ?? 9) < 2
+    let own = look
+    if tiny && own.why is .None { own.why = .Some(.Tiny) }
+    // Words in a picture have no ink.
+    own.ink = .None
+    // The mark of a picture without an address: nobody sees this text while the picture is there.
+    r.w.text("![$alt]", false, own, mut b)
+}
+
+/// Text on one line without references or marks.
+fn one_line(s: [u8]) -> str {
+    let whole: Vec<u8> = []
+    decode(s, false, mut whole)
+    let out: Vec<u8> = []
+    for c in whole {
+        if c > ' ' && c != 127 { out.push(c) } else if out.len() > 0 && out[out.len() - 1] != ' ' { out.push(' ') }
+    }
+    std.text.from_utf8_lossy(std.bytes.trim_ascii_end(out))
+}

@@ -1,0 +1,241 @@
+/// Presentations and drawings: the text of each page in the order of the file, with its title first.
+namespace docread.odf
+
+priv const PAGE: u64 = docread.markup.code("page")
+priv const NOTES: u64 = docread.markup.code("notes")
+/// Texts that pages show at the top and at the bottom.
+priv const HEADER_TEXT: u64 = docread.markup.code("header-decl")
+priv const FOOTER_TEXT: u64 = docread.markup.code("footer-decl")
+
+priv const MASTER: u64 = docread.markup.code("master-page")
+priv const LAYER: u64 = docread.markup.code("layer")
+
+/// A page that others show behind what is on them.
+struct Master {
+    name: str
+    /// Where its tag ends in the part with the styles.
+    at: u64
+    size: Option<(f64, f64)>
+    part: u8
+    paper: i64
+    canvas: docread.pptx.Canvas
+    used: bool
+}
+
+/// Where a shape is on its page.
+@derive(Copy)
+struct Spot {
+    area: docread.pptx.Area
+    /// How much was drawn before its text.
+    below: u64
+    master: Option<u64>
+    /// It has no fill of its own.
+    clear: bool
+}
+
+/// Notes the masters and the hidden layers.
+fn Reader.load_masters(mut r: Reader, d: [u8], part: u8) {
+    let paper = if r.s.tinted { UNKNOWN } else { WHITE }
+    // For pages without one.
+    r.masters.push(Master { name: "", at: d.len, size: .None, part, paper, canvas: docread.pptx.Canvas { drawn: [], left: 0 }, used: false })
+    let at = std.bytes.find(d, 0, d.len, b"master-styles")
+    while r.masters.len() < MAX_MASTERS {
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .Eof || t.kind is .Broken || t.name == BODY { return }
+        if t.name == LAYER && is(d, t, DISPLAY, "none") { r.layers.push(t.value(d, NAME)) }
+        if t.name != MASTER || t.kind is .End { continue }
+        r.masters.push(Master {
+            name: t.value(d, NAME), at, size: r.s.sizes.lookup(t.value(d, docread.markup.code("page-layout-name"))), part, paper: r.paper_of(part, t.value(d, STYLE_NAME), paper),
+            canvas: docread.pptx.Canvas { drawn: [], left: 0 }, used: false,
+        })
+        if t.kind is .Start { docread.markup.skip(d, mut at) }
+    }
+}
+
+priv const MAX_MASTERS: u64 = 1_000
+
+/// The colour of a page with this style, on top of `under`.
+priv fn Reader.paper_of(mut r: Reader, part: u8, style: str, under: i64) -> i64 {
+    let .Some(i) = r.s.find(part, "drawing-page", style) else { return under }
+    let fill = r.s.list[i].fill
+    if fill == UNSET || fill == CLEAR { under } else { fill }
+}
+
+/// Reads what a master draws on its pages, and the text on it that is not only a place for theirs.
+priv fn Reader.use_master(mut r: Reader, d: [u8], m: u64) {
+    if r.masters[m].used { return }
+    r.masters[m].used = true
+    let at = r.masters[m].at
+    let part = r.part
+    r.part = r.masters[m].part
+    let shapes = r.survey(d, mut at, .None)
+    r.masters[m].canvas.drawn = r.canvas.drawn.clone()
+    r.begin(.Running)
+    for from in shapes {
+        let here = from
+        let t = docread.markup.next(d, mut here)
+        if t.raw(d, CLASS).len == 0 && t.name != NOTES { r.shape(d, from, .None) }
+    }
+    r.f.end()
+    r.part = part
+}
+
+/// Notes where the shapes on a page are and what they draw, and returns where those that are in no other start.
+priv fn Reader.survey(mut r: Reader, d: [u8], mut at: u64, master: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    r.spots.clear()
+    r.canvas.drawn.clear()
+    let depth: u64 = 1
+    let area: Option<docread.pptx.Area> = .None
+    loop {
+        let from = at
+        let t = docread.markup.next(d, mut at)
+        match t.kind {
+            .End => {
+                depth -= 1
+                if depth == 0 { return out }
+            }
+            .Start | .Empty => {
+                if depth == 1 { out.push(from) }
+                let tag = r.tags.lookup(t.name) ?? Tag.Other
+                if t.name == NOTES || tag is .Annotation {
+                    if t.kind is .Start { docread.markup.skip(d, mut at) }
+                    continue
+                }
+                if t.kind is .Start { depth += 1 }
+                if tag is .Frame || tag is .Shape {
+                    let fill = if r.s.find(r.part, if t.raw(d, CLASS).len > 0 { "presentation" } else { "graphic" }, t.value(d, STYLE_NAME)) is .Some(i) { r.s.list[i].fill } else { UNSET }
+                    // Programs differ in how they fill a shape that does not say.
+                    let clear = fill == CLEAR || fill == UNSET && tag is .Frame
+                    area = area_of(d, t)
+                    if area is .Some(a) { r.spots.insert(from, Spot { area: a, below: r.canvas.drawn.len() + (if clear { 0 } else { 1 }), master, clear }) }
+                    let plain = tag is .Frame || t.name == docread.markup.code("rect") && t.raw(d, docread.markup.code("corner-radius")).len == 0
+                    if !clear && r.unseen(d, t) is .None { r.draw(area, fill, plain && fill >= 0) }
+                } else if tag is .Image || tag is .Object || tag is .Foreign {
+                    let path = t.value(d, HREF)
+                    r.draw(area, UNKNOWN, path.ends_with(".jpg") || path.ends_with(".jpeg"))
+                } else if t.name == docread.markup.code("enhanced-geometry") && is(d, t, docread.markup.code("type"), "rectangle") {
+                    let n = r.canvas.drawn.len()
+                    if n > 0 && r.canvas.drawn[n - 1].colour is .Some(_) { r.canvas.drawn[n - 1].solid = true }
+                }
+            }
+            .Text | .Cdata => {}
+            _ => return out,
+        }
+    }
+}
+
+priv fn Reader.draw(mut r: Reader, area: Option<docread.pptx.Area>, fill: i64, solid: bool) {
+    // What is turned may be anywhere.
+    let all = docread.pptx.Area { x0: -1.0e9, y0: -1.0e9, x1: 1.0e9, y1: 1.0e9 }
+    r.canvas.drawn.push(docread.pptx.Paint { area: area ?? all, colour: if fill >= 0 && area is .Some(_) { .Some(fill.to_u32()) } else { .None }, solid: solid && area is .Some(_) })
+}
+
+/// Why a shape is not shown, as far as its tag says.
+fn Reader.unseen(r: Reader, d: [u8], t: docread.markup.Token) -> Option<docread.model.Why> {
+    if is(d, t, DISPLAY, "none") || r.layers.len() > 0 && r.layers.contains(t.value(d, LAYER)) { .Some(.Marked) } else { .None }
+}
+
+/// The place of a shape on the page, if it is not turned.
+priv fn area_of(d: [u8], t: docread.markup.Token) -> Option<docread.pptx.Area> {
+    let (x, y) = (t.value(d, docread.markup.code("x")), t.value(d, docread.markup.code("y")))
+    let move_by = t.value(d, docread.markup.code("transform"))
+    if move_by.starts_with("translate") && move_by.contains(")") {
+        let words = move_by[std.bytes.find_byte(std.bytes.of_str(move_by), 0, move_by.len(), '(') + 1..move_by.len() - 1].trim().split(" ")
+        x = words[0].trim().clone()
+        y = words[words.len() - 1].trim().clone()
+    } else if move_by != "" { return .None }
+    let .Some(x0) = points(x) else { return .None }
+    let .Some(y0) = points(y) else { return .None }
+    let .Some(w) = points(t.value(d, WIDTH)) else { return .None }
+    let .Some(h) = points(t.value(d, HEIGHT)) else { return .None }
+    .Some(docread.pptx.Area { x0, y0, x1: x0 + w, y1: y0 + h })
+}
+
+/// Takes in what the page around a shape says about the text in it.
+fn Reader.judge(mut r: Reader, s: Spot) {
+    let .Some(m) = s.master else { return }
+    if r.now.gone is .None && !docread.pptx.is_empty(s.area) {
+        if r.masters[m].size is .Some(size) { if size.0 > 0.0 && size.1 > 0.0 && !docread.pptx.touch(s.area, docread.pptx.Area { x0: 0.0, y0: 0.0, x1: size.0, y1: size.1 }) { r.now.gone = .Some(.OffPage) } }
+        if r.now.gone is .None && !r.moving && r.canvas.covers(s.area, s.below) { r.now.gone = .Some(.Covered) }
+    }
+    if !s.clear { return }
+    let page: Option<u32> = if r.paper >= 0 { .Some(r.paper.to_u32()) } else { .None }
+    r.masters[m].canvas.left = r.canvas.left
+    let under = r.masters[m].canvas.behind(s.area, r.masters[m].canvas.drawn.len(), page)
+    r.canvas.left = r.masters[m].canvas.left
+    if r.canvas.behind(s.area, s.below, under) is .Some(p) { r.now.paper = p.to_i64() }
+}
+
+/// Reads every page up to the end of the body.
+fn Reader.slides(mut r: Reader, d: [u8], mut at: u64, styles: [u8]) {
+    while !r.f.full {
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .Eof || t.kind is .End { return }
+        if t.kind is .Broken {
+            r.damaged = true
+            return
+        }
+        if t.name != PAGE {
+            if t.kind is .Start && (t.name == HEADER_TEXT || t.name == FOOTER_TEXT) {
+                r.begin(.Running)
+                r.f.text(std.bytes.of_str(text_of(d, mut at)), docread.flow.Look {})
+                r.f.end()
+            } else if t.kind is .Start { docread.markup.skip(d, mut at) }
+            continue
+        }
+        r.f.part += 1
+        let gone: Option<docread.model.Why> = .None
+        let style = t.value(d, STYLE_NAME)
+        if r.s.find(r.part, "drawing-page", style) is .Some(i) { if r.s.list[i].hidden { gone = .Some(.Marked) } }
+        let name_of_master = t.value(d, docread.markup.code("master-page-name"))
+        let m: u64 = 0
+        for i in 0..r.masters.len() { if r.masters[i].name == name_of_master { m = i } }
+        r.use_master(styles, m)
+        r.paper = r.paper_of(r.part, style, r.masters[m].paper)
+        let from = at
+        if t.kind is .Start { let _ = r.survey(d, mut from, .Some(m)) }
+        let name = if t.kind is .Start { r.slide(d, mut at, gone) } else { "" }
+        r.f.flush()
+        r.f.b.parts.push(docread.model.Part { name, width: 0.0, height: 0.0 })
+    }
+}
+
+/// Reads the shapes of a page, whose start tag was just read, and returns its title.
+priv fn Reader.slide(mut r: Reader, d: [u8], mut at: u64, gone: Option<docread.model.Why>) -> str {
+    let begin = at
+    // Where its shapes start, and where the title and the notes do.
+    let shapes: Vec<u64> = []
+    let first: Option<u64> = .None
+    let notes: Option<u64> = .None
+    loop {
+        let from = at
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .Eof || t.kind is .End || t.kind is .Broken { break }
+        if t.kind is .Text || t.kind is .Cdata { continue }
+        if t.name == NOTES { notes = .Some(from) } else if first is .None && is(d, t, CLASS, "title") { first = .Some(from) } else { shapes.push(from) }
+        if t.kind is .Start { docread.markup.skip(d, mut at) }
+    }
+    // Shapes that come, go or move while the page is shown.
+    r.moving = std.bytes.find(d, begin, at, b"targetElement") < at || std.bytes.find(d, begin, at, b"show-shape") < at
+    let name = ""
+    if first is .Some(from) {
+        r.title = gone is .None
+        r.shape(d, from, gone)
+        r.title = false
+        name = r.f.last().trim().clone()
+    }
+    for from in shapes { r.shape(d, from, gone) }
+    if notes is .Some(from) {
+        r.notes = true
+        r.shape(d, from, gone)
+        r.notes = false
+    }
+    name
+}
+
+fn Reader.shape(mut r: Reader, d: [u8], from: u64, gone: Option<docread.model.Why>) {
+    let at = from
+    r.now = Context { gone }
+    r.walk(d, mut at, false)
+}

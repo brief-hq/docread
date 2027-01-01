@@ -1,0 +1,151 @@
+/// OpenDocument files as Markdown: text (`.odt`), spreadsheets (`.ods`), presentations (`.odp`) and drawings (`.odg`), their templates,
+/// and the same in one XML file (`.fodt` and so on).
+///
+/// Formulas in cells are never worked out, only their stored results shown. Linked files and addresses are not opened.
+namespace docread.odf
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Text
+    Sheets
+    Slides
+    Drawing
+}
+
+priv const TEXT_BODY: u64 = docread.markup.code("text")
+priv const SHEET_BODY: u64 = docread.markup.code("spreadsheet")
+priv const SLIDE_BODY: u64 = docread.markup.code("presentation")
+priv const DRAWING_BODY: u64 = docread.markup.code("drawing")
+
+/// Formulas and charts, which have parts of their own.
+const MAX_OBJECTS: u64 = 1_000
+
+/// Whether this is an OpenDocument file all in one XML part.
+pub fn is_flat(data: [u8]) -> bool {
+    let d: [u8] = if data.starts_with(b"\xEF\xBB\xBF") { data[3..] } else { data }
+    if d.len == 0 || d[0] > ' ' && d[0] != '<' { return false }
+    let at: u64 = 0
+    let head = d[..std.num.min(d.len, 65_536)]
+    let t = docread.markup.next(head, mut at)
+    while t.kind is .Text { t = docread.markup.next(head, mut at) }
+    t.kind is .Start && t.name == docread.markup.code("document") && t.prefix == docread.markup.code("office")
+}
+
+/// Whether a package says that it is an OpenDocument file, in its first part or, if it was zipped again without that, in its manifest.
+pub fn is_package(mut p: docread.opc.Package) -> bool {
+    let name = p.part("mimetype") catch { _ => .None }
+    if name is .Some(n) { return is_own(n) }
+    let list = p.part("META-INF/manifest.xml") catch { _ => .None }
+    let .Some(d) = list else { return false }
+    let at: u64 = 0
+    loop {
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .Eof || t.kind is .Broken { return false }
+        if t.name == docread.markup.code("file-entry") && t.value(d, docread.markup.code("full-path")) == "/" {
+            return is_own(std.bytes.of_str(t.value(d, docread.markup.code("media-type"))))
+        }
+    }
+}
+
+priv fn is_own(name: [u8]) -> bool {
+    let own = std.bytes.trim_ascii(name)
+    own.starts_with(b"application/vnd.oasis.opendocument.") || own.starts_with(b"application/vnd.sun.xml.")
+}
+
+pub fn read(data: [u8], limits: docread.opc.Limits) -> (Kind, docread.opc.Reading) fails { docread.opc.Error } {
+    if is_flat(data) {
+        let d = docread.opc.to_utf8(data.to_vec())?
+        let s = Styles.new()
+        // A flat file has its styles only once.
+        s.load(d, TEXT_PART)
+        return read_body(d, d, Reader.new(limits.text_bytes, move s), true)?
+    }
+    let p = docread.opc.Package.open(data, limits)?
+    if p.part("META-INF/manifest.xml")? is .Some(m) { if is_locked(m) { fail .Encrypted } }
+    let .Some(content) = p.part("content.xml")? else { fail if p.part("encrypted-package")? is .Some(_) { .Encrypted } else { .WrongFormat } }
+    let damaged = false
+    let look = p.part("styles.xml") catch { _ => {
+        damaged = true
+        .None
+    } }
+    let styles: Vec<u8> = look ?? []
+    let s = Styles.new()
+    s.load(styles, HEADER_PART)
+    s.load(content, TEXT_PART)
+    let r = Reader.new(limits.text_bytes, move s)
+    for i in 0..p.file.entries.len() {
+        let path = p.file.entries[i].path.clone()
+        if !path.ends_with("/content.xml") || r.objects.len() >= MAX_OBJECTS { continue }
+        let part = p.part(path) catch { _ => {
+            damaged = true
+            .None
+        } }
+        if part is .Some(x) { r.objects.insert(path[..path.len() - 12].clone(), x) }
+    }
+    r.damaged = damaged || p.is_damaged()
+    read_body(content, styles, move r, false)?
+}
+
+/// Whether the manifest lists the text as encrypted.
+priv fn is_locked(d: [u8]) -> bool {
+    let at: u64 = 0
+    let path = ""
+    loop {
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .Eof || t.kind is .Broken { return false }
+        if t.name == docread.markup.code("file-entry") && !(t.kind is .End) { path = t.value(d, docread.markup.code("full-path")) }
+        if t.name == docread.markup.code("encryption-data") && (path == "content.xml" || path == "encrypted-package") { return true }
+    }
+}
+
+/// Reads the text in `d`. `styles` holds the page headers.
+priv fn read_body(d: [u8], styles: [u8], move r: Reader, flat: bool) -> (Kind, docread.opc.Reading) fails { docread.opc.Error } {
+    let at: u64 = 0
+    let t = docread.markup.next(d, mut at)
+    while t.name != BODY || !(t.kind is .Start) {
+        if t.kind is .Broken { fail .BadXml }
+        if t.kind is .Eof { fail .WrongFormat }
+        t = docread.markup.next(d, mut at)
+    }
+    while t.kind is .Text || t.name == BODY { t = docread.markup.next(d, mut at) }
+    r.hides = std.bytes.find(d, at, d.len, HIDDEN_PARAGRAPH) < d.len
+    let kind: Kind = if t.name == TEXT_BODY { .Text } else if t.name == SHEET_BODY { .Sheets } else if t.name == SLIDE_BODY { .Slides } else if t.name == DRAWING_BODY { .Drawing } else { fail .WrongFormat }
+    if t.kind is .Start {
+        match kind {
+            .Text => {
+                r.now.paper = if r.s.tinted { UNKNOWN } else { WHITE }
+                r.walk(d, mut at, true)
+            }
+            .Sheets => r.sheets(d, mut at),
+            _ => {
+                r.load_masters(styles, if flat { TEXT_PART } else { HEADER_PART })
+                r.slides(d, mut at, styles)
+            }
+        }
+    }
+    if kind is .Text || kind is .Sheets {
+        if !flat { r.part = HEADER_PART }
+        r.headers(styles)
+    }
+    let warnings: Vec<docread.opc.Warning> = []
+    if r.f.full || r.canvas.left == 0 { docread.opc.warn(mut warnings, .Truncated) }
+    if r.damaged { docread.opc.warn(mut warnings, .DamagedPart) }
+    if r.left_out { docread.opc.warn(mut warnings, .LeftOut) }
+    (kind, docread.opc.Reading { document: r.f.finish(), warnings })
+}
+
+/// Reads the page headers and footers of all page styles.
+priv fn Reader.headers(mut r: Reader, d: [u8]) {
+    let at: u64 = 0
+    while !r.f.full {
+        let from = at
+        let t = docread.markup.next(d, mut at)
+        if t.kind is .Eof || t.kind is .Broken || t.name == BODY { return }
+        if t.name == docread.markup.code("master-page") && t.kind is .Start {
+            r.frames.clear()
+            r.now = Context {}
+            r.walk(d, mut from, false)
+            at = from
+        }
+    }
+}

@@ -1,0 +1,156 @@
+/// Fonts that number their glyphs and say nothing about them. Most keep the order their maker always uses, and the widths
+/// of the letters show which one it is.
+namespace docread.pdf
+
+/// Glyphs 98 to 704 of Arial, Times New Roman, Courier New and others that Microsoft ships. `#` is one that differs.
+priv const CORE_ORDER: str = "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü\u{2020}°¢£§\u{2022}¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏#∫ªºΩæø¿¡¬√ƒ≈∆«»\u{2026}ÀÃÕŒœ\u{2013}\u{2014}\u{201c}\u{201d}\u{2018}\u{2019}÷◊ÿŸ∕€\u{2039}\u{203a}##\u{2021}·\u{201a}\u{201e}\u{2030}ÂÊÁËÈÍÎÏÌÓÔÒÚÛÙıˆ˜ˉ˘˙˚¸˝˛ˇŁłŠšŽž¦ÐðÝýÞþ−×¹²³½¼¾₣ĞğİŞşĆćČčđ¯·ĂăĄąĎďĐĘęĚěĹĺĽľĿŀŃńŇňŐőŔŕŘřŚśŢţŤťŮůŰűŹźŻżΓΘΦαδεστφ\u{2017}\u{203c}ⁿ₧←↑→↓↔↕↨∟∩≡⌂⌐⌠⌡─│┌┐└┘├┤┬┴┼═║╒╓╔╕╖╗╘╙╚╛╜╝╞╟╠╡╢╣╤╥╦╧╨╩╪╫╬▀▄█▌▐░▒▓■▬▲►▼◄○◘◙☺☻☼♀♂♠♣♥♦♪♫Ĳĳŉ\u{2032}\u{2033}℅ℓ□▪▫●◦ĀāĈĉĊċĒēĔĕĖėĜĝĠġĢģĤĥĦħĨĩĪīĬĭĮįĴĵĶķĸĻļŅņŊŋŌōŎŏŖŗŜŝŦŧŨũŪūŬŭŲųŴŵŶŷſǺǻǼǽǾǿ·ẀẁẂẃẄẅỲỳ\u{201b}\u{203e}₤℮⅛⅜⅝⅞##΄΅ΆΈΉΊΌΎΏΐΑΒΔΕΖΗΙΚΛΜΝΞΟΠΡΣΤΥΧΨΩΪΫάέήίΰβγζηθικλμνξορςυχψωϊϋόύώЁЂЃЄЅІЇЈЉЊЋЌЎЏАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюяёђѓєѕіїјљњћќўџҐґ\u{2015}№π\u{5b0}\u{5b1}\u{5b2}\u{5b3}\u{5b4}\u{5b5}\u{5b6}\u{5b7}\u{5b8}\u{5b9}\u{5bb}\u{5bc}\u{5bd}\u{5be}\u{5bf}\u{5c0}\u{5c1}\u{5c2}\u{5c3}\u{5d0}\u{5d1}\u{5d2}\u{5d3}\u{5d4}\u{5d5}\u{5d6}\u{5d7}\u{5d8}\u{5d9}\u{5da}\u{5db}\u{5dc}\u{5dd}\u{5de}\u{5df}\u{5e0}\u{5e1}\u{5e2}\u{5e3}\u{5e4}\u{5e5}\u{5e6}\u{5e7}\u{5e8}\u{5e9}\u{5ea}\u{5f0}\u{5f1}\u{5f2}\u{5f3}\u{5f4}₪"
+/// The glyphs of Calibri as runs of three numbers, coded as in `Collection`: how many to skip, how many follow, and the first
+/// one's character.
+priv const CALIBRI_ORDER: str = "\u{24}\u{24}C%\u{24}d#&ã\u{24}\u{24}ç%%e\u{24}\u{24}g\u{24}%e%\u{24}į#%i#\u{24}g#\u{24}l%\u{24}h#%ë\u{24}\u{24}Ľ#%p\u{24}\u{24}r\u{24}%i&\u{24}s#\u{24}k\u{24}\u{24}u#\u{24}l#%ï'%y\u{24}\u{24}|#\u{24}m\u{24}\u{24}n\u{24}\u{24}o(%p\u{24}\u{24}\u{87}\u{24}\u{24}\u{88}\u{24}\u{24}r#\u{24}õ\u{24}%\u{89}#\u{24}ù#\u{24}\u{8c}(\u{24}s#\u{24}\u{8e}#%t#\u{24}\u{91}#\u{24}Ż#\u{24}\u{92}#\u{24}v%\u{24}ƃ%\u{24}w\u{24}%\u{94}#\u{24}x#\u{24}\u{8c}#%\u{97}\u{24}\u{24}ÿ#%\u{91}#&\u{99}#%y\u{24}\u{24}\u{9d}%%{\u{24}\u{24}Ā%\u{24}}\u{24}\u{24}Ơ.\u{24}O\u{24}\u{24}]#\u{24}Q-\u{24}R&\u{24}P(%K:\u{24}F%-SZ\u{24}\u{84}#(ă\u{24}\u{24}Ħ%\u{24}Ĩ%%\u{85}#\u{24}Ī\u{24}\u{24}İ\u{24}\u{24}Ċ'\u{24}\u{87}&\u{24}\u{88}#&ċ#\u{24}ľ'\u{24}ļ#\u{24}\u{89}J\u{24}\u{8a},\u{24}\u{8b}%\u{24}\u{8c}#&ď+\u{24}\u{8d}%\u{24}\u{8e}%\u{24}\u{8f}\u{24}\u{24}š\u{24}\u{24}ť\u{24}%\u{90})\u{24}\u{92}#(ĕ(\u{24}Ŷ#\u{24}\u{93}\u{24}%\u{94}\u{24}\u{24}ż\u{24}\u{24}\u{96}#\u{24}ž\u{24}\u{24}Ƅ\u{24}\u{24}ȼ'\u{24}\u{97}\u{24}\u{24}Ⱦ;\u{24}\u{98}\u{24}%ĝ\u{24}\u{24}ğ(%\u{99}'%\u{9b}\u{24}\u{24}Ġ%\u{24}\u{9d}\u{24}\u{24}ơ#\u{24}ƟÅ\u{24}ϔH\u{24}ϬG\u{24}с\u{24}\u{24}т\u{24}\u{24}фm\u{24}ѓ,\u{24}ј'%ћ'\u{24}ѝ&%џ\u{24}\u{24}ѡ\u{24}\u{24}Ѣ9\u{24}Ѳ+\u{24}D%\u{24}b*\u{24}O#\u{24}^#\u{24}]#\u{24}Q#\u{24}\u{2049}#%\u{203b}%%\u{203f}+\u{24}Î#\u{24}Þ%\u{24}R\u{24}\u{24}P&\u{24}P\u{24}\u{24}\u{2036}\u{24}\u{24}\u{2037}'\u{24}\u{2045}%%K#\u{24}~#\u{24}\u{80}/\u{24}M%\u{24}Ê&\u{24}¡#\u{24}J'\u{24}c-\u{24}\u{20cf}\u{24}\u{24}G&\u{24}Æb-S\u{24}\u{24}Ü.%₠W\u{24}H&\u{24}N#\u{24}P%\u{24}`&\u{24}a%\u{24}⊈1\u{24}↵"
+
+/// Glyphs of Calibri that join letters for which Unicode has no single character.
+const CALIBRI_LIGATURES: [(u64, str); 5] = [(332, "ft"), (414, "tf"), (415, "ti"), (425, "tt"), (427, "tti")]
+
+/// The first of five numbers that stand for these in an order of glyphs.
+const LIGATURE: u32 = 0x110000
+
+/// What `Font.map` would hold for each glyph, or nothing if there is no telling. `gids` leads from CIDs to glyphs.
+fn guess_order(name: str, embedded: bool, gids: [u8], font: Font) -> Vec<u32> {
+    let key = plain_name(name)
+    let calibri = key.starts_with("calibri")
+    let core = starts_any(key, ["arial", "timesnewroman", "couriernew", "verdana", "tahoma", "georgia"]) && !key.contains("unicode") && !key.contains("rounded") && !key.contains("black") && !key.contains("narrow")
+    let shift = shift_of(font, gids)
+    if shift is .None && (core || !embedded && starts_any(key, ["arial", "centurygothic", "comicsans", "impact", "trebuchet", "lucida", "garamond", "bookman", "cambria", "palatino", "segoe"])) { shift = .Some(29) }
+    let order: Vec<u32> = Vec.filled(705, 0)
+    if calibri {
+        fill_runs(CALIBRI_ORDER, mut order)
+        for i in 0..CALIBRI_LIGATURES.len() { order[CALIBRI_LIGATURES[i].0] = LIGATURE + i.to_u32() }
+    } else if shift is .Some(by) {
+        for g in 1..127 - by { order[g] = (g + by).to_u32() }
+        if by == 29 && core {
+            let g: u64 = 98
+            for c in CORE_ORDER.chars() {
+                order[g] = if c == '#' { 0 } else { c }
+                g += 1
+            }
+        }
+        // Fonts made from Type 1 fonts keep the order that Adobe lists first.
+        if by == 31 && embedded && !core { for g in 1..229 { order[g] = STANDARD_CHARS[g].to_u32() } }
+    } else {
+        return []
+    }
+    // What the file does say has to agree.
+    let same: u64 = 0
+    let other: u64 = 0
+    for c in 0..std.num.min(font.map.len(), if gids.is_empty() { order.len() } else { gids.len() / 2 }) {
+        let g = if gids.is_empty() { c } else { be(gids, c * 2, 2) ?? 0 }
+        if g >= order.len() || order[g] == 0 || font.map[c] == 0 || font.map[c] >= GUESS { continue }
+        if font.map[c] == order[g] { same += 1 } else { other += 1 }
+    }
+    let sure = !embedded || shift_of(font, gids) is .Some(_) && !calibri || same >= 5
+    if sure && other * 4 <= same { order } else { [] }
+}
+
+/// A font's name in small letters, without the mark of a subset, spaces and signs.
+priv fn plain_name(name: str) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(ascii_lower(name)) { if c == '+' { out.clear() } else if is_letter(c) { out.push(c) } }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn starts_any(s: str, list: [str]) -> bool {
+    for x in list { if s.starts_with(x) { return true } }
+    false
+}
+
+/// How far the glyph numbers of the Latin letters are from their ASCII codes, if the widths leave no doubt.
+priv fn shift_of(font: Font, gids: [u8]) -> Option<u64> {
+    let wide: [f64; 128] = [0.0; 128]
+    let known: u64 = 0
+    for cid in 0..std.num.min(font.widths.len(), if gids.is_empty() { 128 } else { gids.len() / 2 }) {
+        let g = if gids.is_empty() { cid } else { be(gids, cid * 2, 2) ?? 0 }
+        if g > 0 && g < 128 && font.widths[cid] != font.default_width {
+            wide[g] = font.widths[cid]
+            known += 1
+        }
+    }
+    if known < 10 { return .None }
+    let best: f64 = 0.0
+    let next: f64 = 0.0
+    let by: u64 = 0
+    for shift in 26..34 {
+        let fit: f64 = 0.0
+        for table in [HELVETICA, TIMES, HELVETICA_BOLD, TIMES_BOLD] { fit = std.f64.max(fit, likeness(wide, shift, table)) }
+        if fit > best {
+            next = best
+            best = fit
+            by = shift
+        } else if fit > next {
+            next = fit
+        }
+    }
+    if best >= 0.85 && best - next >= 0.2 { .Some(by) } else { .None }
+}
+
+/// The correlation of the widths of glyphs with those of the letters they would be, or 0 when there are too few.
+priv fn likeness(wide: [f64; 128], shift: u64, table: [u16; 95]) -> f64 {
+    let n: f64 = 0.0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let xx: f64 = 0.0
+    let yy: f64 = 0.0
+    let xy: f64 = 0.0
+    for g in 33 - shift..127 - shift {
+        if wide[g] <= 0.0 { continue }
+        let a = wide[g] / 1000.0
+        let b = table[g + shift - 32].to_f64() / 1000.0
+        n += 1.0
+        x += a
+        y += b
+        xx += a * a
+        yy += b * b
+        xy += a * b
+    }
+    let spread = (n * xx - x * x) * (n * yy - y * y)
+    if n < 10.0 || !(spread > 1.0e-9) { 0.0 } else { (n * xy - x * y) / spread.sqrt() }
+}
+
+/// Sets the characters of glyphs from a table of runs.
+priv fn fill_runs(runs: str, mut order: Vec<u32>) {
+    let at: u64 = 0
+    let parts: [u32; 3] = [0, 0, 0]
+    let k: u64 = 0
+    for c in runs.chars() {
+        parts[k] = coded(c)
+        k += 1
+        if k < 3 { continue }
+        k = 0
+        at += parts[0].to_u64()
+        for i in 0..parts[1] {
+            put_at(mut order, at, parts[2] + i, 0)
+            at += 1
+        }
+    }
+}
+
+fn is_ms_font(name: str) -> bool { starts_any(plain_name(name), ["msmincho", "mspmincho", "msgothic", "mspgothic", "msuigothic"]) }
+
+/// What each glyph of MS Mincho stands for. MS Gothic has the same order. Its Chinese characters go by code point.
+fn ms_order(tables: Cjk) -> Vec<u32> {
+    let order: Vec<u32> = []
+    fill_runs(tables.ms_runs, mut order)
+    let has: Vec<bool> = Vec.filled(0x5200, false)
+    for u in collection(tables.japan1.texts) { if u >= 0x4E00 && u < 0xA000 { has[u - 0x4E00] = true } }
+    let u: u64 = 0
+    for c in tables.ms_lacks.chars() {
+        u += coded(c).to_u64()
+        has[u] = false
+    }
+    let g: u64 = 2893
+    for i in 0..has.len() {
+        if !has[i] { continue }
+        order[g] = (0x4E00 + i).to_u32()
+        g += 1
+    }
+    order
+}

@@ -1,0 +1,53 @@
+namespace docread.markup
+
+/// The tokens of `s`, one letter each, with names, attributes and text.
+priv fn seen(s: str) -> str {
+    let d: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let t = next(d, mut at)
+        match t.kind {
+            .Start | .Empty | .End => {
+                out.push_str(match t.kind { .Start => "(", .Empty => "o", _ => ")" })
+                if t.name == code("name") { out.push_str("name") }
+                if t.name == code("a-longer-name") { out.push_str("long") }
+                if t.prefix == code("p") { out.push_str(":p") }
+                if t.has_x { out.push_byte('x') }
+                let k = t.rest
+                while t.next_attr(d, mut k) is .Some(a) { out.push_str(" ${xml.decode(d[a.from..a.to])}") }
+            }
+            .Text | .Cdata => {
+                out.push_byte('"')
+                t.text(d, mut out)
+                out.push_byte('"')
+            }
+            .Eof => break,
+            .Broken => {
+                out.push_byte('!')
+                break
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+test "tags, attributes and text" {
+    assert seen("<?xml version=\"1.0\"?><p:name a=\"1\" b = '2&lt;'>x &amp; y<a-longer-name/><!-- <no> --></p:name >") == "(name:p 1 2<\"x & y\"olong)name:p"
+    assert seen("<name xmlns:w=\"u\"/><name ax=\"1\" long=\"0123456789 y 0123456789\"/><![CDATA[a<b&amp;]]>") == "onamex uoname 1 0123456789 y 0123456789\"a<b&amp;\""
+}
+
+test "a quoted value may hold the end of a tag" {
+    assert seen("<name a=\"012345678901>23456\" b='>\"'>t") == "(name 012345678901>23456 >\"\"t\""
+    assert seen("<name a=\"0123456789012345>\" bbbbbbbbbbbbbbbbbbbb=\">\"/>.") == "oname 0123456789012345> >\".\""
+}
+
+test "declared entities are never used" {
+    assert seen("<!DOCTYPE a [<!ENTITY b \"long\"><!ENTITY c SYSTEM \"file:///etc/passwd\">]><name>&b;&c;</name>") == "(name\"&b;&c;\")name"
+}
+
+test "data that stops anywhere ends the scan" {
+    let whole = "<!--c--><p:name a=\"1\"><![CDATA[x]]></p:name>"
+    for n in 0..whole.len() { let _ = seen(whole[..n].clone()) }
+    assert seen("<name a=\"") == "!" && seen("<") == "!" && seen("<name><!-- ") == "(name!"
+}

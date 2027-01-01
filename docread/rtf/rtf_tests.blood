@@ -1,0 +1,107 @@
+namespace docread.rtf
+
+priv fn open(body: str) -> docread.opc.Reading fails { docread.opc.Error } {
+    read(std.bytes.of_str("{\\rtf1\\ansi\\ansicpg1252 $body}"), Limits {}, .None)?
+}
+
+priv fn markdown(body: str) -> str fails { docread.opc.Error } { open(body)?.document.text.trim().clone() }
+
+priv fn place(text: str, what: str) -> u64 { std.bytes.find(std.bytes.of_str(text), 0, text.len(), what) }
+
+/// The reasons and texts of what is hidden.
+priv fn secrets(body: str) -> str fails { docread.opc.Error } {
+    let out = ""
+    for h in open(body)?.document.hidden { out.push("${h.text};") }
+    out
+}
+
+test "text comes in the character set of its font, and as Unicode with the right number of stand-ins passed over" {
+    let fonts = "{\\fonttbl{\\f0 Arial;}{\\f1\\fcharset204 Arial;}{\\f2\\fcharset2 Symbol;}{\\f3 Arial CE;}}"
+    assert markdown("$fonts\\f0 \\'e9\\f1 \\'e9\\f2 a\\f3 \\'e8")? == "éйαč"
+    assert markdown("\\u233?\\uc2\\u8364\\'80\\'80\\uc0\\u233 x{\\uc1\\u-10179?\\u-8704?}\\u55357 y")? == "é€éx😀y"
+    assert markdown("\\uc1\\u233\\emdash x\\u233 ?y")? == "éxéy"
+}
+
+test "headings come from outline levels and from styles by name, also through the style they are based on" {
+    let styles = "{\\stylesheet{\\s1 heading 2;}{\\s2\\sbasedon1 Mine;}{\\s3\\sbasedon3 Loop;}}"
+    assert markdown("$styles\\pard\\s2 a\\par\\pard\\outlinelevel0 b\\par\\pard\\s3 c\\par")? == "## a\n\n# b\n\nc"
+}
+
+test "bold, italic, struck out text and links are marked, and the instruction of a field is not text" {
+    assert markdown("a {\\strike b}\\striked1  c\\striked0  d")? == "a ~~b c~~ d"
+    assert markdown("a {\\b b {\\i c}} {\\field{\\*\\fldinst HYPERLINK \"http://a.b/\"}{\\fldrslt d}}{\\field{\\*\\fldinst PAGE}{\\fldrslt 7}}")? == "a **b *c*** [d](http://a.b/)7"
+}
+
+test "only addresses of the web become links, and text can't become one" {
+    assert markdown("{\\field{\\*\\fldinst HYPERLINK \"javascript:x\"}{\\fldrslt d}}{\\field{\\*\\fldinst HYPERLINK \"\\\\\\\\\\\\\\\\host\\\\\\\\x\"}{\\fldrslt e}}")? == "de"
+    let d = open("[a](http://b.c) <img src=x>\\par # no heading")?.document
+    assert d.text == "[a]\\(http://b.c) \\<img src=x>\n\n\\# no heading\n"
+    assert d.plain() == "[a](http://b.c) <img src=x>\n# no heading"
+}
+
+test "lists take their label from the file, or count by their own rules" {
+    let list = "{\\*\\listtable{\\list{\\listlevel\\levelnfc0\\levelstartat3{\\leveltext\\'02\\'00.;}}{\\listlevel\\levelnfc4{\\leveltext\\'03\\'00\\'01);}}\\listid7}}{\\*\\listoverridetable{\\listoverride\\listid7\\ls1}}"
+    assert markdown("$list\\pard\\ls1 a\\par\\ilvl1 b\\par\\ilvl0 c\\par{\\listtext\\'b7\\tab}\\pard d\\par")? == "3. a\n   - 3a) b\n4. c\n- d"
+    assert markdown("\\pard{\\*\\pn\\pnlvlbody\\pndec\\pnstart5}a\\par b\\par\\pard c\\par")? == "5. a\n6. b\n\nc"
+}
+
+test "tables keep their columns where rows are divided differently, and inner tables become text" {
+    let row = "\\trowd\\cellx100\\cellx200\\pard\\intbl a\\cell b\\cell\\row"
+    assert markdown("$row\\trowd\\cellx200\\pard\\intbl c\\cell\\row\\pard d\\par")? == "| a | b |\n| --- | --- |\n| c | |\n\nd"
+    let inner = "\\pard\\intbl\\itap2 x\\nestcell y\\nestcell{\\*\\nesttableprops\\trowd\\cellx50\\cellx90\\nestrow}"
+    let t = markdown("\\trowd\\cellx100\\cellx200 $inner\\pard\\intbl z\\cell b\\cell\\row")?
+    assert t.contains("x") && t.contains("y") && place(t, "x") < place(t, "z") && place(t, "z") < place(t, "b")
+}
+
+test "notes and comments are cited where they stand, and page headers are kept apart" {
+    let r = open("{\\header top}a{\\footnote b}{\\footnote\\ftnalt e}{\\*\\atnauthor Ann}{\\*\\annotation c} d\\par")?
+    assert r.document.text.trim() == "a[^1][^e1][^c1] d\n\n[^1]: b\n\n[^e1]: e\n\n[^c1]: Ann: c" && r.document.running[0].text == "top"
+}
+
+test "what nobody can see is hidden: marked text, deletions, and ink in the colour of the paper" {
+    let colours = "{\\colortbl;\\red255\\green255\\blue255;\\red0\\green0\\blue0;}"
+    assert secrets("$colours a{\\v b}a{\\deleted c}{\\cf1 d}{\\cf1\\highlight2 e}{\\fs2 f}")? == "b;c;d;f;"
+    assert markdown("$colours a{\\v b}{\\deleted c}{\\cf1 d}{\\cf1\\highlight2 e}")? == "ae"
+}
+
+test "pictures and objects are passed over by their length, whatever that claims" {
+    let r = open("a{\\pict\\bin4 }}{{}b{\\object{\\*\\objdata 0105{\\bin2 }}}}{\\result c}}")?
+    assert r.document.text == "abc\n" && r.warnings == [docread.opc.Warning.LeftOut]
+    assert markdown("a\\bin3 }}}b{\\*\\unknown {c}d}")? == "ab"
+    for n in ["-5", "99999999999999999999", "2147483647"] { assert markdown("a{\\pict\\bin$n }")? == "a" }
+}
+
+test "a template, a linked file and a field that fetches one are not followed but reported" {
+    for x in ["{\\*\\template http://a.b/c.dot}", "{\\field{\\*\\fldinst INCLUDETEXT \"http://a.b/\"}{\\fldrslt }}", "{\\field{\\*\\fldinst DDEAUTO cmd x}{\\fldrslt }}"] {
+        let r = open("a$x")?
+        assert r.document.text == "a\n" && r.warnings == [docread.opc.Warning.LeftOut]
+    }
+}
+
+test "groups, tables and notes nested without end, and numbers out of range, lose no text before them and do not trap" {
+    for x in ["{", "{\\footnote ", "{\\shptxt ", "\\pard\\itap60000 x\\cell", "{\\field{\\*\\fldinst GOTOBUTTON a ", "\\trowd\\cellx-2147483648\\cellx2147483647\\intbl x\\cell\\row", "\\ilvl99\\ls-1\\li99999999999999999999 x\\par", "\\uc99999 \\u-99999999 "] {
+        let body = "before\\par "
+        for _ in 0..3_000 { body.push(x) }
+        assert markdown(body)?.starts_with("before")
+    }
+}
+
+test "a file that stops in the middle is read up to there with a warning" {
+    let r = read(b"{\\rtf1 a\\par {\\b b", Limits {}, .None)?
+    assert r.document.text == "a\n\n**b**\n" && r.warnings == [docread.opc.Warning.Truncated]
+}
+
+test "a black marker, hidden boxes and cells that the one above goes on into hide text" {
+    let colours = "{\\colortbl;\\red255\\green255\\blue255;\\red0\\green0\\blue0;\\red255\\green255\\blue0;}"
+    assert secrets("$colours{\\highlight2 a}{\\highlight3 b}{\\chcbpat2 c}{\\highlight2\\cf1 d}{\\fs4 e}{\\fs5 f}\\pard\\sl-1 g\\par\\pard\\sl-240 h")? == "a;e;g;"
+    let row = "\\trowd\\clvmgf\\cellx100\\cellx200\\pard\\intbl a\\cell b\\cell\\row\\trowd\\clvmrg\\cellx100\\cellx200\\pard\\intbl c\\cell d\\cell\\row\\pard e"
+    assert secrets(row)? == "c;"
+    assert secrets("\\trowd\\trrh-1\\cellx100\\pard\\intbl a\\cell\\row\\trowd\\trrh1\\cellx100\\pard\\intbl b\\cell\\row\\pard c\\par")? == "a;"
+    let hidden = ""
+    for x in [("100", "{\\sp{\\sn fHidden}{\\sv 1}}"), ("-90000", ""), ("100", "\\shpbottom1"), ("100", "{\\sp{\\sn fillColor}{\\sv 16777215}}\\cf1"), ("100", "{\\sp{\\sn fillColor}{\\sv 0}}\\cf1"), ("100", "")] {
+        let right = if x.0 == "100" { "4000" } else { "-86000" }
+        hidden.push(secrets("$colours a{\\shp{\\*\\shpinst\\shpleft${x.0}\\shptop0\\shpright$right\\shpbottom4000${x.1.split("\\cf1")[0]}{\\shptxt ${if x.1.contains("cf1") { "\\cf1" } else { "" }} x\\par}}}")?)
+        hidden.push("/")
+    }
+    assert hidden == "x;/x;/x;/x;///"
+}

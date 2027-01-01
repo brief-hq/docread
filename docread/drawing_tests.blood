@@ -1,0 +1,61 @@
+namespace docread.drawing
+
+priv fn tree(root: str, s: str) -> docread.opc.Tree fails { docread.opc.Error } {
+    docread.opc.Tree.parse(std.bytes.of_str("<$root xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\">$s</$root>"), docread.opc.Limits {})?
+}
+
+/// Stored values, by their place in the series.
+priv fn cached(values: [(u64, str)]) -> str {
+    let out = ""
+    for v in values { out.push("<c:pt idx=\"${v.0}\"><c:v>${v.1}</c:v></c:pt>") }
+    out
+}
+
+priv fn rows(plot: str) -> str fails { docread.opc.Error } {
+    let out = ""
+    for r in docread.drawing.chart(tree("c:chartSpace", "<c:chart><c:plotArea>$plot</c:plotArea></c:chart>")?).rows {
+        for i in 0..r.len() {
+            if i > 0 { out.push("|") }
+            out.push(r[i])
+        }
+        out.push("/")
+    }
+    out
+}
+
+priv fn dots(a: str, b: str) -> str { "<c:ser><c:xVal>${cached([(0, a.clone()), (1, "9")])}</c:xVal><c:yVal>${cached([(0, b.clone()), (1, "6")])}</c:yVal></c:ser>" }
+
+test "series share their categories, and points keep their own" {
+    let months = "<c:cat>${cached([(0, "May"), (1, "June")])}</c:cat>"
+    let bars = "<c:barChart><c:ser><c:tx>${cached([(0, "A")])}</c:tx>$months<c:val>${cached([(1, "5")])}</c:val></c:ser><c:ser><c:tx>${cached([(0, "B")])}</c:tx>$months<c:val>${cached([(0, "7"), (1, "8")])}</c:val></c:ser></c:barChart>"
+    assert rows(bars)? == "|A|B/May||7/June|5|8/"
+    assert rows("<c:scatterChart>${dots("1", "3")}${dots("2", "4")}</c:scatterChart>")? == "|||/1|3|2|4/9|6|9|6/"
+}
+
+test "a place far outside makes no large table" {
+    let far = "<c:barChart><c:ser><c:val>${cached([(0, "1"), (4_000_000_000, "2")])}</c:val></c:ser></c:barChart>"
+    assert rows(far)?.len() < 1_000
+    // Many series without values, and then one with a value far down.
+    let none = ""
+    for _ in 0..1_000 { none.push("<c:ser/>") }
+    assert rows("<c:barChart>$none<c:ser><c:val>${cached([(9_999, "1")])}</c:val></c:ser></c:barChart>")?.len() < 2_000
+}
+
+test "a long label that holds for many rows is not repeated without end" {
+    let long = ""
+    for _ in 0..1_000 { long.push("a") }
+    let cats = "<c:cat><c:lvl>${cached([(4_999, "x")])}</c:lvl><c:lvl>${cached([(0, long)])}</c:lvl></c:cat>"
+    let size = rows("<c:barChart><c:ser>$cats<c:val>${cached([(0, "1")])}</c:val></c:ser></c:barChart>")?.len()
+    assert size > 900_000 && size < 1_100_000
+}
+
+priv fn point(id: str, t: str) -> str { "<dgm:pt modelId=\"$id\"><dgm:t><a:p><a:r><a:t>$t</a:t></a:r></a:p></dgm:t></dgm:pt>" }
+
+priv fn link(from: str, to: str) -> str { "<dgm:cxn srcId=\"$from\" destId=\"$to\"/>" }
+
+test "a diagram is its boxes, each under the one it belongs to" {
+    let d = tree("dgm:dataModel", "<dgm:ptLst><dgm:pt modelId=\"0\" type=\"doc\"/>${point("1", "Boss")}${point("2", "Helper")}${point("3", "Other")}</dgm:ptLst><dgm:cxnLst>${link("0", "1")}${link("1", "2")}${link("2", "1")}${link("0", "3")}</dgm:cxnLst>")?
+    let out = ""
+    for x in diagram(d) { out.push("${x.0}${x.1} ") }
+    assert out == "0Boss 1Helper 0Other "
+}

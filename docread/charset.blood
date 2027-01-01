@@ -1,0 +1,266 @@
+/// Text whose encoding has a name, as web pages, mail and XML give it.
+namespace docread.charset
+
+/// Code pages that `docread.codepage` does not read itself, by the numbers Windows gives them.
+const UTF_16: u32 = 1200
+const UTF_16_BE: u32 = 1201
+const ARABIC: u32 = 28596
+const ISO_2022_JP: u32 = 50220
+const ISO_2022_KR: u32 = 50225
+const EUC_JP: u32 = 51932
+const UTF_7: u32 = 65000
+const UTF_8: u32 = 65001
+
+/// The code page for a name such as `Shift_JIS` or `iso-8859-15`, or 0 if it is not known.
+pub fn page_of(label: str) -> u32 {
+    let plain: Vec<u8> = []
+    for c in std.bytes.of_str(label) { if std.text.is_ascii_alnum(c) { plain.push(if std.text.is_ascii_upper(c) { c + 32 } else { c }) } }
+    let name = std.text.from_utf8_lossy(plain)
+    match name {
+        "" => return 0,
+        "utf8" | "unicode11utf8" | "xunicode20utf8" => return UTF_8,
+        "usascii" | "ascii" | "latin1" | "l1" | "iso88591" | "iso885914" | "iso88591windows31latin1" => return 1252,
+        "iso88592" | "latin2" => return 28592,
+        "iso88594" | "latin4" => return 28594,
+        "iso88595" | "cyrillic" => return 28595,
+        "iso88596" | "arabic" => return ARABIC,
+        "iso88597" | "greek" => return 28597,
+        "iso88598" | "iso88598i" | "hebrew" => return 1255,
+        "iso88599" | "latin5" => return 1254,
+        "iso885911" | "tis620" => return 874,
+        "iso885913" => return 28603,
+        "iso885915" | "latin9" => return 28605,
+        "koi8r" | "koi8" => return 20866,
+        "koi8u" | "koi8ru" => return 21866,
+        "macintosh" | "mac" | "xmacroman" => return 10000,
+        "xmaccyrillic" => return 10007,
+        "shiftjis" | "sjis" | "xsjis" | "mskanji" | "windows31j" => return 932,
+        "eucjp" | "xeucjp" => return EUC_JP,
+        "iso2022jp" | "iso2022jp1" | "iso2022jp2" | "iso2022jpms" | "csiso2022jp" => return ISO_2022_JP,
+        "iso2022kr" => return ISO_2022_KR,
+        "gb2312" | "gbk" | "xgbk" | "gb18030" | "gb231280" | "euccn" | "chinese" => return 936,
+        "big5" | "big5hkscs" | "cnbig5" | "xxbig5" => return 950,
+        "euckr" | "ksc56011987" | "ksc56011989" | "ksc5601" | "korean" => return 949,
+        "utf7" | "unicode11utf7" => return UTF_7,
+        "utf16" | "utf16le" | "ucs2" | "unicode" => return UTF_16,
+        "utf16be" => return UTF_16_BE,
+        _ => {}
+    }
+    // `windows-1251`, `cp1251`, `x-cp1251`, `ibm850`
+    let i: u64 = 0
+    while i < plain.len() && !std.text.is_ascii_digit(plain[i]) { i += 1 }
+    let prefix = name[0..i].clone()
+    if prefix != "windows" && prefix != "cp" && prefix != "xcp" && prefix != "ibm" && prefix != "dos" && prefix != "" { return 0 }
+    let n = (std.num.parse_u64(name[i..]) ?? 0).to_u32()
+    match n {
+        437 | 737 | 775 | 850 | 852 | 855 | 857 | 858 | 862 | 866 | 874 | 932 | 936 | 949 | 950 => n,
+        _ => if n >= 1250 && n <= 1258 { n } else { 0 },
+    }
+}
+
+/// The Unicode encoding that the first bytes show, or 0, and how many of them are a byte order mark.
+pub fn mark(data: [u8]) -> (u32, u64) {
+    if data.starts_with(b"\xEF\xBB\xBF") { return (UTF_8, 3) }
+    if data.starts_with(b"\xFF\xFE") { return (UTF_16, 2) }
+    if data.starts_with(b"\xFE\xFF") { return (UTF_16_BE, 2) }
+    if data.starts_with(b"<\0") && data.len > 3 && data[3] == 0 { return (UTF_16, 0) }
+    if data.starts_with(b"\0<\0") { return (UTF_16_BE, 0) }
+    (0, 0)
+}
+
+/// Whether `data`, which is valid UTF-8, should be read as UTF-8 although it is called `label`.
+///
+/// Files are often saved again in UTF-8 with the old name still inside. Text in a one byte encoding is hardly ever valid
+/// UTF-8 by chance, but a few words in a two byte encoding can be.
+pub fn may_be_utf8(label: str, data: [u8]) -> bool {
+    let page = page_of(label)
+    if page == UTF_7 || page == ISO_2022_JP || page == ISO_2022_KR { return false }
+    let double = page == 932 || page == 936 || page == 949 || page == 950 || page == EUC_JP
+    if !double { return true }
+    let high: u64 = 0
+    for c in data { if c >= 128 { high += 1 } }
+    high == 0 || high > 60
+}
+
+/// `data` as UTF-8. A byte order mark counts for more than `label`. Without either, text that is not valid UTF-8 is read
+/// as Windows-1252. What stands for nothing becomes U+FFFD.
+pub fn decode(data: [u8], label: str, cjk: Option<docread.cjk.Pages>) -> Vec<u8> {
+    let k = Decoder.new(cjk)
+    k.decode(data, label)
+}
+
+/// Decodes many texts. It keeps the tables of the code pages it has used, which take long to make.
+pub struct Decoder {
+    cjk: Option<docread.cjk.Pages>
+    pages: Vec<(u32, docread.codepage.Page)>
+}
+
+pub fn Decoder.new(cjk: Option<docread.cjk.Pages>) -> Decoder { Decoder { cjk: cjk.clone(), pages: [] } }
+
+/// The same as the function `decode`.
+pub fn Decoder.decode(mut k: Decoder, data: [u8], label: str) -> Vec<u8> {
+    let (found, skip) = mark(data)
+    let d = data[skip..]
+    let page = if found != 0 { found } else { page_of(label) }
+    // A label that can be read as ASCII can't say UTF-16.
+    if found == 0 && (page == UTF_16 || page == UTF_16_BE) && std.bytes.find_byte(d, 0, std.num.min(d.len, 256), 0) >= std.num.min(d.len, 256) { page = UTF_8 }
+    let valid = std.bytes.is_valid_utf8(d)
+    if page == 0 || page == UTF_8 && !valid && label == "" && found == 0 { page = if valid { UTF_8 } else { 1252 } }
+    if valid && found == 0 && page != UTF_16 && page != UTF_16_BE && may_be_utf8(label, d) { page = UTF_8 }
+    if page == UTF_8 && valid { return d.to_vec() }
+    k.from_page(d, page)
+}
+
+/// `d` in a code page that goes by its number, as UTF-8.
+pub fn Decoder.from_page(mut k: Decoder, d: [u8], page: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(d.len)
+    match page {
+        UTF_8 => out.push_str(std.text.from_utf8_lossy(d)),
+        0 | 20127 | 28591 => k.table(1252, d, mut out),
+        UTF_16 => push_utf16(d, false, mut out),
+        UTF_16_BE => push_utf16(d, true, mut out),
+        UTF_7 => utf7(d, mut out),
+        ARABIC => for c in d { let _ = out.push_scalar(if c < 0xA5 { c.to_u32() } else { c.to_u32() + 0x560 }) },
+        EUC_JP => k.table(932, from_euc(d), mut out),
+        ISO_2022_JP => k.table(932, from_escapes(d), mut out),
+        ISO_2022_KR => k.table(949, from_shifts(d), mut out),
+        _ => k.table(page, d, mut out),
+    }
+    out
+}
+
+priv fn Decoder.table(mut k: Decoder, id: u32, d: [u8], mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < k.pages.len() && k.pages.view_of()[i].0 != id { i += 1 }
+    if i == k.pages.len() { k.pages.push((id, docread.codepage.Page.new(id, k.cjk))) }
+    k.pages.view_of()[i].1.decode(d, mut out)
+}
+
+priv fn push_utf16(d: [u8], big: bool, mut out: Vec<u8>) {
+    let high: u32 = 0
+    for i in 0..d.len / 2 {
+        let a = d[i * 2].to_u32()
+        let b = d[i * 2 + 1].to_u32()
+        let unit = if big { a << 8 | b } else { b << 8 | a }
+        if high != 0 {
+            if unit >> 10 == 0x37 {
+                let _ = out.push_scalar(0x10000 + ((high & 0x3FF) << 10) + (unit & 0x3FF))
+                high = 0
+                continue
+            }
+            let _ = out.push_scalar(0xFFFD)
+            high = 0
+        }
+        if unit >> 10 == 0x36 { high = unit } else { let _ = out.push_scalar(if unit >> 10 == 0x37 { 0xFFFD } else { unit }) }
+    }
+    if high != 0 || d.len % 2 == 1 { let _ = out.push_scalar(0xFFFD) }
+}
+
+/// Code page 932 has no character here.
+priv const NONE: u8 = 0xA0
+
+/// Adds the character at a row and a column of the Japanese standard, both from 0x21, as code page 932 has it.
+priv fn push_kanji(row: u8, col: u8, mut out: Vec<u8>) {
+    if row < 0x21 || row > 0x7E || col < 0x21 || col > 0x7E {
+        out.push(NONE)
+        return
+    }
+    let half = (row - 0x21) / 2
+    out.push(half + (if half < 31 { 0x81 } else { 0xC1 }))
+    out.push(if row % 2 == 0 { col + 0x7E } else { col + (if col < 0x60 { 0x1F } else { 0x20 }) })
+}
+
+priv fn from_euc(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len {
+        let c = d[i]
+        let next = if i + 1 < d.len { d[i + 1] } else { 0u8 }
+        if c < 0x80 || next < 0xA1 {
+            out.push(if c < 0x80 { c } else { NONE })
+            i += 1
+        } else if c == 0x8E {
+            out.push(next)
+            i += 2
+        } else if c == 0x8F {
+            // The supplementary standard is not in code page 932.
+            out.push(NONE)
+            i = std.num.min(i + 3, d.len)
+        } else {
+            push_kanji(c & 127, next & 127, mut out)
+            i += 2
+        }
+    }
+    out
+}
+
+priv fn from_escapes(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let set: u8 = 'B'
+    let i: u64 = 0
+    while i < d.len {
+        let c = d[i]
+        if c == 0x1B && i + 2 < d.len {
+            if d[i + 1] == '(' { set = d[i + 2] }
+            if d[i + 1] == '$' { set = '$' }
+            i += 3
+            continue
+        }
+        // Lines start in ASCII.
+        if c == '\n' { set = 'B' }
+        if set == '$' && c > ' ' && i + 1 < d.len && d[i + 1] > ' ' {
+            push_kanji(c, d[i + 1], mut out)
+            i += 2
+            continue
+        }
+        out.push(if c >= 128 { NONE } else if set == 'I' && c > ' ' && c < 0x60 { c | 128 } else { c })
+        i += 1
+    }
+    out
+}
+
+priv fn from_shifts(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let on = false
+    let i: u64 = 0
+    while i < d.len {
+        let c = d[i]
+        i += 1
+        if c == 0x1B { i = std.num.min(i + 3, d.len) } else if c == 14 || c == 15 { on = c == 14 } else { out.push(if on && c > ' ' { c | 128 } else { c }) }
+    }
+    out
+}
+
+priv fn utf7(d: [u8], mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < d.len {
+        if d[i] != '+' {
+            let _ = out.push_scalar(if d[i] < 128 { d[i].to_u32() } else { 0xFFFD })
+            i += 1
+            continue
+        }
+        i += 1
+        if i < d.len && d[i] == '-' {
+            out.push('+')
+            i += 1
+            continue
+        }
+        let units: Vec<u8> = []
+        let bits: u32 = 0
+        let count: u32 = 0
+        while i < d.len {
+            let v = docread.mail.sextet(d[i])
+            if v > 63 { break }
+            bits = (bits << 6 | v.to_u32()) & 0xFFFFFF
+            count += 6
+            if count >= 8 {
+                count -= 8
+                units.push((bits >> count).to_u8())
+            }
+            i += 1
+        }
+        if units.len() % 2 == 1 { units.truncate(units.len() - 1) }
+        push_utf16(units, true, mut out)
+        if i < d.len && d[i] == '-' { i += 1 }
+    }
+}

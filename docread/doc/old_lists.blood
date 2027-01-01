@@ -1,0 +1,116 @@
+/// The lists of Word 6 and 95. Each paragraph describes its own number, and the count follows from the paragraphs before it.
+namespace docread.doc
+
+/// A paragraph with a number or a bullet, outside of the headings that are numbered by level.
+priv const SIMPLE: u8 = 10
+priv const BULLET: u8 = 11
+/// The list that says so leaves the number to the old description.
+priv const OLD_KIND: i64 = 0x7FF
+const MAX_LISTS: u64 = 20_000
+
+/// Gives the paragraphs with an old list description a list of the new kind.
+fn Word.old_lists(w: Word, mut t: Teller, mut all: docread.docx.Numbering) {
+    // The list for levels 1 to 9, which counts through the whole text.
+    let outline: i64 = 0
+    // The simple list that goes on, and how it was described.
+    let simple: i64 = 0
+    let last: Option<(str, docread.docx.Format)> = .None
+    let bullets: i64 = 0
+    let section: u64 = 0
+    let sections = w.plc(6, 12)
+    let from: u32 = 0
+    for i in 0..t.lines.len() {
+        let l = t.lines[i].look
+        let empty = t.lines[i].to - from <= 1
+        from = t.lines[i].to
+        if l.old_level == 0 || l.old_level > BULLET || !w.old && l.para.num != .Some(OLD_KIND) {
+            if !empty { last = .None }
+            continue
+        }
+        let own = w.bytes(l.old_list)
+        if l.old_level == BULLET {
+            if bullets == 0 { bullets = add_list(mut all, docread.docx.Level { format: .Bullet, start: 1, label: "", style: "", keeps: false }) }
+            t.lines[i].look.para.num = .Some(bullets)
+            t.lines[i].look.para.level = 0
+        } else if l.old_level == SIMPLE {
+            let (level, _) = w.old_level(own, 0, 20, "")
+            let key = (level.label.clone(), level.format)
+            let goes_on = last is .Some(x) && x == key
+            if !goes_on && all.lists.len() < MAX_LISTS { simple = add_list(mut all, level) }
+            last = .Some(key)
+            t.lines[i].look.para.num = .Some(simple)
+            t.lines[i].look.para.level = 0
+        } else {
+            let n = l.old_level.to_u64() - 1
+            if outline == 0 { outline = add_list(mut all, docread.docx.Level { format: .None, start: 1, label: "", style: "", keeps: false }) }
+            let list = all.nums[outline.to_u64() - 1].list.to_u64()
+            let k = all.lists[list].levels.len()
+            while k <= n {
+                all.lists[list].levels.push(docread.docx.Level { format: .Decimal, start: 1, label: "%${k + 1}", style: "", keeps: false })
+                k += 1
+            }
+            let above = if n > 0 { all.lists[list].levels[n - 1].label.clone() } else { "" }
+            while section < sections.count && w.pos(sections, section + 1) < from { section += 1 }
+            let (level, known) = if own.len > 0 { w.old_level(own, n, 20, above) } else { w.section_level(mut t, sections.item(section), n, above) }
+            if known { all.lists[list].levels[n] = level }
+            t.lines[i].look.para.num = .Some(outline)
+            t.lines[i].look.para.level = n.to_u8()
+        }
+    }
+}
+
+priv fn add_list(mut all: docread.docx.Numbering, move level: docread.docx.Level) -> i64 {
+    let list = all.lists.len().to_i64()
+    all.lists.push(docread.docx.List { id: list, levels: [level], link: "", counts: [0; 9] })
+    all.nums.push(docread.docx.Num { id: all.nums.len().to_i64() + 1, list, starts: [0; 9] })
+    all.nums.len().to_i64()
+}
+
+/// Reads the description at the start of `d`, whose letters start at `text`. `above` is the label of the level above.
+priv fn Word.old_level(w: Word, d: [u8], n: u64, text: u64, above: str) -> (docread.docx.Level, bool) {
+    let level = docread.docx.Level { format: .Decimal, start: 1, label: "%${n + 1}.", style: "", keeps: false }
+    if d.len < text { return (level, false) }
+    let wide = !w.old || w.old_wide
+    let size: u64 = if wide { 2 } else { 1 }
+    let before = d[1].to_u64()
+    let after = d[2].to_u64()
+    if text + (before + after) * size > d.len { return (level, false) }
+    let label: Vec<u8> = []
+    if d[3] & 4 != 0 { label.push_str(above) }
+    w.push_text(d[text..text + before * size], wide, mut label)
+    level.format = format_of(d[0].to_u32())
+    if !(level.format is .None) { label.push_str("%${n + 1}") }
+    w.push_text(d[text + before * size..text + (before + after) * size], wide, mut label)
+    level.start = docread.ole.u16_at(d, 10)
+    level.label = std.text.from_utf8_lossy(label)
+    let fits = level.label.len() < 200
+    (level, fits)
+}
+
+priv fn Word.push_text(w: Word, d: [u8], wide: bool, mut out: Vec<u8>) {
+    if wide { docread.ole.push_utf16(d, mut out) } else { docread.codepage.Page.new(w.page, .None).decode(d, mut out) }
+}
+
+/// The same from the section whose entry is at `entry`. It describes all nine levels in a row.
+priv fn Word.section_level(w: Word, mut t: Teller, entry: u64, n: u64, above: str) -> (docread.docx.Level, bool) {
+    let none = docread.docx.Level { format: .Decimal, start: 1, label: "", style: "", keeps: false }
+    let at = w.u32(entry + 2).to_u64()
+    let size = docread.ole.u16_at(w.main, at).to_u64()
+    t.work += size
+    if t.work > MAX_WORK || at + 2 + size > w.main.len() { return (none, false) }
+    let d = w.main.view_of()[at + 2..at + 2 + size]
+    let next: u64 = 0
+    while next_change(d, mut next, w.old) is .Some(x) {
+        if x.code != OLD_OUTLINE || x.len < 148 { continue }
+        let v = d[x.at..x.at + x.len]
+        let wide: u64 = if !w.old || w.old_wide { 2 } else { 1 }
+        let text: u64 = 148
+        for i in 0..n { text += (v[i * 16 + 1].to_u64() + v[i * 16 + 2].to_u64()) * wide }
+        if text > v.len { break }
+        // As if the description of this level came first, with its letters behind it.
+        let own = v[n * 16..n * 16 + 16].to_vec()
+        own.push_bytes(v[text..])
+        return w.old_level(own, n, 16, above)
+    }
+    (none, false)
+}

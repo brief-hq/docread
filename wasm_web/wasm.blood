@@ -1,0 +1,21 @@
+namespace docread_wasm_web
+
+/// `flags` are for other builds.
+priv fn limits(flags: u32) -> docread.Limits {
+    let _ = flags
+    docread.Limits {}
+}
+
+/// Reads a document.
+@export("docread_read")
+pub fn docread_read(data: [u8], flags: u32, mut out: [u8]) -> i32 { docread.answer(try docread.read_web(data, limits(flags)), mut out) }
+
+/// Reads the plain text.
+@export("docread_text")
+pub fn docread_text(data: [u8], flags: u32, mut out: [u8]) -> i32 { docread.answer_text(try docread.text_web(data, limits(flags)), mut out) }
+
+/// Gives the bytes of an attached file.
+@export("docread_attachment")
+pub fn docread_attachment(data: [u8], index: u32, mut out: [u8]) -> i32 { docread.answer_attachment(docread.attachment_web(data, index.to_u64(), limits(0)), mut out) }
+
+pub fn root() -> u8 { 0 }

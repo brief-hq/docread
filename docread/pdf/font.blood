@@ -6,9 +6,13 @@ const MULTI: u32 = 0x80000000
 /// Set in `Font.map` when the value is only a guess that the font program may correct.
 const GUESS: u32 = 0x40000000
 
+/// What half of a UTF-16 pair is in `Font.map`.
+const HALF: u32 = GUESS + 0xD800
+
 /// A font program that has not been read yet. Most PDFs say what their codes mean, and then it never is.
 struct Program {
-    file: Stored
+    /// The file, if the PDF has it.
+    file: Option<Stored>
     kind: ProgramKind
     /// The font's name, which tells the symbol fonts apart.
     name: str
@@ -49,17 +53,41 @@ pub struct Font {
     /// The height of the letters against the nominal size, which bitmap fonts choose freely.
     pub tall: f64
     pub mono: bool
+    /// The first half of a UTF-16 pair that was written last, and the length of the text with it.
+    high: u32
+    high_end: u64
+    /// Steps that reading its program took and nobody was charged for yet.
+    owed: u64
 }
 
-/// The characters of Adobe's Chinese, Japanese and Korean collections, in CID order, as `docread.cjk` codes them.
-/// Each character says how far its CID's code point is from the one before: `#` for none, and after that twice the
-/// distance up, or twice the distance down and one, skipping the surrogates.
+/// Adobe's Chinese, Japanese and Korean collections, as `docread.cjk` codes them.
 pub struct Cjk {
-    pub japan1: str
-    pub gb1: str
-    pub cns1: str
-    pub korea1: str
+    pub japan1: Collection
+    pub gb1: Collection
+    pub cns1: Collection
+    pub korea1: Collection
+    /// The glyphs of MS Mincho and MS Gothic as runs of three numbers, coded as in `Collection`: how many to skip, how many
+    /// follow, and the first one's character. The Chinese characters are left out.
+    pub ms_runs: str
+    /// The Chinese characters of Japan1 that these fonts do not have: how far each is from the one before, from U+4E00.
+    pub ms_lacks: str
 }
+
+pub struct Collection {
+    /// The characters, in CID order. Each says how far its CID's code point is from the one before: `#` for none, and after
+    /// that twice the distance up, or twice the distance down and one, skipping the surrogates.
+    pub texts: str
+    /// Where the characters of the national code go, as runs of three such numbers: how many places to skip, how many to
+    /// fill, and the distance from the CID after the last run. Places count along rows, as `code_at` has them.
+    pub codes: str
+}
+
+/// What making a font costs, in steps of `Doc.work`.
+priv const FONT_OPS: u64 = 1_000
+/// The most steps that one font program may take.
+priv const PROGRAM_OPS: u64 = 10_000_000
+/// The most codes that the ranges of one font may cover, counted each time.
+priv const MAX_CODES: u64 = 1_000_000
 
 /// Fonts loaded so far, shared by every page.
 pub struct FontSet {
@@ -78,10 +106,19 @@ pub fn FontSet.load(mut set: FontSet, mut doc: Doc, o: Obj) -> u64 {
     }
     let dict = doc.resolve(o).to_dict()
     let font = build_font(mut doc, dict, set.cjk)
+    spend(mut doc.work, FONT_OPS)
+    doc.keep(font.size())
     let i = set.fonts.len()
     set.fonts.push(font)
     if key is .Some(num) { set.by_ref.insert(num, i) }
     i
+}
+
+priv fn Font.size(f: Font) -> u64 {
+    let texts: u64 = 0
+    for t in f.multi { texts += 40 + t.len() }
+    // The map of a wide font may only be filled when its program is read.
+    1000 + texts + (f.map.len() + f.cids.len()) * 4 + f.widths.len() * 8 + (if f.wide && f.program is .Some(_) { 262_144 } else { 0 })
 }
 
 /// Appends the text of `code`.
@@ -94,10 +131,17 @@ pub fn Font.push_text(mut f: Font, code: u64, mut out: Vec<u8>) {
 @cold
 priv fn Font.push_rare(mut f: Font, code: u64, mut out: Vec<u8>) {
     if std.mem.replace(mut f.program, .None) is .Some(p) {
-        if f.wide { read_wide_program(p, mut f) } else { read_simple_program(p, mut f) }
+        let left = PROGRAM_OPS
+        if f.wide { read_wide_program(p, mut f, mut left) } else { read_simple_program(p, mut f, mut left) }
+        // To make sense of it takes about as long again as to unpack it.
+        f.owed = (PROGRAM_OPS - left) * 2
     }
     let m: u32 = if code < f.map.len() { f.map[code] } else { 0 }
-    if m == 0 {
+    if m == GUESS {
+        f.unknown += 1
+    } else if m >= HALF && m < HALF + 0x800 {
+        f.push_half(m - GUESS, mut out)
+    } else if m == 0 {
         // Say that something is there, rather than silently dropping it.
         if f.wide || code > 32 { f.unknown += 1 }
         if f.wide { push_char(0xFFFD, mut out) }
@@ -106,6 +150,19 @@ priv fn Font.push_rare(mut f: Font, code: u64, mut out: Vec<u8>) {
     } else {
         push_char(m, mut out)
     }
+}
+
+/// Some files map the two UTF-16 halves of a character from codes of their own.
+priv fn Font.push_half(mut f: Font, half: u32, mut out: Vec<u8>) {
+    // The first half may be on the page before, where it ended at the same place.
+    if half >= 0xDC00 && f.high_end > 0 && f.high_end == out.len() && out[out.len() - 3] == 0xEF {
+        out.truncate(out.len() - 3)
+        push_char(0x10000 + (f.high - 0xD800) * 1024 + half - 0xDC00, mut out)
+        return
+    }
+    push_char(0xFFFD, mut out)
+    f.high = half
+    f.high_end = if half < 0xDC00 { out.len() } else { 0 }
 }
 
 pub fn Font.width(f: Font, code: u64) -> f64 {
@@ -150,6 +207,9 @@ priv fn build_font(mut doc: Doc, dict: Dict, cjk: Option<Cjk>) -> Font {
         default_width: 1000.0,
         program: .None,
         tall: 1.0,
+        high: 0,
+        high_end: 0,
+        owed: 0,
         bold: lower.contains("bold") || lower.contains("black") || lower.contains("heavy") || lower.contains("cmbx") || weight >= 600.0,
         strong: lower.contains("medi") || lower.contains("demi") || lower.contains("semib") || lower.contains("sfbx") || lower.contains("cmb") || lower.contains("-bd") || lower.contains("bdmt"),
         slant: (flags & 64) != 0 || lower.contains("ital") || lower.contains("obli") || lower.contains("cmti") || lower.contains("sfti") || lower.contains("-it"),
@@ -159,17 +219,29 @@ priv fn build_font(mut doc: Doc, dict: Dict, cjk: Option<Cjk>) -> Font {
     if wide {
         wide_widths(mut doc, holder, mut font)
         wide_encoding(mut doc, dict, mut font)
-        embedded_text(mut doc, holder, desc, name, cjk, mut font)
+        embedded_text(mut doc, dict, holder, desc, name, cjk, mut font)
     } else {
         simple_widths(mut doc, dict, desc, lower, mut font)
         simple_encoding(mut doc, dict, desc, name, mut font)
     }
     if doc.get(dict, "ToUnicode") is .Stream { dict: cmap, at, id } {
         let data = doc.stream_data(cmap, at, id)
-        read_cmap(data, mut font)
+        let budget = MAX_CODES
+        read_cmap(data, mut font, mut budget)
+        doc.room += data.len()
+        spend(mut doc.work, (data.len() + MAX_CODES - budget) / 8)
     }
     if doc.get(dict, "ToUnicode") is .Name(n) {
         if n.starts_with("Identity") { unicode_codes(mut font) }
+    }
+    if !wide && font.program is .None {
+        // Some files move letters to the codes of control characters, and only the font says which letters those are.
+        let odd = false
+        for c in 1..32 {
+            if c < font.map.len() && font.map[c] < 32 && font.width(c) > 0.0 { odd = true }
+        }
+        if odd { font.program = simple_program(mut doc, desc, name, false) }
+        if font.program is .Some(_) { for c in 1..32 { if font.map[c] < 32 { font.map[c] |= GUESS } } }
     }
     font
 }
@@ -240,17 +312,38 @@ priv fn simple_encoding(mut doc: Doc, dict: Dict, desc: Dict, name: str, mut fon
     if doc.get(parts, "BaseEncoding") is .Name(n) { named = pick_base(n, mut base) }
     if !named { font.program = simple_program(mut doc, desc, name, parts.has("Differences")) }
     let guess = if font.program is .Some(_) { GUESS } else { 0 }
+    let dingbats = ascii_lower(name).contains("dingbats")
+    // Symbol fonts have codes of their own. An encoding that is named for one is not meant.
+    let symbols = if named || guess != 0 && !dingbats { 0u8 } else { docread.symbols.symbol_font(name) }
     font.map = Vec.with_capacity(256)
-    for c in 0..256 { font.map.push(base_char(base, c.to_u8()) | guess) }
+    for c in 0..256 {
+        let own = if dingbats { dingbat(c.to_u32()) } else if symbols > 0 { docread.symbols.symbol(symbols, c.to_u32()) } else { 0xFFFD }
+        font.map.push((if own == 0xFFFD { base_char(base, c.to_u8()) } else { own }) | guess)
+    }
+    // Glyphs of a Type3 font whose names say nothing.
+    let nameless: Vec<bool> = Vec.filled(256, false)
     let type3 = dict.is_name("Subtype", "Type3")
     if doc.get(parts, "Differences") is .Arr(items) {
         let code: u64 = 0
+        // "G4B" names a glyph by its Windows code. Names that are all digits may count in tens.
+        let hex = false
+        for it in items { if it is .Name(n) && hex_named(n) >= 0xA && (!is_digit(n.byte(1)) || !is_digit(n.byte(2))) { hex = true } }
         for it in items {
             match doc.resolve(it) {
                 .Int(v) => { code = std.num.clamp(v, 0, 256).to_u64() }
                 .Name(n) => {
                     if code < 256 {
-                        let cp = glyph_char(n)
+                        let cp = if dingbats { dingbat_named(n) } else { glyph_char(n) }
+                        if cp == 0 && hex && hex_named(n) >= 32 {
+                            cp = base_char(.Win, hex_named(n).to_u8())
+                        } else if type3 && code >= 32 && is_code(n, code) {
+                            // "C41" is the code again.
+                            cp = base_char(.Win, code.to_u8())
+                        } else if type3 && cp == 0 && code >= 192 {
+                            // Latin-1 and the codes of TeX agree here.
+                            cp = code.to_u32()
+                        }
+                        nameless[code] = type3 && cp == 0 && n != ".notdef"
                         if cp == 0 && n.contains("_") { set_parts(n, code, mut font) }
                         // Type3 glyphs are often named after their shape but sit at the letter they stand for.
                         if type3 && is_letter(code.to_u8()) && !is_word(cp) { cp = 0 }
@@ -263,27 +356,58 @@ priv fn simple_encoding(mut doc: Doc, dict: Dict, desc: Dict, name: str, mut fon
             }
         }
     }
+    if type3 { tex_codes(nameless, mut font) }
+}
+
+/// The number in a name such as `G4B`, or 0.
+priv fn hex_named(name: [u8]) -> u32 { if name.len() == 3 && (name[0] == 'G' || name[0] == 'g') { hex_number(name[1..]) ?? 0 } else { 0 } }
+
+/// Whether a glyph's name is a letter and its code in hexadecimal.
+priv fn is_code(name: [u8], code: u64) -> bool { name.len() == 3 && hex_number(name[1..]) == .Some(code.to_u32()) }
+
+/// TeX puts ligatures, dashes and quotes at codes of its own, and names the glyphs of its bitmap fonts by number.
+priv fn tex_codes(nameless: Vec<bool>, mut font: Font) {
+    let letters: u64 = 0
+    let even = true
+    let last: f64 = -1.0
+    for c in 97..123 {
+        if !nameless[c] { continue }
+        letters += 1
+        if last >= 0.0 && (font.width(c) - last).abs() > 1.0 { even = false }
+        last = font.width(c)
+    }
+    // Typewriter fonts keep to ASCII, and mathematical ones have no comma there.
+    if letters < 8 || even || !(nameless[44] || nameless[46]) { return }
+    let cork = !(nameless[11] || nameless[12]) && (nameless[21] || nameless[22] || nameless[16] && nameless[17] || nameless[27] || nameless[28])
+    let codes: [(u64, u32)] = if cork {
+        [(13, 0x201A), (14, 0x2039), (15, 0x203A), (16, 0x201C), (17, 0x201D), (18, 0x201E), (19, 0xAB), (20, 0xBB), (21, 0x2013), (22, 0x2014), (25, 0x131), (27, 0xFB00), (28, 0xFB01), (29, 0xFB02), (30, 0xFB03), (31, 0xFB04)]
+    } else {
+        [(11, 0xFB00), (12, 0xFB01), (13, 0xFB02), (14, 0xFB03), (15, 0xFB04), (16, 0x131), (18, 0x60), (19, 0xB4), (20, 0x2C7), (21, 0x2D8), (22, 0xAF), (23, 0x2DA), (24, 0xB8), (94, 0x2C6), (95, 0x2D9), (125, 0x2DD), (126, 0x2DC), (127, 0xA8), (25, 0xDF), (26, 0xE6), (27, 0x153), (28, 0xF8), (34, 0x201D), (60, 0xA1), (62, 0xBF), (92, 0x201C), (123, 0x2013), (124, 0x2014)]
+    }
+    for (c, cp) in codes { if nameless[c] { font.map[c] = cp } }
+    for c in 0..32 { if nameless[c] && font.map[c] == 0 { font.map[c] = GUESS } }
 }
 
 /// The embedded program of a font whose encoding the PDF does not name.
 priv fn simple_program(mut doc: Doc, desc: Dict, name: str, differs: bool) -> Option<Program> {
     if doc.get(desc, "FontFile") is .Stream { dict, at, id } {
-        return .Some(Program { file: doc.stored(dict, at, id), kind: .Type1, name: "", gids: .None })
+        return .Some(Program { file: .Some(doc.stored(dict, at, id)), kind: .Type1, name: "", gids: .None })
     }
     if doc.get(desc, "FontFile3") is .Stream { dict, at, id } {
         if !dict.is_name("Subtype", "Type1C") { return .None }
-        return .Some(Program { file: doc.stored(dict, at, id), kind: .Cff, name: "", gids: .None })
+        return .Some(Program { file: .Some(doc.stored(dict, at, id)), kind: .Cff, name: "", gids: .None })
     }
     if differs { return .None }
     let .Stream { dict, at, id } = doc.get(desc, "FontFile2") else { return .None }
-    .Some(Program { file: doc.stored(dict, at, id), kind: .Sfnt, name: name.clone(), gids: .None })
+    .Some(Program { file: .Some(doc.stored(dict, at, id)), kind: .Sfnt, name: name.clone(), gids: .None })
 }
 
 /// Replaces the guesses in a simple font's map by what its program says.
-priv fn read_simple_program(p: Program, mut font: Font) {
+priv fn read_simple_program(p: Program, mut font: Font, mut work: u64) {
     let map: Vec<u32> = Vec.with_capacity(256)
     for m in font.map { map.push(if (m & MULTI) == 0 { m & (GUESS - 1) } else { 0 }) }
-    let file = p.file.open()
+    let .Some(stored) = p.file else { return }
+    let file = stored.open(mut work)
     match p.kind {
         .Type1 => builtin_encoding(file, mut map),
         .Cff => cff_encoding(file, mut map),
@@ -318,11 +442,14 @@ priv fn truetype_encoding(file: [u8], name: str, mut map: Vec<u32>) {
     add_symbols(mut f, name)
     let codes = if f.symbol.is_empty() { f.mac.view_of() } else { f.symbol.view_of() }
     let text = f.glyph_text.view_of()
+    let mac = f.symbol.is_empty()
+    // Windows has no characters at these codes.
+    for c in [0x81u64, 0x8D, 0x8F, 0x90, 0x9D] { if c < f.mac.len() && c < codes.len() && f.mac[c] != 0 && f.mac[c] == codes[c] { mac = true } }
     for c in 32..std.num.min(codes.len(), map.len()) {
         let g = codes[c].to_u64()
         if g > 0 && g < text.len() && text[g] != 0 {
             map[c] = text[g]
-        } else if g > 0 && f.symbol.is_empty() {
+        } else if g > 0 && mac {
             map[c] = base_char(.Mac, c.to_u8())
         }
     }
@@ -385,7 +512,7 @@ priv fn wide_widths(mut doc: Doc, holder: Dict, mut font: Font) {
     font.default_width = doc.get(holder, "DW").num() ?? 1000.0
     let .Arr(items) = doc.get(holder, "W") else { return }
     let i: u64 = 0
-    let budget: u64 = 1_000_000
+    let budget = MAX_CODES
     while i + 1 < items.len() {
         let first = doc.resolve(items[i]).uint() ?? 65536
         match doc.resolve(items[i + 1]) {
@@ -410,6 +537,7 @@ priv fn wide_widths(mut doc: Doc, holder: Dict, mut font: Font) {
             }
         }
     }
+    spend(mut doc.work, (MAX_CODES - budget) / 8)
 }
 
 priv fn set_width(mut font: Font, code: u64, w: f64) { put_at(mut font.widths, code, w, font.default_width) }
@@ -424,14 +552,17 @@ priv fn wide_encoding(mut doc: Doc, dict: Dict, mut font: Font) {
         .Stream { dict: cmap, at, id } => {
             font.vertical = doc.get(cmap, "WMode").uint() is .Some(1)
             let data = doc.stream_data(cmap, at, id)
-            read_code_map(data, mut font)
+            let budget = MAX_CODES
+            read_code_map(data, mut font, mut budget)
+            doc.room += data.len()
+            spend(mut doc.work, (data.len() + MAX_CODES - budget) / 8)
         }
         _ => {}
     }
 }
 
 /// Applies an embedded CMap's codespace ranges, which say how long codes are, and its code-to-CID ranges.
-priv fn read_code_map(d: [u8], mut font: Font) {
+priv fn read_code_map(d: [u8], mut font: Font, mut budget: u64) {
     let n = d.len()
     let at = std.bytes.find(d, 0, n, "begincodespacerange")
     if at < n {
@@ -444,7 +575,6 @@ priv fn read_code_map(d: [u8], mut font: Font) {
         }
     }
     font.cids = Vec.filled(65536, 0)
-    let budget: u64 = 1_000_000
     for word in ["begincidrange", "begincidchar"] {
         at = 0
         while at < n {
@@ -471,32 +601,49 @@ priv fn read_code_map(d: [u8], mut font: Font) {
 }
 
 /// Undoes the coding of a `Cjk` table. 0 stands for no character.
-priv fn collection(coded: str) -> Vec<u32> {
+fn collection(table: str) -> Vec<u32> {
     let out: Vec<u32> = []
     let at: u32 = 0
-    for c in coded.chars() {
-        let v: u32 = c
-        v -= if v < 0xE000 { '#' } else { '#' + 0x800 }
-        if v > 0 { at = if v % 2 == 0 { at + v / 2 } else { at.wrapping_sub(v / 2) } }
+    for c in table.chars() {
+        let v = coded(c)
+        if v > 0 { at = step(at, v) }
         out.push(if v == 0 { 0 } else { at })
     }
     out
 }
 
+/// The number that a character of a `Cjk` table stands for.
+priv fn coded(c: u32) -> u32 {
+    c - (if c < 0xE000 { '#' } else { '#' + 0x800 })
+}
+
+priv fn step(at: u32, v: u32) -> u32 { if v % 2 == 0 { at + v / 2 } else { at.wrapping_sub(v / 2) } }
+
 /// Finds what can explain a Type0 font's codes where its ToUnicode map, read later, does not.
-priv fn embedded_text(mut doc: Doc, holder: Dict, desc: Dict, name: str, cjk: Option<Cjk>, mut font: Font) {
-    if font.map.len() > 0 { return }
+priv fn embedded_text(mut doc: Doc, dict: Dict, holder: Dict, desc: Dict, name: str, cjk: Option<Cjk>, mut font: Font) {
+    let unicode = font.map.len() > 0
+    if unicode && font.widths.is_empty() { return }
     let info = doc.get(holder, "CIDSystemInfo").to_dict()
     if cjk is .Some(tables) && doc.get(info, "Ordering") is .Str(ordering) {
-        let text = match std.text.from_utf8_lossy(ordering) {
+        let set = match std.text.from_utf8_lossy(ordering) {
             "Japan1" => tables.japan1,
             "GB1" => tables.gb1,
             "CNS1" => tables.cns1,
             "Korea1" => tables.korea1,
-            _ => "",
+            _ => Collection { texts: "", codes: "" },
         }
-        let by_cid = collection(text)
+        let by_cid = collection(set.texts)
         if by_cid.len() > 0 {
+            if unicode {
+                // Widths go by glyph number, so find each character's.
+                font.cids = Vec.filled(65536, 0)
+                for cid in 0..by_cid.len() {
+                    let u = by_cid[cid].to_u64()
+                    if u < 65536 { if font.cids[u] == 0 { font.cids[u] = cid.to_u32() } }
+                }
+                return
+            }
+            if font.cids.is_empty() && doc.get(dict, "Encoding") is .Name(encoding) { national_codes(encoding, set.codes, by_cid, mut font) }
             if font.cids.is_empty() {
                 font.map = move by_cid
             } else {
@@ -505,26 +652,36 @@ priv fn embedded_text(mut doc: Doc, holder: Dict, desc: Dict, name: str, cjk: Op
             return
         }
     }
+    if unicode { return }
+    if cjk is .Some(tables) && !dict.has("ToUnicode") && font.cids.is_empty() && is_ms_font(name) { font.map = ms_order(tables) }
     let outlines = desc.has("FontFile2")
-    let .Stream { dict, at, id } = doc.get(desc, if outlines { "FontFile2" } else { "FontFile3" }) else { return }
-    let kind: ProgramKind = if outlines || dict.is_name("Subtype", "OpenType") { .Sfnt } else { .Cff }
+    let kind: ProgramKind = .Cff
+    let file: Option<Stored> = .None
+    if doc.get(desc, if outlines { "FontFile2" } else { "FontFile3" }) is .Stream { dict, at, id } {
+        if outlines || dict.is_name("Subtype", "OpenType") { kind = .Sfnt }
+        file = .Some(doc.stored(dict, at, id))
+    }
     let gids: Option<Stored> = .None
     if doc.get(holder, "CIDToGIDMap") is .Stream { dict: map, at: from, id: map_id } { gids = .Some(doc.stored(map, from, map_id)) }
-    font.program = .Some(Program { file: doc.stored(dict, at, id), kind, name: name.clone(), gids })
+    font.program = .Some(Program { file, kind, name: name.clone(), gids })
 }
 
 /// Fills the gaps in a Type0 font's map with what its program says about its glyphs.
-priv fn read_wide_program(p: Program, mut font: Font) {
-    let file = p.file.open()
-    let text = if p.kind is .Cff { cff_glyph_text(file) ?? [] } else {
-        let f = read_sfnt(file)
-        add_symbols(mut f, p.name)
-        f.glyph_text
+priv fn read_wide_program(p: Program, mut font: Font, mut work: u64) {
+    let text: Vec<u32> = []
+    if p.file is .Some(stored) {
+        let file = stored.open(mut work)
+        if p.kind is .Cff { text = cff_glyph_text(file) ?? [] } else {
+            let f = read_sfnt(file)
+            add_symbols(mut f, p.name)
+            text = move f.glyph_text
+        }
     }
     // Word's bullets are often set in a Wingdings that says nothing about its glyphs.
     if text.is_empty() && docread.symbols.symbol_font(p.name) >= 2 { text = Vec.filled(1024, 0x2022) }
+    let gids = if p.gids is .Some(map) { map.open(mut work) } else { [] }
+    if text.is_empty() { text = guess_order(p.name, p.file is .Some(_), gids, font) }
     if text.is_empty() { return }
-    let gids = if p.gids is .Some(map) { map.open() } else { [] }
     let glyphs = if gids.is_empty() { text.len() } else { gids.len() / 2 }
     let codes = if font.cids.is_empty() { std.num.min(glyphs, 65536) } else { font.cids.len() }
     font.map.reserve(codes)
@@ -533,15 +690,15 @@ priv fn read_wide_program(p: Program, mut font: Font) {
         if font.map[c] != 0 { continue }
         let cid = if font.cids.is_empty() { c } else { font.cids[c].to_u64() }
         let g = if gids.is_empty() { cid } else { be(gids, cid * 2, 2) ?? 0 }
-        if g > 0 && g < text.len() { font.map[c] = text[g] }
+        if g == 0 || g >= text.len() { continue }
+        if text[g] < LIGATURE { font.map[c] = text[g] } else if CALIBRI_LIGATURES.get((text[g] - LIGATURE).to_u64()) is .Some(l) { font.set_multi(c, l.1) }
     }
 }
 
 /// Applies the bfchar and bfrange sections of a ToUnicode CMap to `font`.
-pub fn read_cmap(d: [u8], mut font: Font) {
+pub fn read_cmap(d: [u8], mut font: Font, mut budget: u64) {
     let n = d.len()
     let at: u64 = 0
-    let budget: u64 = 1_000_000
     while at < n {
         skip_ws(d, mut at)
         if at >= n { return }
@@ -672,9 +829,10 @@ priv fn set_text(mut font: Font, d: [u8], code: u64, dst: Hex) {
         put_at(mut font.map, code, dst.value.to_u32(), 0)
     } else if dst.len != 2 {
         set_long(mut font, code, dst.bytes(d))
-    } else if dst.value != 0 && dst.value != 0xFFFD {
-        // A map to NUL or U+FFFD says nothing, so a simple font keeps its own encoding.
-        put_at(mut font.map, code, dst.value.to_u32(), 0)
+    } else if dst.value != 0xFFFD && (dst.value >= 32 || dst.value >= 9 && dst.value <= 13 || dst.value > 0 && (font.wide || code >= font.map.len() || font.map[code] == 0)) {
+        // A map to NUL, U+FFFD or a control character that is not a space says nothing, so a simple font keeps its own encoding.
+        let half = dst.value >= 0xD800 && dst.value < 0xE000
+        put_at(mut font.map, code, dst.value.to_u32() + (if half { GUESS } else { 0 }), 0)
     }
 }
 

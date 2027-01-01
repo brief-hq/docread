@@ -461,9 +461,9 @@ pub struct Indirect {
     pub obj: Obj
 }
 
-/// Parses the indirect object at `from`, including where its stream data begins.
-pub fn read_indirect(d: [u8], from: u64) -> Indirect fails { Error } {
-    let at = from
+/// Parses the indirect object at `at`, including where its stream data begins.
+pub fn read_indirect(d: [u8], mut at: u64) -> Indirect fails { Error } {
+    let from = at
     let .Some(num) = read_uint(d, mut at) else { fail Error.Malformed { what: "expected an object number", at: from } }
     let .Some(gen) = read_uint(d, mut at) else { fail Error.Malformed { what: "expected a generation number", at: from } }
     skip_ws(d, mut at)

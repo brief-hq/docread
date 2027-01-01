@@ -1,0 +1,677 @@
+/// The text of OpenDocument files: paragraphs, lists, tables, notes and shapes, in the order of the file.
+namespace docread.odf
+
+/// The elements that matter here. Each stands for one or more names.
+@derive(Copy, Eq)
+enum Tag {
+    Para
+    Span
+    Spaces
+    Cell
+    Row
+    Covered
+    Anchor
+    Tab
+    LineBreak
+    List
+    ListItem
+    Table
+    Note
+    Endnote
+    Annotation
+    Creator
+    Date
+    Section
+    SectionSource
+    HiddenText
+    Deletion
+    Frame
+    TextBox
+    Image
+    Object
+    /// An embedded object of another program.
+    Foreign
+    Forms
+    /// `svg:title` and `svg:desc` describe a picture, and `text:title` is a field.
+    Title
+    Math
+    Chart
+    /// A small guide to how the text before it is read.
+    Ruby
+    /// Its text is made by the program, or is not part of what a reader sees.
+    Skipped
+    /// Shapes other than frames, which hold their paragraphs directly.
+    Shape
+    /// A page header or footer.
+    Header
+    Other
+}
+
+const NAMES: [(str, Tag); 80] = [
+    ("p", .Para), ("span", .Span), ("s", .Spaces), ("table-cell", .Cell), ("table-row", .Row), ("covered-table-cell", .Covered), ("a", .Anchor),
+    ("h", .Para), ("tab", .Tab), ("tab-stop", .Tab), ("line-break", .LineBreak), ("list", .List), ("ordered-list", .List), ("unordered-list", .List),
+    ("list-item", .ListItem), ("table", .Table), ("sub-table", .Table), ("note", .Note), ("footnote", .Note), ("endnote", .Endnote),
+    ("annotation", .Annotation), ("creator", .Creator), ("date", .Date), ("section", .Section), ("section-source", .SectionSource),
+    ("hidden-text", .HiddenText), ("hidden-paragraph", .Skipped), ("deletion", .Deletion), ("frame", .Frame), ("text-box", .TextBox),
+    ("image", .Image), ("object", .Object), ("object-ole", .Foreign), ("plugin", .Foreign), ("floating-frame", .Foreign), ("applet", .Foreign),
+    ("forms", .Forms), ("title", .Title), ("desc", .Title), ("math", .Math), ("chart", .Chart), ("note-citation", .Skipped),
+    ("footnote-citation", .Skipped), ("endnote-citation", .Skipped), ("ruby-text", .Ruby), ("number", .Skipped), ("script", .Skipped),
+    ("binary-data", .Skipped), ("change-info", .Skipped), ("table-of-content-source", .Skipped), ("illustration-index-source", .Skipped),
+    ("table-index-source", .Skipped), ("object-index-source", .Skipped), ("user-index-source", .Skipped), ("alphabetical-index-source", .Skipped),
+    ("bibliography-source", .Skipped), ("page-thumbnail", .Skipped), ("date-string", .Skipped), ("creator-initials", .Skipped),
+    ("sender-initials", .Skipped), ("sheet-name", .Skipped), ("master-styles", .Skipped), ("custom-shape", .Shape), ("rect", .Shape),
+    ("ellipse", .Shape), ("circle", .Shape), ("line", .Shape), ("connector", .Shape), ("polyline", .Shape), ("polygon", .Shape),
+    ("regular-polygon", .Shape), ("path", .Shape), ("caption", .Shape), ("measure", .Shape), ("header", .Header), ("header-left", .Header),
+    ("header-first", .Header), ("footer", .Header), ("footer-left", .Header), ("footer-first", .Header),
+]
+
+const SVG: u64 = docread.markup.code("svg")
+const DC: u64 = docread.markup.code("dc")
+const MATH: u64 = docread.markup.code("math")
+const CHART: u64 = docread.markup.code("chart")
+const HREF: u64 = docread.markup.code("href")
+const STYLE_NAME: u64 = docread.markup.code("style-name")
+const OUTLINE: u64 = docread.markup.code("outline-level")
+const COUNT: u64 = docread.markup.code("c")
+const ID: u64 = docread.markup.code("id")
+const CONTINUE: u64 = docread.markup.code("continue-numbering")
+const CONTINUE_LIST: u64 = docread.markup.code("continue-list")
+const COLUMNS_REPEATED: u64 = docread.markup.code("number-columns-repeated")
+const ROWS_REPEATED: u64 = docread.markup.code("number-rows-repeated")
+const COLUMNS_SPANNED: u64 = docread.markup.code("number-columns-spanned")
+const ROWS_SPANNED: u64 = docread.markup.code("number-rows-spanned")
+const IS_LIST_HEADER: u64 = docread.markup.code("is-list-header")
+const RESTART: u64 = docread.markup.code("restart-numbering")
+const IS_HIDDEN: u64 = docread.markup.code("is-hidden")
+const STRING_VALUE: u64 = docread.markup.code("string-value")
+const NOTE_CLASS: u64 = docread.markup.code("note-class")
+const CLASS: u64 = docread.markup.code("class")
+const WIDTH: u64 = docread.markup.code("width")
+const HEIGHT: u64 = docread.markup.code("height")
+const MIN_HEIGHT: u64 = docread.markup.code("min-height")
+const PLACEHOLDER: u64 = docread.markup.code("placeholder")
+
+const MAX_DEPTH: u64 = 2_048
+/// Bytes of the file that are read more than once for repeated rows and cells, which may hold tables of repeated rows.
+const MAX_REREAD: u64 = 16_777_216
+const MAX_REPEATED_ROWS: i64 = 1_000
+const MAX_REPEATED_COLUMNS: i64 = 1_024
+const WHITE: i64 = 0xFFFFFF
+/// For `Reader.part`.
+const HEADER_PART: u8 = 1
+const TEXT_PART: u8 = 2
+const OBJECT_PART: u8 = 3
+
+/// What the elements around the next text say about it.
+@derive(Copy)
+struct Context {
+    look: Look = Look {}
+    /// Why nobody sees anything in here, whatever the characters look like.
+    gone: Option<docread.model.Why> = .None
+    /// What is behind the paragraph: a colour, or `UNKNOWN`.
+    paper: i64 = UNKNOWN
+    /// The heading level, or 0.
+    heading: u8 = 0
+    /// A heading without a number.
+    unnumbered: bool = false
+    code: bool = false
+    in_para: bool = false
+    /// The next paragraph is the first of its list item.
+    item: bool = false
+    link: u32 = 0
+    /// How many lists are open, and the style of the innermost.
+    depth: u64 = 0
+    list: Option<u64> = .None
+}
+
+/// An open element, and what to go back to after it.
+@derive(Copy)
+struct Frame {
+    tag: Tag
+    /// The text began a stream of its own in `Flow`.
+    began: bool = false
+    /// Where a repeated row or cell starts, and how often it is still to be read.
+    from: u64 = 0
+    again: u32 = 0
+    /// How much text there was before it.
+    size: u64
+    space: bool
+    up: Context
+}
+
+/// What to do after a start tag.
+@derive(Copy, Eq)
+enum Step {
+    Enter
+    Skip
+    /// The whole element was read.
+    Done
+}
+
+struct Reader {
+    f: docread.flow.Flow
+    s: Styles
+    tags: Map<u64, Tag>
+    /// Formulas and charts by path. Each is read once.
+    objects: Map<str, Vec<u8>>
+    /// The part that is being read, for the names of its styles.
+    part: u8
+    frames: Vec<Frame>
+    now: Context
+    /// The paragraph so far ends in a blank, so that more of them do not show.
+    space: bool
+    /// How much text was read.
+    size: u64
+    room: u64
+    /// The file is a spreadsheet.
+    is_sheets: bool
+    /// Cells that only repeat another.
+    copied: u64
+    reread: u64
+    /// The last number of each level of the current list, or 0, and the same of the lists that later ones may go on with.
+    counts: [u32; 10]
+    lists: Map<str, [u32; 10]>
+    list_id: str
+    last_list: Option<u64>
+    headings: [u32; 10]
+    /// How many of the next covered cells belong to the cell before them in the row.
+    covered: u32
+    /// The value of the last cell, for files that do not say how to show it.
+    value: str
+    /// For a row or a cell that is read again.
+    again: Option<u32>
+    /// The frame holds a picture, and what describes it.
+    picture: bool
+    caption: str
+    /// The frame has next to no height or width.
+    flat: bool
+    /// Where the shapes of a page are, by where their tags start.
+    spots: Map<u64, Spot>
+    canvas: docread.pptx.Canvas
+    masters: Vec<Master>
+    /// The colour of the page.
+    paper: i64
+    moving: bool
+    /// Some paragraph may be hidden by a field in it.
+    hides: bool
+    /// Layers that are not shown.
+    layers: Vec<str>
+    /// Paragraphs are speaker notes, or the title of a slide.
+    notes: bool
+    title: bool
+    left_out: bool
+    damaged: bool
+}
+
+fn Reader.new(room: u64, move s: Styles) -> Reader {
+    let tags: Map<u64, Tag> = Map.new()
+    for n in NAMES { tags.insert(docread.markup.code(n.0), n.1) }
+    Reader {
+        f: docread.flow.Flow.new(room), s, tags, objects: Map.new(), part: TEXT_PART, frames: [], now: Context {}, space: true, size: 0, room, is_sheets: false, copied: 0, reread: 0, counts: [0; 10], lists: Map.new(), list_id: "",
+        last_list: .None, headings: [0; 10], covered: 0, value: "", again: .None, picture: false, caption: "", flat: false, spots: Map.new(), canvas: docread.pptx.Canvas { drawn: [], left: docread.pptx.MAX_LOOKS }, masters: [], paper: UNKNOWN, moving: false, hides: false, layers: [], notes: false, title: false, left_out: false, damaged: false,
+    }
+}
+
+/// Reads the element that starts at `at`, or with `all` every one up to the end of the one around them.
+fn Reader.walk(mut r: Reader, d: [u8], mut at: u64, all: bool) {
+    let base = r.frames.len()
+    while !r.f.full {
+        let from = at
+        let t = docread.markup.next(d, mut at)
+        match t.kind {
+            .Text | .Cdata => if r.now.in_para { r.characters(d, t) },
+            .Start => if r.frames.len() >= MAX_DEPTH {
+                docread.markup.skip(d, mut at)
+                r.damaged = true
+            } else {
+                match r.start(d, t, from, mut at) {
+                    .Skip => docread.markup.skip(d, mut at),
+                    _ => {}
+                }
+            },
+            .Empty => if r.start(d, t, from, mut at) is .Enter { r.end(mut at) },
+            .End => {
+                if r.frames.len() == base { return }
+                r.end(mut at)
+            }
+            _ => {
+                if t.kind is .Broken || r.frames.len() > base { r.damaged = true }
+                break
+            }
+        }
+        if !all && r.frames.len() == base { return }
+    }
+    while r.frames.len() > base {
+        r.frames[r.frames.len() - 1].again = 0
+        r.end(mut at)
+    }
+}
+
+/// Takes in the start tag `t`, which begins at `from`.
+priv fn Reader.start(mut r: Reader, d: [u8], t: docread.markup.Token, from: u64, mut at: u64) -> Step {
+    let tag = r.tags.lookup(t.name) ?? Tag.Other
+    let f = Frame { tag, size: r.size, space: r.space, up: r.now }
+    match tag {
+        .Para => {
+            r.start_para(d, t)
+            if r.hides && t.kind is .Start && r.is_hidden_para(d, t, at) && r.now.gone is .None { r.now.gone = .Some(.Marked) }
+        }
+        .Span => if r.s.find(r.part, "text", t.value(d, STYLE_NAME)) is .Some(i) { r.now.look = r.now.look.under(r.s.list[i].look) },
+        .Anchor => if t.raw(d, HREF).len > 0 { r.now.link = r.f.link(t.value(d, HREF)) },
+        .Spaces => for _ in 0..std.num.clamp(t.int(d, COUNT) ?? 1, 1, 64) { r.put(b" ") },
+        .Tab => r.put(b"\t"),
+        .LineBreak => {
+            r.put(b"\n")
+            r.space = true
+        }
+        .List => r.start_list(d, t),
+        .ListItem => {
+            r.now.item = true
+            if t.int(d, START_VALUE) is .Some(n) { if r.now.depth > 0 && r.now.depth <= LEVELS { r.counts[r.now.depth - 1] = std.num.clamp(n - 1, 0, 1_000_000).to_u32() } }
+        }
+        .Table => {
+            // A chart repeats the numbers that the sheets have.
+            if r.is_sheets && r.part == OBJECT_PART { return .Skip }
+            if r.now.in_para { f.began = r.begin(.Box) }
+            // Most tables on slides have a style, whose colours are not read.
+            r.now = Context { gone: r.now.gone, paper: if r.spots.is_empty() { r.now.paper } else { UNKNOWN }, look: r.now.look }
+            r.f.open_table()
+        }
+        .Row => {
+            r.f.row()
+            r.covered = 0
+            if r.s.find(r.part, "table-row", t.value(d, STYLE_NAME)) is .Some(i) { if r.s.list[i].thin { r.now.gone = .Some(.Tiny) } }
+            f.from = from
+            f.again = r.repeats(t.int(d, ROWS_REPEATED), MAX_REPEATED_ROWS)
+        }
+        .Cell | .Covered => if !r.start_cell(d, t, from, mut f) {
+            if t.kind is .Empty || !(tag is .Covered) { return .Skip }
+            // The cell that lies over it is all that shows.
+            r.f.hide(.Marked, std.bytes.of_str(text_of(d, mut at)))
+            return .Done
+        },
+        .Ruby => {
+            if t.kind is .Empty { return .Skip }
+            let text = text_of(d, mut at)
+            if text.trim() != "" { r.put(std.bytes.of_str("(${text.trim()})")) }
+            return .Done
+        }
+        .Note => f.began = r.begin(if is(d, t, NOTE_CLASS, "endnote") { .Endnote } else { .Footnote }),
+        .Endnote => f.began = r.begin(.Endnote),
+        .Annotation => f.began = r.begin(.Comment),
+        .Creator | .Date => if t.prefix == DC {
+            if tag is .Date || t.kind is .Empty { return .Skip }
+            let name = text_of(d, mut at)
+            if name.trim() != "" { r.f.text(std.bytes.of_str("${name.trim()}: "), docread.flow.Look {}) }
+            return .Done
+        },
+        .Section => if is(d, t, DISPLAY, "none") || is(d, t, DISPLAY, "condition") && is(d, t, IS_HIDDEN, "true") { r.now.gone = .Some(.Marked) },
+        .SectionSource => r.left_out = r.left_out || t.raw(d, HREF).len > 0,
+        .HiddenText => if is(d, t, IS_HIDDEN, "true") {
+            r.f.hide(.Marked, std.bytes.of_str(t.value(d, STRING_VALUE)))
+            r.now.gone = .Some(.Marked)
+        },
+        .Deletion => r.now.gone = .Some(.Deleted),
+        .Frame => {
+            if is(d, t, PLACEHOLDER, "true") { return .Skip }
+            match t.value(d, CLASS) { 
+                "page-number" | "date-time" => return .Skip,
+                "header" | "footer" => f.began = r.begin(.Running),
+                _ => {}
+            }
+            r.picture = false
+            r.caption = ""
+            r.behind(d, t, from)
+            r.flat = r.spots.is_empty() && std.f64.min(points(t.value(d, WIDTH)) ?? 99.0, points(t.value(d, HEIGHT)) ?? 99.0) < 2.0
+        }
+        .TextBox => {
+            if r.now.in_para { f.began = r.begin(.Box) }
+            // Others grow with their text.
+            if r.flat && t.raw(d, MIN_HEIGHT).len == 0 && r.now.gone is .None { r.now.gone = .Some(.Tiny) }
+        }
+        // `text:title` is a field, and `svg:title` and `svg:desc` describe a picture.
+        .Title => if t.prefix == SVG {
+            if t.kind is .Empty { return .Skip }
+            let text = text_of(d, mut at)
+            if text.trim() != "" { r.caption = text.trim().clone() }
+            return .Done
+        },
+        .Image => {
+            r.picture = true
+            r.left_out = r.left_out || is_outside(t.value(d, HREF))
+        }
+        .Object => {
+            r.picture = true
+            if t.raw(d, HREF).len > 0 { r.object(t.value(d, HREF)) }
+        }
+        .Foreign | .Forms => {
+            r.left_out = r.left_out || t.kind is .Start || !(tag is .Forms)
+            return .Skip
+        }
+        .Math => {
+            if t.kind is .Empty { return .Skip }
+            r.formula(d, mut at)
+            return .Done
+        }
+        .Shape => {
+            if r.now.in_para { f.began = r.begin(.Box) }
+            r.behind(d, t, from)
+            if r.now.paper >= 0 && is_word_art(d, at) { r.now.paper = UNKNOWN }
+        }
+        .Header => if t.prefix == STYLE {
+            if is(d, t, DISPLAY, "false") { return .Skip }
+            f.began = r.begin(.Running)
+        },
+        .Skipped => return .Skip,
+        // Fields of variables that only set a value. The numbers of slides are left out.
+        .Chart | .Other => if t.name == docread.markup.code("page-number") && !r.spots.is_empty() { return .Skip } else if is(d, t, DISPLAY, "none") { r.now.gone = .Some(.Marked) },
+    }
+    r.frames.push(f)
+    .Enter
+}
+
+/// Ends the innermost element. `at` moves back if it is to be read again.
+priv fn Reader.end(mut r: Reader, mut at: u64) {
+    let f = r.frames.pop() catch { _ => return }
+    match f.tag {
+        .Para => {
+            r.end_para()
+            f.up.item = false
+        }
+        .List => if f.up.depth == 0 {
+            r.last_list = r.now.list
+            if r.list_id != "" { r.lists.insert(r.list_id.clone(), r.counts) }
+        },
+        .Table => r.f.end_table(),
+        .Cell | .Covered => {
+            if r.size == f.size && r.value != "" {
+                r.now.in_para = true
+                r.put(std.bytes.of_str(r.value))
+            }
+            r.value = ""
+            r.f.end_cell()
+            if f.again > 0 {
+                if r.size > f.size { r.read_again(f, mut at) } else {
+                    for _ in 0..f.again {
+                        r.f.cell(1)
+                        r.f.end_cell()
+                    }
+                }
+            }
+        }
+        // Rows without text are repeated to fill a page.
+        .Row => if f.again > 0 && r.size > f.size { r.read_again(f, mut at) },
+        .Frame => if r.picture {
+            if r.caption != "" {
+                let began = r.now.in_para && r.begin(.Box)
+                r.now.in_para = true
+                r.put(std.bytes.of_str("Picture: ${r.caption}"))
+                r.f.para(.Paragraph, "")
+                if began { r.f.end() }
+            }
+            r.picture = false
+        },
+        _ => {}
+    }
+    if f.began {
+        r.f.end()
+        r.space = f.space
+    }
+    r.now = f.up
+}
+
+priv fn Reader.read_again(mut r: Reader, f: Frame, mut at: u64) {
+    r.reread += at - f.from
+    if r.reread > MAX_REREAD {
+        r.f.full = true
+        return
+    }
+    at = f.from
+    r.again = .Some(f.again - 1)
+}
+
+/// How often a row or a cell is to be read after this time.
+priv fn Reader.repeats(mut r: Reader, given: Option<i64>, most: i64) -> u32 {
+    if std.mem.take(mut r.again) is .Some(n) { return n }
+    std.num.clamp(given ?? 1, 1, most).to_u32() - 1
+}
+
+/// Starts text that is not part of the paragraph around it.
+fn Reader.begin(mut r: Reader, purpose: docread.flow.Purpose) -> bool {
+    r.f.begin(purpose, docread.flow.Look { link: r.now.link })
+    r.now = Context { gone: r.now.gone, paper: if !r.spots.is_empty() { r.now.paper } else if r.s.tinted { UNKNOWN } else { WHITE } }
+    r.space = true
+    true
+}
+
+/// Takes in what a shape, whose start tag is at `from`, says about the text in it.
+priv fn Reader.behind(mut r: Reader, d: [u8], t: docread.markup.Token, from: u64) {
+    if r.now.gone is .None { r.now.gone = r.unseen(d, t) }
+    r.now.paper = UNKNOWN
+    let family = if t.raw(d, CLASS).len > 0 { "presentation" } else { "graphic" }
+    if r.s.find(r.part, family, t.value(d, STYLE_NAME)) is .Some(i) {
+        r.now.look = r.s.list[i].look
+        if r.s.list[i].fill >= 0 { r.now.paper = r.s.list[i].fill }
+    }
+    if r.spots.lookup(from) is .Some(spot) { r.judge(spot) }
+}
+
+priv fn Reader.start_para(mut r: Reader, d: [u8], t: docread.markup.Token) {
+    r.now.in_para = true
+    r.space = true
+    if t.name == docread.markup.code("h") {
+        r.now.heading = std.num.clamp(t.int(d, OUTLINE) ?? t.int(d, LEVEL) ?? 1, 1, 10).to_u8()
+        r.now.unnumbered = is(d, t, IS_LIST_HEADER, "true")
+        if is(d, t, RESTART, "true") { r.headings[r.now.heading.to_u64() - 1] = std.num.clamp((t.int(d, START_VALUE) ?? 1) - 1, 0, 1_000_000).to_u32() }
+    }
+    let .Some(i) = r.s.find(r.part, "paragraph", t.value(d, STYLE_NAME)) else { return }
+    let s = r.s.list.view_of()[i]
+    r.now.look = r.now.look.under(s.look)
+    if s.fill != UNSET && s.fill != CLEAR { r.now.paper = s.fill }
+    r.now.code = s.code
+    if s.title && r.now.heading == 0 { r.now.heading = 1 }
+    if r.now.depth > 0 && r.now.list is .None && s.list != "" { r.now.list = r.s.find_list(r.part, s.list) }
+}
+
+/// Whether the paragraph, whose start tag ends at `at`, has a field that hides it.
+priv fn Reader.is_hidden_para(mut r: Reader, d: [u8], t: docread.markup.Token, at: u64) -> bool {
+    if r.reread > MAX_REREAD { return false }
+    let end = std.bytes.find(d, at, d.len, if t.name == docread.markup.code("h") { b"</text:h>" } else { b"</text:p>" })
+    r.reread += end - at
+    let field = std.bytes.find(d, at, end, HIDDEN_PARAGRAPH)
+    if field >= end { return false }
+    is(d, docread.markup.next(d, mut field), IS_HIDDEN, "true")
+}
+
+const HIDDEN_PARAGRAPH: [u8] = b"<text:hidden-paragraph"
+
+/// Ends the paragraph, and gives it the number that it has in its list.
+priv fn Reader.end_para(mut r: Reader) {
+    let c = r.now
+    let kind: docread.model.BlockKind = .Paragraph
+    let label = ""
+    // Headings are all in one list, also when the file puts each in one of its own.
+    let outlined = c.heading > 0 && r.part == TEXT_PART && (!c.item || c.list == r.s.outline)
+    if c.item && c.depth > 0 && !outlined {
+        let n = std.num.min(c.depth, LEVELS) - 1
+        let deep = std.num.min(n, 8).to_u8()
+        kind = .Item { level: deep, number: 0 }
+        if c.list is .Some(l) {
+            let level = r.s.levels[l][n]
+            count(mut r.counts, n, level.start)
+            label = r.s.label(l, n, r.counts)
+            if level.format is .None { kind = .Paragraph }
+            if level.format is .Decimal && c.heading == 0 && label.trim() == "${r.counts[n]}${r.s.words(level.after).trim()}" && r.counts[n] > 0 {
+                kind = docread.model.BlockKind.Item { level: deep, number: r.counts[n] }
+                label = ""
+            }
+        }
+    } else if outlined && !c.unnumbered { if r.s.outline is .Some(l) {
+        let n = c.heading.to_u64() - 1
+        count(mut r.headings, n, r.s.levels[l][n].start)
+        label = r.s.label(l, n, r.headings)
+    } }
+    if c.heading > 0 { kind = docread.model.BlockKind.Heading { level: std.num.min(c.heading, 6) } } else if kind is .Paragraph && c.code { kind = .Code }
+    if r.title { kind = docread.model.BlockKind.Heading { level: 1 } } else if r.notes { kind = .Note }
+    r.f.para(kind, label.trim())
+}
+
+/// Counts one more at level `n`, which starts all levels below it anew.
+priv fn count(mut counts: [u32; 10], n: u64, start: u32) {
+    counts[n] = if counts[n] == 0 { start } else { counts[n] + 1 }
+    for k in n + 1..LEVELS { counts[k] = 0 }
+}
+
+priv fn Reader.start_list(mut r: Reader, d: [u8], t: docread.markup.Token) {
+    let own = r.s.find_list(r.part, t.value(d, STYLE_NAME))
+    if own is .Some(_) { r.now.list = own }
+    let goes_on = is(d, t, CONTINUE, "true")
+    if r.now.depth == 0 {
+        r.list_id = t.value(d, ID)
+        let before = r.lists.lookup(t.value(d, CONTINUE_LIST))
+        if before is .Some(c) { r.counts = c } else if !(goes_on && r.last_list == r.now.list) { r.counts = [0; 10] }
+    } else if !goes_on { for k in r.now.depth..LEVELS { r.counts[k] = 0 } }
+    r.now.depth += 1
+    r.now.item = false
+}
+
+/// False if nothing in the cell is to be read.
+priv fn Reader.start_cell(mut r: Reader, d: [u8], t: docread.markup.Token, from: u64, mut f: Frame) -> bool {
+    if !r.f.in_table() { return false }
+    let more = r.repeats(t.int(d, COLUMNS_REPEATED), MAX_REPEATED_COLUMNS)
+    if t.name == docread.markup.code("covered-table-cell") {
+        // Cells under one that spans columns are part of that. Cells under one that spans rows are blank.
+        let under = std.num.min(r.covered, more + 1)
+        r.covered -= under
+        for _ in under..more + 1 {
+            r.f.cell(1)
+            r.f.end_cell()
+        }
+        return false
+    }
+    let span = std.num.clamp(t.int(d, COLUMNS_SPANNED) ?? 1, 1, MAX_REPEATED_COLUMNS).to_u32()
+    r.covered = span - 1
+    f.from = from
+    f.again = more
+    r.value = t.value(d, docread.markup.code(if t.raw(d, docread.markup.code("value-type")) == b"date" { "date-value" } else { "value" }))
+    r.f.cell(span)
+    r.now = Context { gone: r.now.gone, look: r.now.look, paper: r.now.paper }
+    if r.s.find(r.part, "table-cell", t.value(d, STYLE_NAME)) is .Some(i) {
+        let fill = r.s.list[i].fill
+        if fill != UNSET && fill != CLEAR { r.now.paper = fill }
+    }
+    true
+}
+
+/// Adds characters of the file, where blanks that follow each other count as one.
+priv fn Reader.characters(mut r: Reader, d: [u8], t: docread.markup.Token) {
+    let out: Vec<u8> = []
+    let space = r.space
+    squeeze(d, t, mut space, mut out)
+    r.put(out)
+    r.space = space
+}
+
+/// Adds the characters of `t` to `out`. `space` tells that the text so far ends in a blank, and that more of them do not show.
+priv fn squeeze(d: [u8], t: docread.markup.Token, mut space: bool, mut out: Vec<u8>) {
+    let all = std.bytes.Bytes.new()
+    t.text(d, mut all)
+    for c in all.view_of() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if !space { out.push(' ') }
+            space = true
+        } else {
+            out.push(c)
+            space = false
+        }
+    }
+}
+
+/// Adds text to the paragraph.
+priv fn Reader.put(mut r: Reader, text: [u8]) {
+    if !r.now.in_para || text.len == 0 { return }
+    r.space = false
+    r.size += text.len
+    let l = r.now.look
+    if r.why() is .Some(w) { r.f.hide(w, text) } else {
+        r.f.text(text, docread.flow.Look { bold: l.bold == .Some(true), italic: l.italic == .Some(true), struck: l.struck == .Some(true), link: r.now.link })
+    }
+}
+
+/// Whether the letters of a shape, whose start tag ends at `at`, are drawn in the colour of the shape.
+priv fn is_word_art(d: [u8], at: u64) -> bool {
+    let end = std.bytes.find(d, at, std.num.min(at + 4_096, d.len), b"</draw:custom-shape")
+    std.bytes.find(d, at, end, b"text-path=\"true\"") < end
+}
+
+/// Why nobody can see the next text.
+priv fn Reader.why(r: Reader) -> Option<docread.model.Why> {
+    let l = r.now.look
+    if r.now.gone is .Some(_) { return r.now.gone }
+    if l.hidden == .Some(true) { return .Some(.Marked) }
+    if l.size is .Some(s) { if s <= 2.0 { return .Some(.Tiny) } }
+    let paper = if l.paper >= 0 || l.paper == UNKNOWN { l.paper } else { r.now.paper }
+    if l.ink >= 0 && paper >= 0 { if docread.opc.near(l.ink.to_u32(), paper.to_u32()) { return .Some(.Faint) } }
+    .None
+}
+
+/// Whether an address leads out of the file.
+priv fn is_outside(url: str) -> bool { url.contains(":") || url.starts_with("/") || url.starts_with("..") }
+
+/// Reads a formula or a chart from its own part. Other embedded documents are left out.
+priv fn Reader.object(mut r: Reader, url: str) {
+    let path = if url.starts_with("./") { url[2..].clone() } else { url.clone() }
+    let data: Option<Vec<u8>> = if r.part == OBJECT_PART { .None } else { r.objects.remove(path) }
+    let .Some(xml) = data else {
+        r.left_out = true
+        return
+    }
+    let at: u64 = 0
+    let from: u64 = 0
+    let t = docread.markup.next(xml, mut at)
+    while !(t.kind is .Eof || t.kind is .Broken) && t.name != MATH && t.name != CHART {
+        from = at
+        t = docread.markup.next(xml, mut at)
+    }
+    if t.name == MATH && t.kind is .Start { r.formula(xml, mut at) } else if t.name == CHART && t.kind is .Start {
+        let (part, now) = (r.part, r.now)
+        let began = now.in_para && r.begin(.Box)
+        r.part = OBJECT_PART
+        r.walk(xml, mut from, false)
+        r.part = part
+        r.now = now
+        if began { r.f.end() }
+    } else { r.left_out = true }
+}
+
+/// Adds the text of a formula, whose start tag was just read.
+priv fn Reader.formula(mut r: Reader, d: [u8], mut at: u64) {
+    let text = text_of(d, mut at)
+    let space = r.space
+    if r.now.in_para { r.put(std.bytes.of_str(text)) } else {
+        r.now.in_para = true
+        r.put(std.bytes.of_str(text))
+        r.now.in_para = false
+        r.f.para(.Paragraph, "")
+    }
+    r.space = space && text == ""
+}
+
+/// The text of an element whose start tag was just read, without the blanks between tags.
+priv fn text_of(d: [u8], mut at: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 1
+    while depth > 0 {
+        let from = at
+        let t = docread.markup.next(d, mut at)
+        match t.kind {
+            .Text | .Cdata => if !std.bytes.trim_ascii(d[from..at]).is_empty() { t.text(d, mut out) },
+            // The source of a formula in the language of the program.
+            .Start => if t.name == docread.markup.code("annotation") { docread.markup.skip(d, mut at) } else { depth += 1 },
+            .End => depth -= 1,
+            .Empty => {}
+            _ => depth = 0,
+        }
+    }
+    out.into_str_lossy()
+}

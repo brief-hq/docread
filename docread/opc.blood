@@ -21,10 +21,12 @@ pub enum Error {
     WrongFormat
     /// Needs a password.
     Encrypted
+    /// Locked by copy protection, which only the shop's own programs open.
+    Protected
     /// An Office 97-2003 file, or another OLE file.
     Legacy
     /// The ZIP container is damaged or over a limit.
-    Zip { error: zip.Error }
+    Zip { error: docread.unzip.Error }
     /// A part isn't well-formed XML in UTF-8 or UTF-16.
     BadXml
     TooDeep
@@ -39,6 +41,8 @@ pub enum Warning {
     Truncated
     /// A slide, sheet or chart is missing or damaged. The others are still there.
     DamagedPart
+    /// Something readable was left out, such as an embedded or a linked file.
+    LeftOut
 }
 
 /// A document and what to know about it.
@@ -52,11 +56,19 @@ pub fn warn(mut list: Vec<Warning>, w: Warning) {
 }
 
 pub struct Package {
-    archive: zip.Archive
-    options: zip.Options
+    file: docread.unzip.File
     limits: Limits
+    /// Bytes that may still be unpacked.
     left: u64
+    /// Whether each entry was read before.
+    seen: Vec<bool>
 }
+
+/// XML seldom packs to less than a hundredth. A small file that unpacks to far more than this is meant to cost time.
+const MAX_BARE: u64 = 67_108_864
+const MAX_RATIO: u64 = 100
+/// What reading a part costs besides its size.
+const PART_COST: u64 = 256
 
 @derive(Eq)
 pub struct Rel {
@@ -73,59 +85,84 @@ pub fn Package.open(data: [u8], limits: Limits) -> Package fails { Error } {
         fail .Legacy
     }
     if !data.starts_with(b"PK") { fail .WrongFormat }
-    let options = zip.Options {
-        max_entries: limits.entries, max_archive_bytes: std.u64.MAX, max_entry_bytes: std.u64.MAX,
-        max_inflated_bytes: std.u64.MAX, max_inflate_bytes: limits.part_bytes, validate_paths: false,
-    }
-    let archive = zip.Archive.from_bytes_with(data[..end_of(data)], options) catch { e => fail Error.Zip { error: e } }
-    Package { archive, options, limits, left: limits.total_bytes }
+    let file = docread.unzip.File.open(data, limits.entries) catch { e => fail Error.Zip { error: e } }
+    let seen: Vec<bool> = Vec.filled(file.entries.len(), false)
+    Package { file, limits, left: std.num.min(limits.total_bytes, MAX_BARE + data.len * MAX_RATIO), seen }
 }
 
-/// Where the archive ends. A few stray bytes after it, such as a line break, are common in files from the web.
-priv fn end_of(data: [u8]) -> u64 {
-    for tail in 0u64..17 {
-        if data.len < tail + 22 { break }
-        let at = data.len - tail - 22
-        if data[at..].starts_with(b"PK\x05\x06") && data[at + 20] == 0 && data[at + 21] == 0 { return at + 22 }
-    }
-    data.len
+/// Each place, hidden text and block takes about 100 bytes, however short the text.
+const MAX_PLACES: u64 = 2_000_000
+
+/// Whether nothing more should be added to `b`, which may have `text_bytes` of text.
+pub fn is_full(b: docread.model.Builder, text_bytes: u64) -> bool {
+    b.size() > text_bytes || b.spots.len() + b.hidden.len() + b.blocks.len() > MAX_PLACES
 }
 
-/// The part called `name` as UTF-8, or `.None`. Part names ignore ASCII case.
+/// Why the main part cannot be read when there is none.
+pub fn Package.missing(p: Package) -> Error { if p.file.damaged { Error.Zip { error: .Unreadable } } else { .WrongFormat } }
+
+/// Whether something in the container was wrong, so that what was read may not be all of it.
+pub fn Package.is_damaged(p: Package) -> bool { p.file.damaged || p.left == 0 }
+
+/// The part called `name` as valid UTF-8, or `.None`. Part names ignore ASCII case. Of a damaged part, what can be saved.
 pub fn Package.part(mut p: Package, name: str) -> Option<Vec<u8>> fails { Error } {
-    let found = p.archive.find(name)
-    if found is .None {
-        let entries = p.archive.entries()
-        for i in 0..entries.len {
-            // Some programs write Windows paths.
-            if std.text.eq_ignore_ascii_case(entries[i].path.replace("\\", "/"), name) {
-                found = .Some(i)
-                break
-            }
-        }
-    }
-    let .Some(i) = found else { return .None }
-    let raw = p.archive.bytes_at(i, p.options) catch { e => fail Error.Zip { error: e } }
-    if raw.len() > p.left { fail .TooLarge }
-    p.left -= raw.len()
+    let .Some(raw) = p.raw(name)? else { return .None }
     .Some(to_utf8(move raw)?)
 }
 
+/// The same for a part that is not text.
+pub fn Package.raw(mut p: Package, name: str) -> Option<Vec<u8>> fails { Error } {
+    let .Some(i) = p.file.find(name) else { return .None }
+    let most = std.num.min(p.limits.part_bytes, p.left)
+    let read = try p.file.read(i, most)
+    // A failure is work too, and a part that many others name is read for each of them.
+    let size = match read {
+        .Ok(raw) => raw.len(),
+        .Err(e) => if e is .TooLarge { most } else { std.num.min(p.file.entries[i].packed, p.file.data.len) * 64 },
+    }
+    p.left -= std.num.min(p.left, PART_COST + size * (if p.seen[i] { 4 } else { 1 }))
+    p.seen[i] = true
+    match read {
+        .Ok(raw) => .Some(raw),
+        .Err(e) => match e {
+            .Encrypted => fail .Encrypted,
+            .TooLarge => fail .TooLarge,
+            _ => fail Error.Zip { error: e },
+        },
+    }
+}
+
 /// The relationships of the part called `name`, or of the whole package for "".
-pub fn Package.rels(mut p: Package, name: str) -> Vec<Rel> fails { Error } {
+pub fn Package.rels(mut p: Package, name: str) -> Vec<Rel> fails { Error } { p.related(name, false)? }
+
+/// Longer addresses never become links.
+const MAX_ADDRESS: u64 = 2_000
+/// Many links may share one address, and each takes a copy. All of them in a document take at most this many bytes.
+const MAX_LINKED: u64 = 16_777_216
+
+/// The addresses outside the package that the part called `name` refers to, by relationship id.
+pub fn Package.links(mut p: Package, name: str) -> Map<str, str> fails { Error } {
+    let out: Map<str, str> = Map.new()
+    for r in p.related(name, true)? { if r.target.len() <= MAX_ADDRESS { out.insert(r.id.clone(), r.target.clone()) } }
+    out
+}
+
+priv fn Package.related(mut p: Package, name: str, outside: bool) -> Vec<Rel> fails { Error } {
     let cut = name.len()
     while cut > 0 && name.byte(cut - 1) != '/' { cut -= 1 }
     let dir: str = name[..cut].clone()
+    let path = "${dir}_rels/${name[cut..]}.rels"
+    let .Some(data) = p.part(path)? else { return [] }
+    let t = Tree.salvage(move data, p.limits)?
+    if t.cut { p.file.damaged = true }
     let out: Vec<Rel> = []
-    let .Some(data) = p.part("${dir}_rels/${name[cut..]}.rels")? else { return out }
-    let t = Tree.parse(move data, p.limits)?
     let n = t.first(0)
     while n != 0 {
-        if t.named(n, "Relationship") && t.attr(n, "TargetMode") != "External" {
+        if t.named(n, "Relationship") && (t.attr(n, "TargetMode") == "External") == outside {
             let kind = t.attr(n, "Type")
             let at = kind.len()
             while at > 0 && kind.byte(at - 1) != '/' { at -= 1 }
-            out.push(Rel { id: t.attr(n, "Id"), kind: kind[at..].clone(), target: resolve(dir, t.attr(n, "Target")) })
+            out.push(Rel { id: t.attr(n, "Id"), kind: kind[at..].clone(), target: if outside { t.attr(n, "Target") } else { resolve(dir, t.attr(n, "Target")) } })
         }
         n = t.next(n)
     }
@@ -138,19 +175,27 @@ pub fn of_kind(rels: Vec<Rel>, kind: str) -> str {
     ""
 }
 
-/// The path of the part with this relationship id, or "".
-pub fn with_id(rels: Vec<Rel>, id: str) -> str {
-    for r in rels { if r.id == id { return r.target.clone() } }
-    ""
+/// The paths of parts by relationship id.
+pub fn by_id(rels: Vec<Rel>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for r in rels { if !out.contains(r.id) { out.insert(r.id.clone(), r.target.clone()) } }
+    out
 }
 
-/// Turns UTF-16 into UTF-8 and drops a byte order mark.
-priv fn to_utf8(move raw: Vec<u8>) -> Vec<u8> fails { Error } {
-    if raw.len() < 4 { return raw }
-    if raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { return raw[3..].to_vec() }
+/// `raw`, or if it isn't valid, the same with U+FFFD for what is wrong. Readers count on it: they note where things are in
+/// the text, and replacing anything later would move them.
+fn valid(move raw: Vec<u8>) -> Vec<u8> {
+    if (try std.bytes.validate_utf8(raw)) is .Ok(_) { return raw }
+    std.bytes.of_str(std.text.from_utf8_lossy(raw))
+}
+
+/// Turns UTF-16 into UTF-8 and drops a byte order mark. The result is always valid.
+fn to_utf8(move raw: Vec<u8>) -> Vec<u8> fails { Error } {
+    if raw.len() < 4 { return valid(move raw) }
+    if raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { return valid(raw[3..].to_vec()) }
     let high: u64 = if (raw[0] == 0xFE && raw[1] == 0xFF) || (raw[0] == 0 && raw[1] == '<') { 0 }
         else if (raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == '<' && raw[1] == 0) { 1 }
-        else { return raw }
+        else { return valid(move raw) }
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let lead: u32 = 0
     let i: u64 = if raw[0] >= 0xFE { 2 } else { 0 }
@@ -173,7 +218,7 @@ priv fn to_utf8(move raw: Vec<u8>) -> Vec<u8> fails { Error } {
 }
 
 /// Joins `target` to `dir` and removes `.` and `..`.
-priv fn resolve(dir: str, target: str) -> str {
+fn resolve(dir: str, target: str) -> str {
     let full = if target.starts_with("/") { target.clone() } else { "$dir$target" }
     let kept: Vec<str> = []
     for s in full.split("/") {
@@ -204,93 +249,137 @@ pub fn step(mut s: xml.Scanner) -> Option<xml.Token> fails { Error } {
     }
 }
 
+/// An element, or text.
+@derive(Copy)
 struct Node {
-    token: xml.Token
+    /// From `docread.markup.code`, or 0 for text.
+    name: u64
+    kind: docread.markup.Kind
+    from: u32
+    to: u32
+    rest: u32
     /// 0 when there is none, because the root is nobody's child.
-    first: u64
-    next: u64
+    first: u32
+    next: u32
 }
 
 /// A small XML document. Nodes are numbered, and the root is 0.
 /// Names are compared without their prefix: the strict and the usual vocabularies differ only in the address.
 pub struct Tree {
-    scanner: xml.Scanner
+    data: Vec<u8>
     nodes: Vec<Node>
+    /// The data was cut short or badly nested, and this is what came before.
+    pub cut: bool
 }
 
 pub fn Tree.parse(move data: Vec<u8>, limits: Limits) -> Tree fails { Error } {
-    let t = Tree { scanner: scan(data), nodes: [] }
+    let t = Tree.salvage(move data, limits)?
+    if t.cut { fail .BadXml }
+    t
+}
+
+/// Like `parse`, but keeps what came before a fault, if that is anything.
+pub fn Tree.salvage(move data: Vec<u8>, limits: Limits) -> Tree fails { Error } {
+    if data.len() >= 0xFFFF_FFFF { fail .TooLarge }
+    let nodes: Vec<Node> = []
+    let d = data.view_of()
     // The open elements, and the last child of each.
-    let open: Vec<(u64, u64)> = []
-    while step(mut t.scanner)? is .Some(token) {
-        let starts = token.kind is .StartTag || token.kind is .EmptyTag
-        if token.kind is .EndTag {
-            let n = open.len()
-            if n == 0 { fail .BadXml }
-            let b = t.scanner.buffer()
-            if t.nodes[open[n - 1].0].token.qualified(b) != token.qualified(b) { fail .BadXml }
-            open.truncate(n - 1)
-            continue
-        }
-        if !starts && !(token.kind is .Text || token.kind is .Cdata) { continue }
+    let open: Vec<(u32, u32)> = []
+    let at: u64 = 0
+    let cut = false
+    loop {
+        let t = docread.markup.next(d, mut at)
         let n = open.len()
-        let id = t.nodes.len()
-        if n == 0 {
-            if !starts { continue }
-            if id > 0 { fail .BadXml }
-        } else {
-            if open[n - 1].1 == 0 { t.nodes[open[n - 1].0].first = id } else { t.nodes[open[n - 1].1].next = id }
-            open[n - 1] = (open[n - 1].0, id)
+        match t.kind {
+            .Eof | .Broken => {
+                cut = n > 0 || t.kind is .Broken
+                break
+            }
+            .End => {
+                if n == 0 || nodes[open[n - 1].0.to_u64()].name != t.name {
+                    cut = true
+                    break
+                }
+                open.truncate(n - 1)
+                continue
+            }
+            .Text | .Cdata => if n == 0 { continue },
+            _ => {}
         }
-        t.nodes.push(Node { token, first: 0, next: 0 })
-        if token.kind is .StartTag {
+        let id = nodes.len().to_u32()
+        if n == 0 {
+            if id > 0 {
+                cut = true
+                break
+            }
+        } else {
+            let (parent, last) = open[n - 1]
+            if last == 0 { nodes[parent.to_u64()].first = id } else { nodes[last.to_u64()].next = id }
+            open[n - 1] = (parent, id)
+        }
+        nodes.push(Node { name: t.name, kind: t.kind, from: t.from.to_u32(), to: t.to.to_u32(), rest: t.rest.to_u32(), first: 0, next: 0 })
+        if t.kind is .Start {
             if n >= limits.depth { fail .TooDeep }
             open.push((id, 0))
         }
     }
-    if open.len() > 0 || t.nodes.is_empty() { fail .BadXml }
-    t
+    if nodes.is_empty() { fail .BadXml }
+    Tree { data, nodes, cut }
 }
 
-pub fn Tree.first(t: Tree, n: u64) -> u64 { t.nodes[n].first }
+pub fn Tree.first(t: Tree, n: u64) -> u64 { t.nodes[n].first.to_u64() }
 
-pub fn Tree.next(t: Tree, n: u64) -> u64 { t.nodes[n].next }
+pub fn Tree.next(t: Tree, n: u64) -> u64 { t.nodes[n].next.to_u64() }
 
-priv fn Tree.is_text(t: Tree, n: u64) -> bool { t.nodes[n].token.kind is .Text || t.nodes[n].token.kind is .Cdata }
+priv fn Tree.is_text(t: Tree, n: u64) -> bool { t.nodes[n].name == 0 }
+
+priv fn Tree.token(t: Tree, n: u64) -> docread.markup.Token {
+    let x = t.nodes[n]
+    docread.markup.Token { kind: x.kind, has_x: false, name: x.name, prefix: 0, from: x.from.to_u64(), to: x.to.to_u64(), rest: x.rest.to_u64() }
+}
 
 /// The local name of an element, or "" for text.
 pub fn Tree.name(t: Tree, n: u64) -> str {
     if t.is_text(n) { return "" }
-    std.text.from_utf8_lossy(t.nodes[n].token.local(t.scanner.buffer()))
+    let all = t.data.view_of()[t.nodes[n].from.to_u64() + 1..t.nodes[n].rest.to_u64()]
+    let colon = std.bytes.find_byte(all, 0, all.len, ':')
+    std.text.from_utf8_lossy(if colon < all.len { all[colon + 1..] } else { all })
 }
 
-pub fn Tree.named(t: Tree, n: u64, name: str) -> bool { !t.is_text(n) && t.nodes[n].token.named(t.scanner.buffer(), name) }
+@inline
+pub fn Tree.named(t: Tree, n: u64, name: str) -> bool { t.nodes[n].name == docread.markup.code(name) }
 
 /// The first child called `name`, or 0. Looking inside 0 finds nothing, so that lookups can follow each other.
+@inline
 pub fn Tree.child(t: Tree, n: u64, name: str) -> u64 {
     if n == 0 { return 0 }
     t.root_child(n, name)
 }
 
 /// Like `child`, for the root.
-pub fn Tree.root_child(t: Tree, n: u64, name: str) -> u64 {
-    let c = t.first(n)
-    while c != 0 && !t.named(c, name) { c = t.next(c) }
+@inline
+pub fn Tree.root_child(t: Tree, n: u64, name: str) -> u64 { t.find_child(n, docread.markup.code(name)) }
+
+priv fn Tree.find_child(t: Tree, n: u64, name: u64) -> u64 {
+    let c = t.nodes[n].first.to_u64()
+    while c != 0 && t.nodes[c].name != name { c = t.nodes[c].next.to_u64() }
     c
 }
 
 /// The attribute with local name `name`, or "".
 pub fn Tree.attr(t: Tree, n: u64, name: str) -> str {
-    let b = t.scanner.buffer()
-    if t.nodes[n].token.attr(b, name) is .Some(a) { a.value(b) } else { "" }
+    if t.is_text(n) { return "" }
+    t.token(n).value(t.data, docread.markup.code(name))
 }
 
 /// The attribute with a prefix, such as `r:id`, next to one without.
 pub fn Tree.prefixed(t: Tree, n: u64, name: str) -> str {
-    let b = t.scanner.buffer()
-    let attrs = t.nodes[n].token.attrs(b)
-    while attrs.next(b) is .Some(a) {
-        if a.prefix(b).len > 0 && a.named(b, name) { return a.value(b) }
+    if t.is_text(n) { return "" }
+    let d = t.data.view_of()
+    let token = t.token(n)
+    let at = token.rest
+    while token.next_attr(d, mut at) is .Some(a) {
+        if a.prefix != 0 && a.name == docread.markup.code(name) { return xml.decode(d[a.from..a.to]) }
     }
     ""
 }
@@ -298,7 +387,7 @@ pub fn Tree.prefixed(t: Tree, n: u64, name: str) -> str {
 /// An attribute that holds a whole number.
 pub fn Tree.int(t: Tree, n: u64, name: str) -> Option<i64> {
     if n == 0 { return .None }
-    (try std.num.parse_i64(t.attr(n, name))).ok()
+    docread.markup.number(t.attr(n, name))
 }
 
 pub fn Tree.flag(t: Tree, n: u64, name: str) -> bool {
@@ -309,9 +398,7 @@ pub fn Tree.flag(t: Tree, n: u64, name: str) -> bool {
 pub fn Tree.push_text(t: Tree, n: u64, mut out: std.bytes.Bytes) {
     let c = t.first(n)
     while c != 0 {
-        let token = t.nodes[c].token
-        let b = t.scanner.buffer()
-        if token.kind is .Cdata { out.push_bytes(token.content(b)) } else if token.kind is .Text { xml.decode_into(token.content(b), mut out) }
+        if t.is_text(c) { t.token(c).text(t.data, mut out) }
         c = t.next(c)
     }
 }
@@ -361,13 +448,23 @@ pub fn take_shapeless(mut text: Vec<u8>) -> str {
 /// Every element called `name` inside `n`, in document order, without looking inside the ones it finds.
 pub fn Tree.all(t: Tree, n: u64, name: str) -> Vec<u64> {
     let out: Vec<u64> = []
+    let wanted = docread.markup.code(name)
     let open: Vec<u64> = []
-    if t.first(n) != 0 { open.push(t.first(n)) }
-    while open.len() > 0 {
-        let top = open.len() - 1
-        let c = open[top]
-        if t.next(c) != 0 { open[top] = t.next(c) } else { open.truncate(top) }
-        if t.named(c, name) { out.push(c) } else if t.first(c) != 0 { open.push(t.first(c)) }
+    let c = t.first(n)
+    loop {
+        if c == 0 {
+            if open.is_empty() { break }
+            c = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            continue
+        }
+        let x = t.nodes[c]
+        if x.name == wanted { out.push(c) } else if x.first != 0 {
+            if x.next != 0 { open.push(x.next.to_u64()) }
+            c = x.first.to_u64()
+            continue
+        }
+        c = x.next.to_u64()
     }
     out
 }
@@ -379,4 +476,50 @@ pub fn near(a: u32, b: u32) -> bool {
         if x.abs() > 8 { return false }
     }
     true
+}
+
+/// A file inside a package, such as the workbook behind a chart, or a page or document that Word shows as part of its text.
+pub struct Embedded {
+    /// Without folders.
+    pub name: str
+    pub media: str
+    /// What the package claims.
+    pub size: u64
+    at: u64
+}
+
+/// The ends of names of files that someone may want to read, and their types.
+const READABLE: [(str, str); 19] = [
+    ("html", "text/html"), ("htm", "text/html"), ("xhtml", "application/xhtml+xml"), ("mht", "multipart/related"), ("mhtml", "multipart/related"),
+    ("rtf", "application/rtf"), ("txt", "text/plain"), ("csv", "text/csv"), ("pdf", "application/pdf"), ("doc", "application/msword"),
+    ("xls", "application/vnd.ms-excel"), ("ppt", "application/vnd.ms-powerpoint"),
+    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"), ("docm", "application/vnd.ms-word.document.macroEnabled.12"),
+    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"), ("xlsm", "application/vnd.ms-excel.sheet.macroEnabled.12"),
+    ("xlsb", "application/vnd.ms-excel.sheet.binary.macroEnabled.12"),
+    ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"), ("eml", "message/rfc822"),
+]
+
+/// The files inside a package, in the order it lists them. Nothing is unpacked.
+pub fn embedded(data: [u8], limits: Limits) -> Vec<Embedded> {
+    let out: Vec<Embedded> = []
+    let .Some(f) = (try docread.unzip.File.open(data, limits.entries)).ok() else { return out }
+    for i in 0..f.entries.len() {
+        let path = f.entries[i].path.clone()
+        let low = std.text.ascii_lower_str(path)
+        let at = path.len()
+        while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+        let media = ""
+        for r in READABLE { if low.ends_with(".${r.0}") { media = r.1.clone() } }
+        if at == path.len() || media == "" && !low.contains("/embeddings/") || low.ends_with(".rels") { continue }
+        out.push(Embedded { name: path[at..].clone(), media, size: f.entries[i].size, at: i })
+    }
+    out
+}
+
+/// The bytes of one of them, by its place among `embedded`.
+pub fn embedded_file(data: [u8], index: u64, limits: Limits) -> Option<Vec<u8>> {
+    let all = embedded(data, limits)
+    if index >= all.len() { return .None }
+    let .Some(f) = (try docread.unzip.File.open(data, limits.entries)).ok() else { return .None }
+    (try f.read(all[index].at, limits.part_bytes)).ok()
 }

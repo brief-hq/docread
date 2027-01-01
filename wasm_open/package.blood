@@ -1,0 +1,9 @@
+/// The WebAssembly build of `docread` for OpenDocument and RTF. Not part of the library.
+Package {
+    name: "docread_wasm_open"
+    src: "."
+    entry: "docread_wasm_open.root"
+    caps: []
+    ffi: Ffi { symbols: ["docread_read", "docread_text"] }
+    deps: [Dep { name: "docread", caps: [] }]
+}
