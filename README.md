@@ -1,3 +1,5 @@
+![docread: reads documents for an AI](demo/banner.png)
+
 # docread
 
 Reads PDF, Word, PowerPoint and Excel files for search and AI agents: as Markdown, with the place of every line, and with
@@ -42,8 +44,8 @@ like headings. **About 1 in 6 of those is wrong**, so it is off unless you ask.
 `docread.wasm` reads most files. `docread-cjk.wasm` adds tables for Chinese, Japanese and Korean PDFs whose fonts do not
 say what their characters are (390 KB with Brotli, 497 KB gzip): `load(new URL('./js/docread-cjk.wasm', import.meta.url))`.
 
-**Try it:** run `python3 -m http.server` in this folder and open `http://localhost:8000/demo/`. Drop in a file to see what
-an AI would read in it, where each line came from, and what is hidden. The file stays in the browser.
+**Try it:** https://brief-hq.github.io/docread/demo/. Drop in a file to see what an AI would read in it, where each line came
+from, and what is hidden. The file stays in the browser: the page is not allowed to talk to any other server.
 
 From Blood:
 
@@ -56,6 +58,9 @@ Then `docread.read(data, docread.Limits {})` and `docread.text(data, docread.Lim
 
 **Coming from 0.1:** `read` now returns the structured document. What it used to return is `text`, with the same output.
 The code `legacy-doc` is now `legacy-office`, and `maxTextBytes` is `maxBytes`, which counts the whole result.
+
+**Goes with** [passages](https://github.com/brief-hq/passages), which cuts the Markdown for search and says what changed between
+two versions, and [verbatim](https://github.com/brief-hq/verbatim), which checks that what an AI quotes is really there.
 
 ## Build and test
 
