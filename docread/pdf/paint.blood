@@ -152,9 +152,12 @@ fn keep_colours(mut doc: Doc, o: Obj, mut out: Vec<u32>) -> bool {
     doc.room += table.len()
     if !(parts == 1 || parts == 3 || parts == 4) { return false }
     let n = parts.to_u64()
+    let last = std.num.min(doc.resolve(a[2]).uint() ?? 255, 255)
     for i in 0..256u64 {
         let one: Vec<Item> = []
-        for k in i * n..i * n + n { one.push(.Num(if k < table.len() { table[k].to_f64() / 255.0 } else { 0.0 })) }
+        // Numbers past the last colour stand for that.
+        let at = std.num.min(i, last) * n
+        for k in at..at + n { one.push(.Num(if k < table.len() { table[k].to_f64() / 255.0 } else { 0.0 })) }
         out.push(mix(one, parts))
     }
     true

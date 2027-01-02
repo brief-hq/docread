@@ -346,25 +346,55 @@ priv fn renumbered(palette: Vec<u8>, first: f64, last: f64, most: u64) -> Vec<u8
 priv fn Doc.looks_the_same(mut doc: Doc, o: Obj) -> bool {
     let .Arr(a) = o else { return false }
     if a.len() < 4 { return false }
-    let how = doc.resolve(a[3])
+    let parts = space_parts(mut doc, doc.resolve(a[2])).to_u64()
+    doc.only_value(doc.resolve(a[3]), parts, 0) is .Some(_)
+}
+
+/// What the function gives for every strength, from 0 to 1, if that is about the same for all.
+priv fn Doc.only_value(mut doc: Doc, how: Obj, parts: u64, depth: u64) -> Option<Vec<f64>> {
     let d = how.clone().to_dict()
+    let range = match doc.get(d, "Range") { .Arr(r) => [doc.resolve(x).num() ?? 0.0 for x in r], _ => [] }
     match doc.get(d, "FunctionType").uint() ?? 9 {
         2 => {
             let (none, full) = (doc.get(d, "C0"), doc.get(d, "C1"))
-            let (.Arr(x), .Arr(y)) = (none, full) else { return false }
-            for i in 0..std.num.min(x.len(), y.len()) { if ((doc.resolve(x[i]).num() ?? 0.0) - (doc.resolve(y[i]).num() ?? 1.0)).abs() > 0.06 { return false } }
-            x.len() > 0 && x.len() == y.len()
+            let (.Arr(x), .Arr(y)) = (none, full) else { return .None }
+            if x.is_empty() || x.len() != y.len() { return .None }
+            let out: Vec<f64> = []
+            for i in 0..x.len() {
+                let (low, high) = (kept_in(doc.resolve(x[i]).num() ?? 0.0, range, i), kept_in(doc.resolve(y[i]).num() ?? 1.0, range, i))
+                if (low - high).abs() > 0.06 { return .None }
+                out.push(low)
+            }
+            .Some(out)
+        }
+        // Several, each for a part of the way.
+        3 => {
+            let .Arr(all) = doc.get(d, "Functions") else { return .None }
+            if all.is_empty() || all.len() > 16 || depth > 2 { return .None }
+            let first = doc.only_value(doc.resolve(all[0]), parts, depth + 1)?
+            for f in all {
+                let other = doc.only_value(doc.resolve(f), parts, depth + 1)?
+                if other.len() != first.len() { return .None }
+                for i in 0..first.len() { if (other[i] - first[i]).abs() > 0.06 { return .None } }
+            }
+            .Some(first)
         }
         0 => {
-            let parts = space_parts(mut doc, doc.resolve(a[2])).to_u64()
-            if doc.get(d, "BitsPerSample").uint() != .Some(8) || parts == 0 || parts > 4 { return false }
-            let .Stream { dict, at, id } = how else { return false }
+            if doc.get(d, "BitsPerSample").uint() != .Some(8) || parts == 0 || parts > 4 { return .None }
+            let .Stream { dict, at, id } = how else { return .None }
             let table = doc.stream_data(dict, at, id)
-            for i in parts..table.len() { if (table[i].to_i64() - table[i % parts].to_i64()).abs() > 15 { return false } }
-            table.len() > parts
+            if table.len() < parts { return .None }
+            for i in parts..table.len() { if (table[i].to_i64() - table[i % parts].to_i64()).abs() > 15 { return .None } }
+            .Some([table[i].to_f64() / 255.0 for i in 0..parts])
         }
-        _ => false,
+        _ => .None,
     }
+}
+
+/// Part `i` of a colour, brought into what the function may give.
+priv fn kept_in(v: f64, range: Vec<f64>, i: u64) -> f64 {
+    let x = if range.len() >= 2 * i + 2 { std.f64.min(std.f64.max(v, range[2 * i]), range[2 * i + 1]) } else { v }
+    std.f64.clamp(x, 0.0, 1.0)
 }
 
 /// Red, green and blue of the colours that the colour space `o` numbers.

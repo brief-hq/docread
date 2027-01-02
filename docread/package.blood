@@ -1,7 +1,7 @@
 /// `docread`: Markdown and plain text from PDF, Office and OpenDocument files, mail, web pages and books, with the place of every line. No capabilities, no unsafe code, no FFI.
 Package {
     name: "docread"
-    version: "0.3.0"
+    version: "0.4.0"
     src: "."
     caps: []
     deps: [Dep { name: "zip", source: .Blood }, Dep { name: "xml", source: .Blood }]

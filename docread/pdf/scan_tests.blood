@@ -162,7 +162,7 @@ priv fn packed_as(more: str) -> (u64, u64, Vec<u8>) {
 
 test "numbered colours come in the order of the samples, in files of every kind" {
     for kind in ["", "/Filter/DCTDecode", "/Filter/JPXDecode"] {
-        let (wide, flipped, colours) = packed_as("$kind/ColorSpace[/Indexed/DeviceGray 255<FF00FF80>]/Decode[3 0]")
+        let (wide, flipped, colours) = packed_as("$kind/ColorSpace[/Indexed/DeviceGray 3<FF00FF80>]/Decode[9 0]")
         assert wide == 2 && flipped == 0 && colours.len() == 768
         // The lowest sample stands for the last of the four colours, and the highest for the first.
         assert colours[0] == 0x80 && colours[765] == 0xFF
@@ -171,8 +171,12 @@ test "numbered colours come in the order of the samples, in files of every kind"
 
 test "an ink that leaves no trace makes a picture of one colour" {
     for kind in ["", "/Filter/DCTDecode", "/Filter/JPXDecode"] {
-        for (ends, wide) in [("/C0[1]/C1[1]", 1u64), ("/C0[1]/C1[0]", 2)] {
-            assert packed_as("$kind/ColorSpace[/Separation/Spot/DeviceGray<</FunctionType 2/Domain[0 1]/N 1$ends>>]").0 == wide
+        let white = "<</FunctionType 2/Domain[0 1]/N 1/C0[1]/C1[1]>>"
+        for (how, wide) in [
+            ("/FunctionType 2/N 1/C0[1]/C1[1]", 1u64), ("/FunctionType 2/N 1/C0[1]/C1[0]", 2), ("/FunctionType 2/N 1/C0[1]/C1[9]", 1),
+            ("/FunctionType 2/N 1/C0[1]/C1[0]/Range[1 1]", 1), ("/FunctionType 3/Functions[$white$white]/Bounds[.5]/Encode[0 1 0 1]", 1),
+        ] {
+            assert packed_as("$kind/ColorSpace[/Separation/Spot/DeviceGray<</Domain[0 1]$how>>]").0 == wide
         }
     }
 }
@@ -182,8 +186,8 @@ test "a picture that cannot be handed out is a layer all the same, and a line sa
     m.with_picture(m.stream("/Type/XObject/Subtype/Image/Width 0/Height 1", "a"), "600 0 0 800 0 0 cm /X Do")
     let s = packed(m, 1)
     assert nth(s, 2) == 1 && layer(s, 0).1 == [NO, 0xFFFF_FFFE, 0, 0]
-    for partial in [false, true] {
-        let limits = Limits { found: [Found { partial, ..line("Seen", 200.0) }] }
+    for (partial, said) in [(false, "Seen"), (true, "Seen"), (true, "")] {
+        let limits = Limits { found: [Found { partial, ..line(said, 200.0) }] }
         let r = read(m.build(Shape {}), limits)?
         assert (r.warnings.find { w => w is .LeftOut } is .Some(_)) == partial
     }

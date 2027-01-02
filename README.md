@@ -26,8 +26,8 @@ What a file is comes from its content, never from its name.
   listed with the reason. So are deleted text, hidden rows and slides, and letters without a shape. Text like this can carry
   instructions meant for an AI.
 - **Fast.** 10 to 20 times faster than the usual JavaScript readers (table below).
-- **Small.** One file for everything is 529 KB with Brotli (671 KB gzip). The loader can fetch only the part a file needs:
-  165 to 220 KB.
+- **Small.** One file for everything is 538 KB with Brotli (683 KB gzip). The loader can fetch only the part a file needs:
+  165 to 221 KB.
 - **Contained.** It has no access to files, the network or the clock, and the compiler checks that.
 
 ## Use
@@ -72,13 +72,13 @@ const { markdown } = docread.read(bytes);
 
 | File | Reads | gzip | Brotli |
 |---|---|---|---|
-| `docread.wasm` | everything | 671 KB | 529 KB |
-| `docread-pdf.wasm` | PDF | 209 KB | 171 KB |
-| `docread-office.wasm` | `.docx`, `.xlsx`, `.xlsb`, `.pptx` and their kin, CSV and TSV | 268 KB | 220 KB |
+| `docread.wasm` | everything | 683 KB | 538 KB |
+| `docread-pdf.wasm` | PDF | 221 KB | 181 KB |
+| `docread-office.wasm` | `.docx`, `.xlsx`, `.xlsb`, `.pptx` and their kin, CSV and TSV | 268 KB | 221 KB |
 | `docread-old.wasm` | `.doc`, `.xls`, `.ppt`, RTF | 205 KB | 165 KB |
 | `docread-open.wasm` | OpenDocument | 212 KB | 178 KB |
 | `docread-web.wasm` | web pages, mail, EPUB | 238 KB | 199 KB |
-| `docread-cjk.wasm` | everything, and older East Asian encodings | 775 KB | 613 KB |
+| `docread-cjk.wasm` | everything, and older East Asian encodings | 787 KB | 621 KB |
 
 `docread-cjk.wasm` also knows the older encodings of Chinese, Japanese and Korean, which PDFs, mail and old Office files may
 use without saying what their characters are. `load({ file, cjk: true })` gets it. A build can use at most 1 GiB of memory; a
@@ -89,7 +89,8 @@ from, and what is hidden. The file stays in the browser: the page is not allowed
 
 ### Scanned pages
 
-docread does not read pictures of text, but it works with a program that does. It says which pages of a PDF are only
+docread does not read pictures of text, but it works with a program that does, such as
+[scanread](https://github.com/brief-hq/scanread). It says which pages of a PDF are only
 pictures, hands out those pictures with their places on the page, and takes the lines that were read from them:
 
 ```js
@@ -100,13 +101,13 @@ for (const page of docread.scanned(bytes)) {            // [3, 4, 9]
 const { markdown } = docread.read(bytes, { found });     // the lines are in the Markdown, each with its place
 ```
 
-Limit how many pages you read: a small file can have thousands. Any reader works that gives `{ page, text, box, turn }`. The lines go through the same steps as the text of the file, so
-paragraphs and tables are put together from them too. What `scan` gives is described in `docread/pdf/scan.blood`.
+Limit how many pages you read: a small file can have thousands. Any reader works that gives `{ page, text, box, turn }`. The
+lines go through the same steps as the text of the file, so paragraphs and tables are put together from them too. What `scan` gives is described in `docread/pdf/scan.blood`.
 
 From Blood:
 
 ```sh
-blood pkg add github:brief-hq/docread@v0.3.0 --path docread
+blood pkg add github:brief-hq/docread@v0.4.0 --path docread
 ```
 
 Then `docread.read(data, docread.Limits {})` and `docread.text(data, docread.Limits {})`, or one format on its own, such as
@@ -200,14 +201,14 @@ These formats are a usual way to attack a program, so a file is taken to be host
 - **Every size in a file is a claim.** There are limits on unpacked size, entries, nesting, cells and work, for the whole file
   and not only for each part. A file that reaches one sets `truncated`.
 - **One file at a time.** After each file, the memory is put back to how it was before the next one is read.
-- **Tested by breaking files.** The last run before this release damaged files of every kind 3.6 million times. None crashed the
+- **Tested by breaking files.** Before version 0.3, files of every kind were damaged 3.6 million times. None crashed the
   reader. Two reviews then attacked it on purpose, and found small files that crashed it or kept it busy for minutes, and ways to
   hide text or to forge a link. What they found is fixed, or listed in `SECURITY.md`. Of the files made to be slow, none of up
-  to 1 MB now takes more than about 2.5 seconds; larger ones can take 5.
+  to 1 MB now takes more than about 2.5 seconds; larger ones can take 5. The code for scanned pages, new in 0.4, was attacked in three more rounds.
 
 ## What it does not do
 
-- No OCR. A scanned page is counted in `scannedPages` and gives no text.
+- No OCR of its own. Without another program, a scanned page is counted in `scannedPages` and gives no text.
 - It is not a security filter. It finds the usual ways to hide text, not all of them, and text in plain view can carry
   instructions too. `SECURITY.md` lists what it is known to miss. A few finds are harmless, such as labels that a chart
   draws over.
