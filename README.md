@@ -116,7 +116,7 @@ Any reader works that gives `{ page, text, box, turn }`, and if it can, `faint` 
 From Blood:
 
 ```sh
-blood pkg add github:brief-hq/docread@v0.4.0 --path docread
+blood pkg add github:brief-hq/docread@v0.4.1 --path docread
 ```
 
 Then `docread.read(data, docread.Limits {})` and `docread.text(data, docread.Limits {})`, or one format on its own, such as

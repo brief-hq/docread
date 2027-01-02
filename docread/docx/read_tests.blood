@@ -289,3 +289,10 @@ test "a part that ends inside its page size, and sizes beyond all numbers, are r
         assert read(packed([("word/document.xml", "<w:document $W><w:body>$shape$end")]), Limits {})?.document.text == "a\n"
     }
 }
+
+test "a part with nothing in it is not damaged" {
+    for body in ["<w:p/>", p("a")] {
+        let r = whole(body, "", [("comments", "<w:comments $W/>"), ("footnotes", "<w:footnotes $W/>")])?
+        assert r.warnings.is_empty()
+    }
+}

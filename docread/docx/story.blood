@@ -190,6 +190,7 @@ fn Story.read(mut s: Story, d: [u8], root: u64, limits: Limits) fails { Error } 
                     s.bind(t, d)
                     if t.name != root || s.space(t.prefix) != .Word { fail .NotDocx }
                     s.push(t, .Plain, 0, false)
+                    if t.kind == .Empty { s.close() }
                 } else { s.open(t, d, mut at) }
                 if s.frames.len() > limits.depth || s.bindings.len() > MAX_BINDINGS { fail .TooDeep }
             }
