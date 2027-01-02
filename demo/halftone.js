@@ -29,19 +29,22 @@ const WIDE = .72, FOLD = .15;
 /** A sheet of paper with a beam at `beam` (0 top, 1 bottom) that shows what is written in the colour of the paper. */
 export function sheet(width, height, beam) {
   const turn = -.13, c = Math.cos(turn), s = Math.sin(turn), h = height * .84, w = h * WIDE;
+  // The beam lights up as it gets to the paper, and goes out behind it.
+  const power = Math.min(1, Math.max(0, 1 - Math.max(-beam, beam - 1) / .08));
   return (x, y) => {
     const a = x - width / 2, b = y - height / 2, u = (a * c + b * s) / w + .5, v = (b * c - a * s) / h + .5;
-    const near = v - beam, glow = Math.exp(-near * near * 900);
+    const near = v - beam, glow = power * Math.exp(-near * near * 900);
     // How far from the right edge, and how far past the crease.
     const right = (1 - u) * WIDE, past = (FOLD - right - v) * Math.SQRT1_2;
     if (u < 0 || v < 0 || v > 1 || right < 0 || past > 0) {
-      const off = Math.max(-u, u - 1, v < FOLD ? past / WIDE : 0) / .14;
-      return glow > .1 && off < 1 ? [0, glow * .55 * (1 - off)] : null;
+      // Beside the paper the beam goes on as bright as on it, and fades evenly.
+      const off = Math.max(-u, u - 1, v < FOLD ? past / WIDE : 0, 0) / .24;
+      return glow > .02 && off < 1 ? [0, glow * .8 * (1 - off) ** 1.5] : null;
     }
     // The flap shows the back of the paper: bright at the crease, darker to its tip, with a shadow under it.
     const out = Math.max(right, v) - FOLD;
     if (out < 0) return past > -.005 ? [1, glow * .8] : [.98 + past * 3.6, glow * .8];
-    const shade = out < .03 && right < FOLD + .03 && v < FOLD + .03 ? .12 + .88 * (out / .03) ** 2 : 1;
+    const shade = out < .035 ? .45 + .55 * out / .035 : 1;
     const light = (.94 - .5 * u * u - .32 * v + .05 * Math.sin(v * 9 + u * 4)) * shade;
     if (inside(SECRET, u, v)) { const shown = beam > v ? Math.max(0, 1 - (beam - v) * .55) : glow; return [light, shown]; }
     return [inside(LINES, u, v) ? .05 : light, glow * .8];
