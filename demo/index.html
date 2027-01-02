@@ -5,10 +5,10 @@
 <!-- The page may load only its own files and talk to no other server, so an opened file cannot leave the computer. -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'">
 <title>docread: what an AI reads in your file</title>
-<meta name="description" content="Open a PDF, Word, Excel, PowerPoint, OpenDocument, mail or other file to see its text as an AI gets it, where each line came from, and what is hidden in it.">
+<meta name="description" content="Open a PDF, Word, Excel, PowerPoint, OpenDocument, mail, web page or book to see its text as an AI gets it, where each line came from, and what is hidden in it.">
 <meta name="theme-color" content="#0a0a0a">
 <meta property="og:title" content="docread: what an AI reads in your file">
-<meta property="og:description" content="Text, structure, places and hidden text from PDF, Word, PowerPoint and Excel. Written in Blood.">
+<meta property="og:description" content="Text, structure, places and hidden text from PDF, Office, OpenDocument, mail, web pages and books. Written in Blood.">
 <meta property="og:image" content="https://brief-hq.github.io/docread/demo/banner.png">
 <link rel="icon" href="icon.svg">
 <link rel="preload" href="fonts/anton.woff2" as="font" type="font/woff2" crossorigin>
@@ -80,10 +80,11 @@
 <section class="row" aria-labelledby="family">
   <div>
     <h2 id="family">goes with</h2>
-    <p class="soft">three small libraries. none of them can touch your files, the network or the clock.</p>
+    <p class="soft">four small libraries. none of them can touch your files, the network or the clock.</p>
   </div>
   <ul class="family">
     <li><a href="https://github.com/brief-hq/docread">docread</a> turns a file into text that knows its place.</li>
+    <li><a href="https://github.com/brief-hq/scanread">scanread</a> reads scanned pages for docread. printed text, not handwriting.</li>
     <li><a href="https://github.com/brief-hq/passages">passages</a> cuts that text for search, and says what changed between two versions.</li>
     <li><a href="https://github.com/brief-hq/verbatim">verbatim</a> checks that what an AI quotes is really there.</li>
   </ul>
