@@ -158,6 +158,48 @@ pub fn answer_text(r: std.Result<Text, Error>, mut out: [u8]) -> i32 {
 /// The bytes of an attached file, or -6 if there is none with this number.
 pub fn answer_attachment(r: Option<Vec<u8>>, mut out: [u8]) -> i32 {
     let .Some(x) = r else { return -6 }
+    give(x, mut out)
+}
+
+/// Page numbers, each in 32 bits, as `answer` gives them back.
+pub fn answer_scanned(data: [u8], mut out: [u8]) -> i32 {
+    let pages = pdf.scanned(data) catch {
+        pdf.Error.Encrypted => return Error.NeedsPassword.number()
+        _ => return Error.Damaged.number()
+    }
+    let bytes: Vec<u8> = []
+    for p in pages { bytes.push_u32_le(p.to_u32()) }
+    give(bytes, mut out)
+}
+
+/// What `pdf.scan` gives, or -6 if there is no page with this number.
+pub fn answer_scan(data: [u8], page: u32, mut out: [u8]) -> i32 {
+    let scan = pdf.scan(data, page.to_u64()) catch {
+        pdf.Error.Encrypted => return Error.NeedsPassword.number()
+        _ => return Error.Damaged.number()
+    }
+    answer_attachment(scan, mut out)
+}
+
+/// Lines that were read from pictures. For each: page, left, top, right, bottom (as floats), quarter turns (and 4 more if it is faint, and 8 if the page shows more than was read), length and text.
+pub fn found(data: [u8]) -> Vec<pdf.Found> {
+    let out: Vec<pdf.Found> = []
+    let r = std.bytes.Reader.new(data)
+    while next_found(mut r) is .Some(f) { out.push(f) }
+    out
+}
+
+priv fn next_found(mut r: std.bytes.Reader) -> Option<pdf.Found> {
+    let page = r.u32_le()?.to_u64()
+    let (x0, y0, x1, y1) = (measure(mut r)?, measure(mut r)?, measure(mut r)?, measure(mut r)?)
+    let way = r.u32_le()?
+    let length = r.u32_le()?.to_u64()
+    .Some(pdf.Found { page, text: std.text.from_utf8_lossy(r.take(length)?), x0, y0, x1, y1, turn: (way & 3).to_u8(), faint: way & 4 > 0, partial: way & 8 > 0 })
+}
+
+priv fn measure(mut r: std.bytes.Reader) -> Option<f64> { .Some(std.f32.from_bits(r.u32_le()?).to_f64()) }
+
+priv fn give(x: [u8], mut out: [u8]) -> i32 {
     if x.len() <= out.len() { std.slice.copy_bytes(mut out[0..x.len()], x) }
     length(x.len(), out.len())
 }

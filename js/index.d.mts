@@ -44,7 +44,7 @@ export interface Notes {
   unknownCharacters: number;
   /** Reading stopped at a limit, so the end is missing. */
   truncated: boolean;
-  /** Something readable was left out: a damaged part or an embedded file, and for `text` of Word files also charts. */
+  /** Something readable was left out: a damaged part, an embedded file or part of a scanned page, and for `text` of Word files also charts. */
   leftOut: boolean;
 }
 
@@ -73,7 +73,27 @@ export interface PlainText extends Notes {
   pages: number;
 }
 
+/** A line that an OCR program read from the picture of a page. */
+export interface Found {
+  /** Counted from 1. */
+  page: number;
+  text: string;
+  /** Left, top, right and bottom in points, from the top left corner of the page as it is shown. */
+  box: [number, number, number, number];
+  /** Quarter turns against the clock from text that runs to the right. */
+  turn?: 0 | 1 | 2 | 3;
+  /** Its letters are hardly darker or lighter than what is behind them. It is listed as hidden. */
+  faint?: boolean;
+  /** The page shows more than could be read, or something that may hide the line. It sets `leftOut`. */
+  partial?: boolean;
+}
+
 export interface Options {
+  /**
+   * PDF only: what was read from the pages that are pictures, in reading order. It becomes part of the text, with tables and
+   * positions like the rest, except where the file has text of its own.
+   */
+  found?: Found[];
   /** The longest result to accept, in bytes. 128 MB unless set. */
   maxBytes?: number;
   /**
@@ -98,6 +118,10 @@ export interface Docread {
    * tells it apart.
    */
   text(bytes: Uint8Array | ArrayBuffer, options?: Options): PlainText;
+  /** The pages of a PDF that are pictures with no text behind them, counted from 1. Empty for other files. */
+  scanned(bytes: Uint8Array | ArrayBuffer, options?: Options): number[];
+  /** The pictures of such a page and where they go, packed as the `scanread` library takes them. */
+  scan(bytes: Uint8Array | ArrayBuffer, page: number, options?: Options): Uint8Array;
   /** The bytes of an attached file, by its place in `attachments`. `read` takes them like any other file. */
   attachment(bytes: Uint8Array | ArrayBuffer, index: number, options?: Options): Uint8Array;
 }

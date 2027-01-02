@@ -13,6 +13,8 @@ pub struct Limits {
     pub bookmarks: bool = true
     /// Whether `read` also takes lines for headings by how they are set. About 1 in 6 of those is wrong.
     pub guess_headings: bool = false
+    /// What was read from the pages that are pictures (see `scanned`), in reading order.
+    pub found: Vec<Found> = []
 }
 
 @derive(Eq)
@@ -43,10 +45,12 @@ pub fn text(data: [u8], limits: Limits) -> Text fails { Error } {
     let lines: Vec<Vec<Line>> = []
     let warnings: Vec<Warning> = []
     let scanned: u64 = 0
-    let left_out = doc.has_more()
+    let left_out = doc.has_more() || is_partial(limits.found)
     let size: u64 = 0
+    let lines_of = by_page(limits.found, pages.len())
     for page in pages {
         let found = page_text(mut doc, mut fonts, page, false)
+        add_found(mut found, limits.found, lines_of[lines.len() + 1], mut doc.work)
         if found.spans.is_empty() && found.image { scanned += 1 }
         if found.comments.len() > 0 { left_out = true }
         size += found.bytes.len()
