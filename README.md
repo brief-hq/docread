@@ -20,8 +20,8 @@ What a file is comes from its content, never from its name.
 
 **Alpha, not for production.** Blood is pre-alpha and makes no compatibility promise. Built and tested with 0.0.29.
 
-- **Structure.** Headings, lists, tables, code and notes come out as Markdown. In PDFs it finds three out of four table cells,
-  where markitdown finds 42% and pdf-parse 11% (table below).
+- **Structure.** Headings, lists, tables, code and notes come out as Markdown. It reads tables in PDFs about seven times
+  better than pdf-parse, and best of the readers we tried that use no trained model for it (table below).
 - **Places.** Every line and table cell knows its page and box, its sheet, row and column, or its slide, so an
   answer can point to its source.
 - **Hidden text.** White on white, painted over, outside the page, too small to read: it is kept out of the Markdown and
@@ -198,19 +198,24 @@ recalculates and prints instructions of fields, so it is not always right where 
 For PDFs, [olmOCR-bench](https://huggingface.co/datasets/allenai/olmOCR-bench) has tests that people checked. These are the
 results on the half of its files that was kept aside while docread's PDF reader was written:
 
-| | Table cells found | and with the right neighbours | Headers and footers kept out | Reading order | Text present |
+| | Tables read correctly | Table cells found | Headers and footers kept out | Reading order | Text present |
 |---|---|---|---|---|---|
-| **docread** | 75% | 65% | 71% | 75% | 80% |
-| pymupdf4llm 2.3 | 82% | 74% | 33% | 72% | 58% |
-| markitdown 0.1.10 | 42% | 26% | 29% | 51% | 51% |
-| pdfplumber 0.11.11 | 40% | 34% | 28% | 10% | 19% |
-| pdf-parse | 11% | 10% | 34% | 74% | 82% |
+| **docread** | 65% | 75% | 71% | 75% | 80% |
+| pymupdf4llm 2.3, with trained models | 74% | 82% | 33% | 72% | 58% |
+| markitdown 0.1.10 | 26% | 42% | 29% | 51% | 51% |
+| pdfplumber 0.11.11 | 34% | 40% | 28% | 10% | 19% |
+| pdf-parse | 10% | 11% | 34% | 74% | 82% |
 | PDF.js, pypdf 7.4.2 | none | none | 34% | 74% | 82% |
 
-So the difference is in the structure. The plain words are as good as those of PDF.js, pdf-parse and pypdf, no better, and
-pymupdf4llm is better at tables. Each reader gives its best here: the tables of pdf-parse and pdfplumber come from their own table
-functions. pymupdf4llm ran without an OCR engine. A page that a reader can't read fails its tests. We saw the totals of this half
-a few times during the work, so it is not fully blind. On all 747 pages docread has 77%, 68%, 75%, 74% and 84%.
+A table is read correctly when a value is in a cell of its own with the right ones next to it, counted over 468 values.
+
+pymupdf4llm is better at tables. It runs small neural networks for the page layout and the table grid, and takes about 285 MB with
+what it needs. docread has no model, only rules, in half a megabyte.
+
+The plain words are as good as those of PDF.js, pdf-parse and pypdf, no better. Each reader gives its best here: the tables
+of pdf-parse and pdfplumber come from their own table functions. pymupdf4llm ran without an OCR engine. A page that a reader
+can't read fails its tests. We saw the totals of this half a few times during the work, so it is not fully blind. On all 747
+pages docread has 68%, 77%, 75%, 74% and 84%.
 
 For Word there is no such difference: of the 291,587 words that LibreOffice finds in 94 files from the web, docread misses 762 and
 mammoth 843.
