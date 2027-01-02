@@ -4,10 +4,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- The page may load only its own files and talk to no other server, so an opened file cannot leave the computer. -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'">
-<title>docread: what an AI reads in your file</title>
-<meta name="description" content="Open a PDF, Word, Excel, PowerPoint, OpenDocument, mail, web page or book to see its text as an AI gets it, where each line came from, and what is hidden in it.">
+<title>docread: what your code gets from your file</title>
+<meta name="description" content="Open a PDF, Word, Excel, PowerPoint, OpenDocument, mail, web page or book to see its text as a program gets it, where each line came from, and what is hidden in it.">
 <meta name="theme-color" content="#0a0a0a">
-<meta property="og:title" content="docread: what an AI reads in your file">
+<meta property="og:title" content="docread: what your code gets from your file">
 <meta property="og:description" content="Text, structure, places and hidden text from PDF, Office, OpenDocument, mail, web pages and books. Written in Blood.">
 <meta property="og:image" content="https://brief-hq.github.io/docread/demo/banner.png">
 <link rel="icon" href="icon.svg">
@@ -32,7 +32,7 @@
 
 <section id="hero">
   <div>
-    <p class="lead">see what an <mark>AI reads</mark> in your file.<br>every line with its <mark>place</mark>.<br>and the text <mark>you can't see</mark>.</p>
+    <p class="lead">see what your <mark>code gets</mark> from your file.<br>every line with its <mark>place</mark>.<br>and the text <mark>you can't see</mark>.</p>
     <p class="soft"><b>alpha.</b> PDF, Word, Excel, PowerPoint, OpenDocument, mail, web pages, books. from 1987 to today. the file stays on your computer.</p>
     <div class="pick">
       <label class="file">open a file<input id="file" type="file" accept=".pdf,.docx,.docm,.dotx,.doc,.pptx,.pptm,.ppt,.xlsx,.xlsm,.xlsb,.xls,.csv,.tsv,.odt,.ott,.ods,.odp,.odg,.fodt,.fods,.fodp,.rtf,.html,.htm,.mht,.eml,.mbox,.msg,.epub"></label>
@@ -61,6 +61,24 @@
   </div>
 </section>
 
+<section class="row" aria-labelledby="tables">
+  <div>
+    <h2 id="tables">tables stay tables</h2>
+    <p class="soft">table cells found in PDFs, on public test pages that people checked.</p>
+    <a href="https://github.com/brief-hq/docread#how-good-the-structure-is">how it was measured</a>
+  </div>
+  <table class="speed cells">
+    <thead><tr><th scope="col">reader</th><th scope="col">cells found</th><td></td></tr></thead>
+    <tbody>
+      <tr><th scope="row">pymupdf4llm</th><td><svg class="meter" role="img" aria-label="82%"><rect width="100%" height="100%" fill="url(#rest)"/><rect width="82%" height="100%" fill="url(#hatch)"/></svg></td><td>82%</td></tr>
+      <tr><th scope="row"><b>docread</b></th><td><svg class="meter" role="img" aria-label="75%"><rect width="100%" height="100%" fill="url(#rest)"/><rect width="75%" height="100%" fill="url(#done)"/></svg></td><td>75%</td></tr>
+      <tr><th scope="row">markitdown</th><td><svg class="meter" role="img" aria-label="42%"><rect width="100%" height="100%" fill="url(#rest)"/><rect width="42%" height="100%" fill="url(#hatch)"/></svg></td><td>42%</td></tr>
+      <tr><th scope="row">pdfplumber</th><td><svg class="meter" role="img" aria-label="40%"><rect width="100%" height="100%" fill="url(#rest)"/><rect width="40%" height="100%" fill="url(#hatch)"/></svg></td><td>40%</td></tr>
+      <tr><th scope="row">pdf-parse</th><td><svg class="meter" role="img" aria-label="11%"><rect width="100%" height="100%" fill="url(#rest)"/><rect width="11%" height="100%" fill="url(#hatch)"/></svg></td><td>11%</td></tr>
+    </tbody>
+  </table>
+</section>
+
 <section class="row" aria-labelledby="fast">
   <div>
     <h2 id="fast">really fast</h2>
@@ -86,7 +104,7 @@
     <li><a href="https://github.com/brief-hq/docread">docread</a> turns a file into text that knows its place.</li>
     <li><a href="https://github.com/brief-hq/scanread">scanread</a> reads scanned pages for docread. printed text, not handwriting.</li>
     <li><a href="https://github.com/brief-hq/passages">passages</a> cuts that text for search, and says what changed between two versions.</li>
-    <li><a href="https://github.com/brief-hq/verbatim">verbatim</a> checks that what an AI quotes is really there.</li>
+    <li><a href="https://github.com/brief-hq/verbatim">verbatim</a> checks that a quote is really there, such as one from an AI.</li>
   </ul>
 </section>
 

@@ -1,9 +1,9 @@
-![docread: reads documents for an AI](demo/banner.png)
+![docread: turns documents into text](demo/banner.png)
 
 # docread
 
-Reads documents for search and AI agents: as Markdown, with the place of every line, and with the text a person would not
-see listed apart. Written in [Blood](https://blood-lang.org), runs as WebAssembly in Node, browsers and workers.
+Turns documents into text that programs can use: as Markdown, with the place of every line, and with the text a person would not
+see listed apart. For search, imports, archives, comparing versions, pulling out data, or an AI. Written in [Blood](https://blood-lang.org), runs as WebAssembly in Node, browsers and workers.
 
 | | Reads |
 |---|---|
@@ -20,7 +20,8 @@ What a file is comes from its content, never from its name.
 
 **Alpha, not for production.** Blood is pre-alpha and makes no compatibility promise. Built and tested with 0.0.29.
 
-- **Structure.** Headings, lists, tables, code and notes come out as Markdown.
+- **Structure.** Headings, lists, tables, code and notes come out as Markdown. In PDFs it finds three out of four table cells,
+  where markitdown finds 42% and pdf-parse 11% (table below).
 - **Places.** Every line and table cell knows its page and box, its sheet, row and column, or its slide, so an
   answer can point to its source.
 - **Hidden text.** White on white, painted over, outside the page, too small to read: it is kept out of the Markdown and
@@ -85,7 +86,7 @@ const { markdown } = docread.read(bytes);
 use without saying what their characters are. `load({ file, cjk: true })` gets it. A build can use at most 1 GiB of memory; a
 file that needs more is refused as `damaged`.
 
-**Try it:** https://brief-hq.github.io/docread/demo/. Drop in a file to see what an AI would read in it, where each line came
+**Try it:** https://brief-hq.github.io/docread/demo/. Drop in a file to see what your code would get from it, where each line came
 from, and what is hidden. The file stays in the browser: the page is not allowed to talk to any other server.
 
 ### Scanned pages
@@ -189,17 +190,30 @@ recalculates and prints instructions of fields, so it is not always right where 
 
 | | Check | Result |
 |---|---|---|
-| PDF | olmOCR: page headers and footers kept out of the text | 538 of 712 (76%) |
-| | olmOCR: reading order | 622 of 841 (74%) |
-| | olmOCR: a table cell comes out as a cell | 724 of 941 (77%) |
-| | olmOCR: and with the right neighbours | 644 of 941 (68%) |
-| | Guessed headings that are right, one from each of 120 files, judged by hand | 104 of 120 (87%) |
+| PDF | Guessed headings that are right, one from each of 120 files, judged by hand | 104 of 120 (87%) |
 | `.docx` | Headings, against a separate calculation, 466 files | 1,200 of 1,201, and 22 extra |
 | `.doc` | Same number of headings, list items and table rows as in LibreOffice's `.docx` of the file, 444 files | 427, 435 and 424 |
 | `.ppt` | Same number of headings, list items and tables as in its `.pptx`, 184 files | 181, 179 and 182 |
 
-On the half of the olmOCR files that was kept aside while the PDF reader was written, the results are 71%, 75%, 76% and
-66%: expect those.
+For PDFs, [olmOCR-bench](https://huggingface.co/datasets/allenai/olmOCR-bench) has tests that people checked. These are the
+results on the half of its files that was kept aside while docread's PDF reader was written:
+
+| | Table cells found | and with the right neighbours | Headers and footers kept out | Reading order | Text present |
+|---|---|---|---|---|---|
+| **docread** | 75% | 65% | 71% | 75% | 80% |
+| pymupdf4llm 2.3 | 82% | 74% | 33% | 72% | 58% |
+| markitdown 0.1.10 | 42% | 26% | 29% | 51% | 51% |
+| pdfplumber 0.11.11 | 40% | 34% | 28% | 10% | 19% |
+| pdf-parse | 11% | 10% | 34% | 74% | 82% |
+| PDF.js, pypdf 7.4.2 | none | none | 34% | 74% | 82% |
+
+So the difference is in the structure. The plain words are as good as those of PDF.js, pdf-parse and pypdf, no better, and
+pymupdf4llm is better at tables. Each reader gives its best here: the tables of pdf-parse and pdfplumber come from their own table
+functions. pymupdf4llm ran without an OCR engine. A page that a reader can't read fails its tests. We saw the totals of this half
+a few times during the work, so it is not fully blind. On all 747 pages docread has 77%, 68%, 75%, 74% and 84%.
+
+For Word there is no such difference: of the 291,587 words that LibreOffice finds in 94 files from the web, docread misses 762 and
+mammoth 843.
 
 ### Hostile files
 
