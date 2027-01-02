@@ -21,15 +21,15 @@ What a file is comes from its content, never from its name.
 **Alpha, not for production.** Blood is pre-alpha and makes no compatibility promise. Built and tested with 0.0.29.
 
 - **Structure.** Headings, lists, tables, code and notes come out as Markdown. It reads tables in PDFs about seven times
-  better than pdf-parse, and best of the readers we tried that use no trained model for it (table below).
+  better than pdf-parse, and best of all the readers we tried, one with trained models included (table below).
 - **Places.** Every line and table cell knows its page and box, its sheet, row and column, or its slide, so an
   answer can point to its source.
 - **Hidden text.** White on white, painted over, outside the page, too small to read: it is kept out of the Markdown and
   listed with the reason. So are deleted text, hidden rows and slides, and letters without a shape. Text like this can carry
   instructions meant for an AI.
 - **Fast.** 10 to 20 times faster than the usual JavaScript readers (table below).
-- **Small.** One file for everything is 538 KB with Brotli (683 KB gzip). The loader can fetch only the part a file needs:
-  165 to 221 KB.
+- **Small.** One file for everything is 549 KB with Brotli (699 KB gzip). The loader can fetch only the part a file needs:
+  165 to 220 KB.
 - **Contained.** It has no access to files, the network or the clock, and the compiler checks that.
 
 ## Use
@@ -74,13 +74,13 @@ const { markdown } = docread.read(bytes);
 
 | File | Reads | gzip | Brotli |
 |---|---|---|---|
-| `docread.wasm` | everything | 683 KB | 538 KB |
-| `docread-pdf.wasm` | PDF | 221 KB | 181 KB |
-| `docread-office.wasm` | `.docx`, `.xlsx`, `.xlsb`, `.pptx` and their kin, CSV and TSV | 268 KB | 221 KB |
+| `docread.wasm` | everything | 699 KB | 549 KB |
+| `docread-pdf.wasm` | PDF | 235 KB | 192 KB |
+| `docread-office.wasm` | `.docx`, `.xlsx`, `.xlsb`, `.pptx` and their kin, CSV and TSV | 268 KB | 220 KB |
 | `docread-old.wasm` | `.doc`, `.xls`, `.ppt`, RTF | 205 KB | 165 KB |
 | `docread-open.wasm` | OpenDocument | 212 KB | 178 KB |
 | `docread-web.wasm` | web pages, mail, EPUB | 238 KB | 199 KB |
-| `docread-cjk.wasm` | everything, and older East Asian encodings | 787 KB | 621 KB |
+| `docread-cjk.wasm` | everything, and older East Asian encodings | 802 KB | 632 KB |
 
 `docread-cjk.wasm` also knows the older encodings of Chinese, Japanese and Korean, which PDFs, mail and old Office files may
 use without saying what their characters are. `load({ file, cjk: true })` gets it. A build can use at most 1 GiB of memory; a
@@ -116,11 +116,13 @@ Any reader works that gives `{ page, text, box, turn }`, and if it can, `faint` 
 From Blood:
 
 ```sh
-blood pkg add github:brief-hq/docread@v0.4.1 --path docread
+blood pkg add github:brief-hq/docread@v0.5.0 --path docread
 ```
 
 Then `docread.read(data, docread.Limits {})` and `docread.text(data, docread.Limits {})`, or one format on its own, such as
 `docread.pdf` or `docread.mail`.
+
+**Coming from 0.4:** nothing to change. Tables in PDFs are found more often, and less text of the page is taken for a header or footer.
 
 **Coming from 0.3:** nothing to change. New are `scanned`, `scan` and the option `found`, for scanned pages.
 
@@ -153,7 +155,7 @@ file, for the files that every reader in the row opens (`tools/speed.mjs`).
 | 95 Word files, 15 MB | 130 ms | 256 ms | mammoth 2,714 ms for text, 3,091 ms for HTML |
 | 140 small Excel files, 2.4 MB | 56 ms | 56 ms | read-excel-file 567 ms |
 
-They do not all do the same work: the PDF readers give text only, and read-excel-file gives rows.
+The times are those of 0.4. Since 0.5, Markdown from PDFs takes about 8% longer. They do not all do the same work: the PDF readers give text only, and read-excel-file gives rows.
 
 ### What opens
 
@@ -195,27 +197,31 @@ recalculates and prints instructions of fields, so it is not always right where 
 | `.doc` | Same number of headings, list items and table rows as in LibreOffice's `.docx` of the file, 444 files | 427, 435 and 424 |
 | `.ppt` | Same number of headings, list items and tables as in its `.pptx`, 184 files | 181, 179 and 182 |
 
-For PDFs, [olmOCR-bench](https://huggingface.co/datasets/allenai/olmOCR-bench) has tests that people checked. These are the
+For PDFs, [olmOCR-bench](https://huggingface.co/datasets/allenai/olmOCR-bench) has tests made from real pages. These are the
 results on the half of its files that was kept aside while docread's PDF reader was written:
 
 | | Tables read correctly | Table cells found | Headers and footers kept out | Reading order | Text present |
 |---|---|---|---|---|---|
-| **docread** | 65% | 75% | 71% | 75% | 80% |
-| pymupdf4llm 2.3, with trained models | 74% | 82% | 33% | 72% | 58% |
-| markitdown 0.1.10 | 26% | 42% | 29% | 51% | 51% |
-| pdfplumber 0.11.11 | 34% | 40% | 28% | 10% | 19% |
-| pdf-parse | 10% | 11% | 34% | 74% | 82% |
-| PDF.js, pypdf 7.4.2 | none | none | 34% | 74% | 82% |
+| **docread** | 77% | 84% | 70% | 84% | 92% |
+| pymupdf4llm 2.3, with trained models | 74% | 82% | 32% | 80% | 63% |
+| pdfplumber 0.11.11 | 34% | 40% | 27% | 12% | 24% |
+| markitdown 0.1.10 | 26% | 42% | 27% | 57% | 59% |
+| pdf-parse | 10% | 11% | 32% | 82% | 92% |
+| PDF.js, pypdf 7.4.2 | none | none | 32% | 82% | 92% |
 
-A table is read correctly when a value is in a cell of its own with the right ones next to it, counted over 468 values.
+A table is read correctly when a value is in a cell of its own with the right ones next to it, counted over 468 values. Text may
+differ by the few letters that each test allows.
 
-pymupdf4llm is better at tables. It runs small neural networks for the page layout and the table grid, and takes about 285 MB with
-what it needs. docread has no model, only rules, in half a megabyte.
+A second check, with other files: 80 real Word files with tables, printed to PDF by LibreOffice. Of 7,965 cells, docread has 81% with
+the right neighbours and pymupdf4llm 78%.
 
-The plain words are as good as those of PDF.js, pdf-parse and pypdf, no better. Each reader gives its best here: the tables
-of pdf-parse and pdfplumber come from their own table functions. pymupdf4llm ran without an OCR engine. A page that a reader
-can't read fails its tests. We saw the totals of this half a few times during the work, so it is not fully blind. On all 747
-pages docread has 68%, 77%, 75%, 74% and 84%.
+pymupdf4llm runs small neural networks for the page layout and the table grid, and takes about 285 MB with what it needs. docread
+has no model, only rules, in half a megabyte. The plain words are as good as those of PDF.js, pdf-parse and pypdf, no better.
+
+Each reader gives its best here: the tables of pdf-parse and pdfplumber come from their own table functions. pymupdf4llm ran without
+an OCR engine. A page that a reader can't read fails its tests. We saw the totals of this half a few times during the work, so it is
+not fully blind. Some of the benchmark's answers are wrong: of the 759 tests that no reader passes, we found 93. They count here
+all the same. On all 747 pages docread has 77%, 83%, 75%, 83% and 94%.
 
 For Word there is no such difference: of the 291,587 words that LibreOffice finds in 94 files from the web, docread misses 762 and
 mammoth 843.
@@ -243,7 +249,7 @@ These formats are a usual way to attack a program, so a file is taken to be host
 - It is not a security filter. It finds the usual ways to hide text, not all of them, and text in plain view can carry
   instructions too. `SECURITY.md` lists what it is known to miss. A few finds are harmless, such as labels that a chart
   draws over.
-- PDF: tables without lines are found by how their columns line up, and about 1 cell in 4 is missed. Formulas come out as
+- PDF: tables without lines are found by how their columns line up, and about 1 cell in 6 is missed. Formulas come out as
   loose characters.
 - PDF: fonts that carry no character information come out as unknown characters, where other readers print wrong letters.
 - Chinese, Japanese and Korean in older encodings need `docread-cjk.wasm`.

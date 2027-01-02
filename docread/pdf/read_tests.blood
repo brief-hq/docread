@@ -120,6 +120,120 @@ test "cells that wrap are one cell each, drawn from the top or by rows" {
     assert seen(sheet(rows, "", "")).text == want
 }
 
+/// Text at several places of one height.
+priv fn across(y: u32, cells: Vec<(u32, str)>) -> str {
+    let s = ""
+    for (x, t) in cells { s = "$s${put("F", 10, x, y, t)}" }
+    s
+}
+
+test "blanks within a piece of text part columns" {
+    let s = "${put("F", 10, 20, 300, "Apples      12")}${put("F", 10, 20, 288, "Pears      340")}${put("F", 10, 20, 276, "Plums      7")}"
+    assert seen(sheet(s, "", "")).text == "| Apples | 12 |\n| --- | --- |\n| Pears | 340 |\n| Plums | 7 |\n"
+}
+
+test "a cell as high as several rows goes to the first of them" {
+    // Lines around four rows, of which the first column has only the outer ones and one below its name.
+    let s = "20 300 m 320 300 l 20 280 m 320 280 l 120 260 m 320 260 l 120 240 m 320 240 l 20 220 m 320 220 l 20 300 m 20 220 l 120 300 m 120 220 l 220 300 m 220 220 l 320 300 m 320 220 l S\n"
+    s = "$s${across(285, [(25, "Group"), (125, "Name"), (225, "Sum")])}${put("F", 10, 25, 246, "First")}"
+    for i in 0..3u32 { s = "$s${across(265 - i * 20, [(125, "n$i"), (225, "1$i")])}" }
+    assert seen(sheet(s, "", "")).text == "| Group | Name | Sum |\n| --- | --- | --- |\n| First | n0 | 10 |\n| | n1 | 11 |\n| | n2 | 12 |\n"
+}
+
+test "names one space apart stand over their columns" {
+    let s = "${put("F", 10, 20, 300, "Group")}${put("F", 10, 120, 300, "Mean Score")}"
+    for i in 0..5u32 { s = "$s${across(288 - i * 12, [(20, "g$i"), (122, "1$i"), (151, "2$i")])}" }
+    assert seen(sheet(s, "", "")).text.starts_with("| Group | Mean | Score |\n| --- | --- | --- |\n| g0 | 10 | 20 |\n")
+}
+
+test "a caption between ruled lines starts another table" {
+    let lines = ""
+    let text = ""
+    for t in 0..2u32 {
+        let y = 340 - t * 90
+        for k in [0u32, 16, 60] { lines = "$lines 20 ${y - k} m 300 ${y - k} l S" }
+        text = "$text${put("F", 10, 20, y + 6, "Table ${t + 1}")}${across(y - 12, [(20, "Year"), (200, "Sales")])}${across(y - 28, [(20, "200$t"), (200, "1$t")])}${across(y - 40, [(20, "201$t"), (200, "2$t")])}"
+    }
+    assert seen(sheet("$lines\n$text", "", "")).text == "Table 1\n\n| Year | Sales |\n| --- | --- |\n| 2000 | 10 |\n| 2010 | 20 |\n\nTable 2\n\n| Year | Sales |\n| --- | --- |\n| 2001 | 11 |\n| 2011 | 21 |\n"
+}
+
+test "a table set sideways" {
+    let s = ""
+    for r in 0..4u32 { for c in 0..3u32 { s = "${s}BT /F 10 Tf 0 1 -1 0 ${100 + r * 12} ${40 + c * 80} Tm (r${r}c$c) Tj ET " } }
+    let d = seen(sheet(s, "", ""))
+    assert d.text.starts_with("| r0c0 | r0c1 | r0c2 |\n| --- | --- | --- |\n| r1c0 | r1c1 | r1c2 |\n")
+    // It is higher than wide on the page.
+    let p = d.blocks[0].place
+    assert p.x1 - p.x0 < 60.0 && p.y1 - p.y0 > 160.0
+}
+
+test "numbered steps, drawings and text with a hole in it are no tables" {
+    let steps = ""
+    for i in 1..6u32 { steps = "$steps${across(320 - i * 12, [(20, "$i:"), (50, "do step $i with care")])}" }
+    assert !seen(sheet(steps, "", "")).text.contains("|")
+    // Labels of boxes, no two of which line up.
+    let labels = ""
+    let y = 320
+    for (x, next) in [(20u32, 150u32), (47, 200), (31, 207), (66, 265), (25, 155), (58, 211)] {
+        labels = "$labels${across(y, [(x, "label"), (next, "other")])}"
+        y -= 24
+    }
+    assert !seen(sheet(labels, "", "")).text.contains("|")
+    let hole = ""
+    for a in ["some long text that goes on up to where", "picture and then goes on behind it with", "up to the end of what there is to say in"] {
+        hole = "$hole${across(y, [(20, a.clone()), (250, "the hole is for one")])}"
+        y -= 12
+    }
+    assert !seen(sheet(hole, "", "")).text.contains("|")
+}
+
+/// A PDF with a page of each text.
+priv fn sheets(pages: Vec<str>) -> str {
+    let kids = ""
+    let more = ""
+    for i in 0..pages.len() {
+        kids = "$kids ${10 + i * 2} 0 R"
+        more = "$more${10 + i * 2} 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 400 400]/Resources<</Font<</F 5 0 R/B 6 0 R>>>>/Contents ${11 + i * 2} 0 R>> endobj
+${11 + i * 2} 0 obj <</Length ${pages[i].len()}>> stream
+${pages[i]}
+endstream endobj
+"
+    }
+    sheet("", "", more).replace("/Count 1/Kids[3 0 R]", "/Count ${pages.len()}/Kids[$kids]")
+}
+
+/// A page of text, with its first line some way above the rest.
+priv fn topped(top: str, gap: u32, of: str) -> str {
+    let s = put("F", 10, 20, 380, top)
+    for i in 0..14u32 { s = "$s${put("F", 10, 20, 380 - gap - i * 12, "$of $i of text that goes on")}" }
+    s
+}
+
+test "the first line of a page is set aside only where other pages have a header as high" {
+    // The third page starts with a line of text before some space, where the others have none.
+    let d = seen(sheets([topped("one way", 12, "apples"), topped("another way", 12, "pears"), topped("the end of a thought", 30, "plums"), topped("more of it", 12, "cherries")]))
+    assert d.running.is_empty() && d.text.contains("the end of a thought")
+    let d = seen(sheets([topped("Apples", 30, "apples"), topped("Pears", 30, "pears"), topped("Plums", 30, "plums"), topped("Cherries", 30, "cherries")]))
+    assert d.running.len() == 4 && !d.text.contains("Plums")
+}
+
+test "years over the columns of a table are no page numbers" {
+    let pages: Vec<str> = []
+    let p: u32 = 0
+    for of in ["apples", "pears", "plums", "cherries"] {
+        let s = put("F", 10, 190, 12, "${p + 7}")
+        s = "$s${across(385, [(20, "Sales of $of"), (200, "2024"), (280, "2023")])}"
+        for i in 0..14u32 { s = "$s${across(373 - i * 12, [(20, "$of $i"), (200, "1$p$i"), (280, "2$p$i")])}" }
+        pages.push(s)
+        p += 1
+    }
+    let d = seen(sheets(pages))
+    let aside = ""
+    for r in d.running { aside = "$aside ${r.text}" }
+    assert aside == " 7 8 9 10"
+    assert d.text.starts_with("| Sales of apples | 2024 | 2023 |\n")
+}
+
 test "columns are read from left to right" {
     let right = ""
     let left = ""
@@ -300,8 +414,8 @@ test "a turned page has its places as it is shown" {
     }
 }
 
-/// Traps if the work grows with the square of the page: 2,000 rows take 83 million steps, and 4,000 take 163 million.
-@budget(max_steps: 120_000_000)
+/// Traps if the work grows with the square of the page: 2,000 rows take 120 million steps, and 4,000 take 240 million.
+@budget(max_steps: 160_000_000)
 priv fn bounded_seen(src: str) -> docread.model.Document { seen(src) }
 
 test "pages made to look like endless tables come to an end" {
