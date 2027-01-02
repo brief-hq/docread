@@ -291,10 +291,10 @@ function packFound(lines) {
   const all = new Uint8Array(texts.reduce((sum, text) => sum + 28 + text.length, 0));
   const view = new DataView(all.buffer);
   let at = 0;
-  lines.forEach(({ page, box, turn }, i) => {
+  lines.forEach(({ page, box, turn, faint }, i) => {
     view.setUint32(at, whole(page, 'The page of a found line', 2 ** 32 - 1), true);
     box.forEach((value, k) => view.setFloat32(at + 4 + 4 * k, value, true));
-    view.setUint32(at + 20, whole(turn ?? 0, 'The turn of a found line', 3), true);
+    view.setUint32(at + 20, whole(turn ?? 0, 'The turn of a found line', 3) + (faint ? 4 : 0), true);
     view.setUint32(at + 24, texts[i].length, true);
     all.set(texts[i], at + 28);
     at += 28 + texts[i].length;

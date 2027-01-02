@@ -439,8 +439,7 @@ priv fn run_form(mut doc: Doc, mut fonts: FontSet, name: str, res: Dict, st: Sta
         if out.rich && !mark.off && !doc.turned_off(dict.at("OC")) {
             add_picture(!(dict.has("SMask") || dict.has("Mask") || dict.has("ImageMask") || dict.has("SMaskInData")), st, mut out)
             if out.pictures.len() < MAX_PICTURES && !st.fill.clear {
-                doc.keep(200 + dict.keys.len() * 60)
-                out.pictures.push(Drawn { dict, at, id, ctm: st.ctm, clip: st.clip, ink: st.fill.rgb })
+                out.pictures.push(Drawn { id, over: out.fills.len(), ctm: st.ctm, clip: st.clip, ink: st.fill.rgb })
             }
         }
         return

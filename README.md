@@ -87,6 +87,22 @@ file that needs more is refused as `damaged`.
 **Try it:** https://brief-hq.github.io/docread/demo/. Drop in a file to see what an AI would read in it, where each line came
 from, and what is hidden. The file stays in the browser: the page is not allowed to talk to any other server.
 
+### Scanned pages
+
+docread does not read pictures of text, but it works with a program that does. It says which pages of a PDF are only
+pictures, hands out those pictures with their places on the page, and takes the lines that were read from them:
+
+```js
+const found = [];
+for (const page of docread.scanned(bytes)) {            // [3, 4, 9]
+  found.push(...reader.page(docread.scan(bytes, page), page));
+}
+const { markdown } = docread.read(bytes, { found });     // the lines are in the Markdown, each with its place
+```
+
+Limit how many pages you read: a small file can have thousands. Any reader works that gives `{ page, text, box, turn }`. The lines go through the same steps as the text of the file, so
+paragraphs and tables are put together from them too. What `scan` gives is described in `docread/pdf/scan.blood`.
+
 From Blood:
 
 ```sh

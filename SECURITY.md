@@ -25,6 +25,11 @@ anybody could see it:
   letters piled on one spot; text under several pieces that cover it together, under curves or boxes at an angle, or under a
   picture that fills half the page or more; layers that depend on usage or on an expression; white form fields; and a font
   whose own list of characters lies about what it draws.
+- **Scanned pages** (`scanned`, `scan` and `found`): pictures that only a blend mode, a soft mask of the page or a curved
+  clip hides; and letters inside a picture that are small or in a grey that the OCR program still tells apart. A page is not
+  listed by `scanned` if it has more than a little text of its own, if its picture is part of the page's own instructions
+  (an inline picture), or if its picture covers less than 40% of it. Text that only such a picture shows is then missing,
+  without a notice.
 - **Word:** white text in a box without a fill, colours from the conditional part of a table style, patterns as
   background, squeezed or raised characters, and text pushed off the page by indents or frames.
 - **RTF:** hidden table rows, squeezed text, and indents that lead off the page.

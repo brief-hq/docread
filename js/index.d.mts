@@ -82,6 +82,8 @@ export interface Found {
   box: [number, number, number, number];
   /** Quarter turns against the clock from text that runs to the right. */
   turn?: 0 | 1 | 2 | 3;
+  /** Its letters are hardly darker or lighter than what is behind them. It is listed as hidden. */
+  faint?: boolean;
 }
 
 export interface Options {
