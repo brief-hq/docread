@@ -127,7 +127,7 @@ function drawText(doc) {
     return link(box, () => doc.locate(b.start, b.end));
   });
   if (doc.blocks.length > SHOWN) parts.push(make('p', 'empty', `The first ${SHOWN} of ${doc.blocks.length} pieces are shown.`));
-  if (!parts.length) parts.push(make('p', 'empty', doc.scannedPages ? 'This file is a scan: its pages are pictures, so there is no text to read.' : 'There is no text in this file.'));
+  if (!parts.length) parts.push(make('p', 'empty', doc.scannedPages ? 'This file is a scan: its pages are pictures. docread can have them read by scanread, but this page does not do that.' : 'There is no text in this file.'));
   $('text').replaceChildren(...parts);
 }
 

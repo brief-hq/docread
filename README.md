@@ -8,6 +8,7 @@ see listed apart. Written in [Blood](https://blood-lang.org), runs as WebAssembl
 | | Reads |
 |---|---|
 | PDF | all versions, also those locked only against printing or copying |
+| Scanned PDFs | together with [scanread](https://github.com/brief-hq/scanread), which reads the pictures |
 | Word | `.docx`, `.docm`, `.dotx`, and `.doc` from Word 6 (1993) on |
 | Excel | `.xlsx`, `.xlsm`, `.xlsb`, and `.xls` from Excel 2 (1987) on |
 | PowerPoint | `.pptx`, `.pptm`, and `.ppt` from PowerPoint 95 on |
@@ -90,19 +91,26 @@ from, and what is hidden. The file stays in the browser: the page is not allowed
 ### Scanned pages
 
 docread does not read pictures of text, but it works with a program that does, such as
-[scanread](https://github.com/brief-hq/scanread). It says which pages of a PDF are only
-pictures, hands out those pictures with their places on the page, and takes the lines that were read from them:
+[scanread](https://github.com/brief-hq/scanread) (1.2 MB with Brotli). It says which pages of a PDF are only pictures, hands out
+those pictures with their places on the page, and takes the lines that were read from them:
 
 ```js
+import { load as loadScanread } from './scanread/js/index.mjs';
+
+const scanread = await loadScanread();
 const found = [];
 for (const page of docread.scanned(bytes)) {            // [3, 4, 9]
-  found.push(...reader.page(docread.scan(bytes, page), page));
+  found.push(...scanread.page(docread.scan(bytes, page), page));
 }
-const { markdown } = docread.read(bytes, { found });     // the lines are in the Markdown, each with its place
+const { markdown, leftOut } = docread.read(bytes, { found });   // the lines are in the Markdown, each with its place
 ```
 
-Limit how many pages you read: a small file can have thousands. Any reader works that gives `{ page, text, box, turn }`. The
-lines go through the same steps as the text of the file, so paragraphs and tables are put together from them too. What `scan` gives is described in `docread/pdf/scan.blood`.
+The lines go through the same steps as the text of the file, so paragraphs and tables are put together from them too. Lines that a
+person would hardly see are listed in `hidden`, and `leftOut` is true if a page shows more than could be read. A page takes one to a
+few seconds, and a small file can have thousands, so limit how many you read.
+
+Any reader works that gives `{ page, text, box, turn }`, and if it can, `faint` and `partial`. What `scan` gives is described in
+`docread/pdf/scan.blood`.
 
 From Blood:
 
@@ -113,11 +121,14 @@ blood pkg add github:brief-hq/docread@v0.4.0 --path docread
 Then `docread.read(data, docread.Limits {})` and `docread.text(data, docread.Limits {})`, or one format on its own, such as
 `docread.pdf` or `docread.mail`.
 
-**Coming from 0.2:** nothing to change. Word comments, charts, picture descriptions, links and page headers that 0.2 left out
+**Coming from 0.3:** nothing to change. New are `scanned`, `scan` and the option `found`, for scanned pages.
+
+**Coming from 0.2:** nothing to change either. Word comments, charts, picture descriptions, links and page headers that 0.2 left out
 are now there, deleted text has its own reason (`deleted`), and the limit on text counts what each cell costs.
 
-**Goes with** [passages](https://github.com/brief-hq/passages), which cuts the Markdown for search and says what changed between
-two versions, and [verbatim](https://github.com/brief-hq/verbatim), which checks that what an AI quotes is really there.
+**Goes with** [scanread](https://github.com/brief-hq/scanread), which reads scanned pages,
+[passages](https://github.com/brief-hq/passages), which cuts the Markdown for search and says what changed between two versions,
+and [verbatim](https://github.com/brief-hq/verbatim), which checks that what an AI quotes is really there.
 
 ## Build and test
 
@@ -204,7 +215,8 @@ These formats are a usual way to attack a program, so a file is taken to be host
 - **Tested by breaking files.** Before version 0.3, files of every kind were damaged 3.6 million times. None crashed the
   reader. Two reviews then attacked it on purpose, and found small files that crashed it or kept it busy for minutes, and ways to
   hide text or to forge a link. What they found is fixed, or listed in `SECURITY.md`. Of the files made to be slow, none of up
-  to 1 MB now takes more than about 2.5 seconds; larger ones can take 5. The code for scanned pages, new in 0.4, was attacked in three more rounds.
+  to 1 MB now takes more than about 2.5 seconds; larger ones can take 5. The code for scanned pages, new in 0.4, was attacked in three more
+  rounds.
 
 ## What it does not do
 

@@ -27,9 +27,9 @@ anybody could see it:
   whose own list of characters lies about what it draws.
 - **Scanned pages** (`scanned`, `scan` and `found`): pictures that only a blend mode, a soft mask of the page, a curved clip or
   a colour program (Lab, ICC, several inks, PostScript) hides; and letters inside a picture that are small or in a grey that
-  the OCR program still tells apart, or that share a line with more black ones. A page is not listed by `scanned` if it has more than a little text of its own, if its
-  picture is part of the page's own instructions (an inline picture), or if its picture covers less than 40% of it. Text that
-  only such a picture shows is then missing, without a notice. Letters drawn as shapes are missing as well.
+  the OCR program still tells apart, or that share a line with more black ones. A page is not listed by `scanned` if it has more
+  than a little text of its own, if its picture is part of the page's own instructions (an inline picture), or if its picture
+  covers less than 40% of it. Text that only such a picture shows is then missing, without a notice. Letters drawn as shapes are missing as well.
 - **Word:** white text in a box without a fill, colours from the conditional part of a table style, patterns as
   background, squeezed or raised characters, and text pushed off the page by indents or frames.
 - **RTF:** hidden table rows, squeezed text, and indents that lead off the page.
