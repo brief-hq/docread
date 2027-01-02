@@ -26,9 +26,28 @@ pub struct Line {
 const SPACE_EM: f64 = 0.16
 
 /// A gap this wide may be one between columns.
-priv const CUT_EM: f64 = 0.8
+const CUT_EM: f64 = 0.8
 /// The same after a list mark or a section number.
 priv const MARK_EM: f64 = 1.5
+
+/// A gap this wide is one between columns where the page has a space between all words.
+priv const JUMP_EM: f64 = 0.2
+
+/// Whether there is a space at the end of `a` or the start of `b`.
+priv fn touches_space(page: PageText, a: Span, b: Span) -> bool {
+    a.to > a.from && page.bytes[a.to - 1] == ' ' || b.to > b.from && page.bytes[b.from] == ' '
+}
+
+/// Whether words are parted by spaces that are shown, and not by moving on. Then text that does move on starts something new.
+priv fn shows_spaces(page: PageText, spans: Vec<Span>) -> bool {
+    let moves: u64 = 0
+    for i in 1..spans.len() {
+        let (a, b) = (spans[i - 1], spans[i])
+        let gap = b.u0 - a.u1
+        if a.turn == b.turn && gap > b.size * SPACE_EM && gap < b.size * 0.45 && (a.v - b.v).abs() < b.size * 0.1 && !touches_space(page, a, b) { moves += 1 }
+    }
+    page.blanks.len() > 20 && moves * 20 < page.blanks.len()
+}
 
 /// Joins a page's spans into lines, keeping the order the page draws them in.
 pub fn page_lines(page: PageText) -> Vec<Line> { cut_lines(page, page.spans, false) }
@@ -37,6 +56,7 @@ pub fn page_lines(page: PageText) -> Vec<Line> { cut_lines(page, page.spans, fal
 pub fn cut_lines(page: PageText, spans: Vec<Span>, cut: bool) -> Vec<Line> {
     let out: Vec<Line> = []
     let n = spans.len()
+    let least = if cut && shows_spaces(page, spans) { JUMP_EM } else { CUT_EM }
     let i: u64 = 0
     while i < n {
         let base = spans[i]
@@ -46,7 +66,7 @@ pub fn cut_lines(page: PageText, spans: Vec<Span>, cut: bool) -> Vec<Line> {
             if spans[j].size > base.size * 1.05 { base = spans[j] }
             j += 1
         }
-        push_line(page, spans, i, j, base, cut, mut out)
+        push_line(page, spans, i, j, base, cut, least, mut out)
         i = j
     }
     out
@@ -100,7 +120,7 @@ fn ascending(keys: Vec<f64>) -> Vec<u64> {
 
 fn sorted(v: Vec<f64>) -> Vec<f64> { [v[i] for i in ascending(v)] }
 
-priv fn push_line(page: PageText, spans: Vec<Span>, from: u64, to: u64, base: Span, cut: bool, mut out: Vec<Line>) {
+priv fn push_line(page: PageText, spans: Vec<Span>, from: u64, to: u64, base: Span, cut: bool, least: f64, mut out: Vec<Line>) {
     let row: Vec<Span> = []
     let ordered = true
     for i in from..to {
@@ -120,6 +140,7 @@ priv fn push_line(page: PageText, spans: Vec<Span>, from: u64, to: u64, base: Sp
         if piece.len() > 0 && s.u0 > end {
             let em = std.f64.min(s.size, piece[piece.len() - 1].size)
             let wide = if only_mark(page, piece) { MARK_EM } else { CUT_EM }
+            let wide = if least < CUT_EM && !touches_space(page, piece[piece.len() - 1], s) { std.f64.min(wide, if wide > CUT_EM { CUT_EM } else { least }) } else { wide }
             if s.u0 - end > em * wide && !(s.mono && piece[piece.len() - 1].mono) || walled(page, base, end, s.u0) {
                 push_piece(page, piece, base, from, mut out)
                 piece.clear()
@@ -167,6 +188,7 @@ priv fn push_piece(page: PageText, row: Vec<Span>, base: Span, number: u64, mut 
     // The line's size is that of most of its characters.
     let best: u64 = 0
     let size = base.size
+    let x0 = row[0].u0
     let x1 = row[0].u1
     let columns = false
     let gaps: Vec<(f64, f64)> = []
@@ -203,7 +225,7 @@ priv fn push_piece(page: PageText, row: Vec<Span>, base: Span, number: u64, mut 
                 gaps[gaps.len() - 1].1 = s.u0
             }
         }
-        if page.rich { find_gaps(page, s, spaced || text.is_empty(), mut gaps) }
+        if page.rich { find_gaps(page, s, spaced || text.is_empty(), mut x0, mut gaps) }
         if page.rich {
             let from = solid
             for c in bytes { if c != ' ' { solid += 1 } }
@@ -227,9 +249,10 @@ priv fn push_piece(page: PageText, row: Vec<Span>, base: Span, number: u64, mut 
     let clean = if mono { std.text.from_utf8_lossy(std.bytes.trim_ascii(text)) } else { squeeze(text) }
     let spaces: u64 = 0
     if page.rich { for i in 0..clean.len() { if clean.byte(i) == ' ' { spaces += 1 } } }
+    if mono { x0 = row[0].u0 + lead * size * 0.6 } else if gaps.len() == spaces + 1 && gaps[spaces].1 > x1 - 0.1 { x1 = gaps[spaces].0 }
     gaps.truncate(spaces)
     if right || mono || gaps.len() < spaces { gaps.clear() }
-    out.push(Line { text: clean, x0: row[0].u0 + lead * size * 0.6, x1, y: base.v, size, turn: base.turn, bold, slant, mono, columns, row: number, gaps, styles: [] })
+    out.push(Line { text: clean, x0, x1, y: base.v, size, turn: base.turn, bold, slant, mono, columns, row: number, gaps, styles: [] })
     if right || mono || !page.rich { return }
     let n = out.len() - 1
     out[n].styles = place_styles(out[n].text, marked)
@@ -295,7 +318,8 @@ priv fn add_links(links: Vec<([f64; 4], str)>, mut l: Line) {
 }
 
 /// Adds the spaces inside a span. One that follows another makes that one wider; `joined` says whether the first one does.
-priv fn find_gaps(page: PageText, s: Span, joined: bool, mut gaps: Vec<(f64, f64)>) {
+/// Those in front of a line move its start.
+priv fn find_gaps(page: PageText, s: Span, joined: bool, mut start: f64, mut gaps: Vec<(f64, f64)>) {
     let lo: u64 = 0
     let hi = page.blanks.len()
     while lo < hi {
@@ -306,9 +330,8 @@ priv fn find_gaps(page: PageText, s: Span, joined: bool, mut gaps: Vec<(f64, f64
     let joined = joined
     while lo < page.blanks.len() && page.blanks[lo].0 < s.to {
         let (at, a, b) = page.blanks[lo]
-        // Spaces in front of a line are not in its text.
         if at == next && joined {
-            if gaps.len() > 0 { gaps[gaps.len() - 1].1 = b }
+            if gaps.len() > 0 { gaps[gaps.len() - 1].1 = b } else { start = b }
         } else {
             gaps.push((a, b))
         }

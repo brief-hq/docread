@@ -18,6 +18,11 @@ const C={
  'one line of styles':n=>pdf('BT 10 10 Td '+rep(n/2,r=>'/F 1.2 Tf (abc) Tj /B 1.2 Tf (def) Tj ')+'ET'),
  'numbers down the side':n=>pdf(rep(n/2,r=>at(5,99990-r*(199000/n),r+1,3)+at(20,99990-r*(199000/n),'some words here',4))),
  'rules':n=>pdf(rep(Math.min(2990,n),i=>`${i*3%9000} ${i*7%9000} m ${i*3%9000+300} ${i*7%9000} l `)+'S '+rep(n,r=>at(10,9990-r*(9900/n),'abc',4))),
+ 'small tables':n=>pdf(rep(n/8,t=>rep(4,r=>at(10,99990-(t*9+r)*(99000/(n/8*9)),'word',2)+at(200,99990-(t*9+r)*(99000/(n/8*9)),'12',2)))),
+ 'wrapped cells':n=>pdf(rep(n/9,r=>rep(3,c=>rep(3,k=>at(10+c*300,99990-(r*3.5+k)*(99000/(n/9*3.5)),'some words',2))))),
+ 'rules between rows':n=>pdf(rep(Math.min(2990,n),i=>`10 ${99990-i*(99000/Math.min(2990,n))} m 900 ${99990-i*(99000/Math.min(2990,n))} l `)+'S '+rep(n/3,r=>rep(3,c=>at(10+c*300,99985-r*(99000/(n/3)),'cell',2)))),
+ 'numbers at the top':n=>pdf(rep(n,i=>at(i%3000*30,99990-Math.floor(i/3000)*3,i%9999,2))),
+ 'pieces that step':n=>pdf(rep(n/3,r=>rep(3,c=>at(10+c*300+r%97*3,99990-r*(99000/(n/3)),'cell '+r%7,2)))),
  'margin text':n=>pdf(rep(n,i=>`BT /F 4 Tf 0 1 -1 0 ${i%40} ${i*(99000/n)} Tm (ab) Tj ET\n`)+rep(n,r=>at(200,99990-r*(99000/n),'see here',4))),
 };
 function run(d,name,more){let c=1<<20;for(;;){const x=new WebAssembly.Instance(m,{}).exports;const p=x.blood_alloc(d.length,1)>>>0;new Uint8Array(x.memory.buffer,p,d.length).set(d);const o=x.blood_alloc(c,1)>>>0;const t=performance.now();let q;try{q=x[name](p,d.length,...more,o,c)}catch(e){return'TRAP '+(process.env.TRACE?e.stack:e.message)}if(q<-100){c=-100-q;continue}return(q<0?'E'+q+' ':'')+(performance.now()-t).toFixed(0)+'ms/'+(x.memory.buffer.byteLength/1048576).toFixed(0)+'MB'}}
