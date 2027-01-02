@@ -44,7 +44,7 @@ export interface Notes {
   unknownCharacters: number;
   /** Reading stopped at a limit, so the end is missing. */
   truncated: boolean;
-  /** Something readable was left out: a damaged part or an embedded file, and for `text` of Word files also charts. */
+  /** Something readable was left out: a damaged part, an embedded file or part of a scanned page, and for `text` of Word files also charts. */
   leftOut: boolean;
 }
 
@@ -84,6 +84,8 @@ export interface Found {
   turn?: 0 | 1 | 2 | 3;
   /** Its letters are hardly darker or lighter than what is behind them. It is listed as hidden. */
   faint?: boolean;
+  /** The page shows more than could be read, or something that may hide the line. It sets `leftOut`. */
+  partial?: boolean;
 }
 
 export interface Options {

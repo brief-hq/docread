@@ -15,6 +15,8 @@ pub struct Found {
     pub turn: u8 = 0
     /// Its letters are hardly darker or lighter than what is behind them.
     pub faint: bool = false
+    /// The page shows more than could be read. This may also have hidden the line.
+    pub partial: bool = false
 }
 
 /// How the samples of a picture are stored.
@@ -106,6 +108,8 @@ priv fn is_scan(p: PageText) -> bool {
 
 /// Stands for no picture, and for no colour.
 priv const NONE: u64 = 0xFFFF_FFFF
+/// Stands for a picture that is drawn but could not be handed out.
+priv const LOST: u64 = 0xFFFF_FFFE
 
 /// A picture that is drawn: whether as a stencil, its number in the package, and how much shows of it (see `scan`).
 @derive(Copy)
@@ -125,7 +129,8 @@ priv struct Package {
 ///
 /// The lowest layer comes first. Each has six measures that take a place in its picture, from 0 to 1 to the right and down, to points from the
 /// upper left corner of the page; the left, top, right and bottom of what shows of it; a colour as 0xRRGGBB for a stencil, and for a layer
-/// that has this colour all over, else 0xFFFFFFFF; the number of its picture, from 0 on, or 0xFFFFFFFF if it is all of one colour; and how much
+/// that has this colour all over, else 0xFFFFFFFF; the number of its picture, from 0 on, or 0xFFFFFFFF if it is all of one colour,
+/// or 0xFFFFFFFE if it could not be handed out; and how much
 /// shows of it: 0 and 0 for everything, or 1 and the number of a picture that says so by its brightness, or 2 and that of a stencil.
 ///
 /// A picture is its codec (0 plain, 1 JPEG, 2 JPEG 2000, 3 JBIG2, 4 fax), width, height, bits of a sample, samples of a pixel; 1 if the samples
@@ -141,30 +146,39 @@ pub fn scan(data: [u8], number: u64) -> Option<Vec<u8>> fails { Error } {
     let (crop, count) = (p.crop, 0u64)
     let layers: Vec<u8> = []
     let package = Package { known: Map.new(), count: 0, bytes: [] }
+    let lost = p.pictures.len() >= MAX_PICTURES
     let painted = if p.pictures.is_empty() { 0 } else { p.pictures[0].over }
     for i in 0..p.pictures.len() {
         let d = p.pictures[i]
         let k = package.add_drawn(mut doc, d.id)
-        if k.number != NONE {
-            // Pictures have their first row at the top, at 1 on their own scale.
-            let m = d.ctm
-            for v in [m.a, 0.0 - m.b, 0.0 - m.c, m.d, m.c + m.e - crop[0], crop[3] - m.d - m.f] { push_measure(v, mut layers) }
-            for v in [d.clip[0] - crop[0], crop[3] - d.clip[3], d.clip[2] - crop[0], crop[3] - d.clip[1]] { push_measure(v, mut layers) }
-            push_number(if !k.stencil { NONE } else if d.ink == NO_INK { 0 } else { d.ink.to_u64() }, mut layers)
-            for n in [k.number, k.cover.0, k.cover.1] { push_number(n, mut layers) }
-            count += 1
-        }
+        // Pictures have their first row at the top, at 1 on their own scale.
+        let m = d.ctm
+        for v in [m.a, 0.0 - m.b, 0.0 - m.c, m.d, m.c + m.e - crop[0], crop[3] - m.d - m.f] { push_measure(v, mut layers) }
+        for v in [d.clip[0] - crop[0], crop[3] - d.clip[3], d.clip[2] - crop[0], crop[3] - d.clip[1]] { push_measure(v, mut layers) }
+        push_number(if !k.stencil { NONE } else if d.ink == NO_INK { 0 } else { d.ink.to_u64() }, mut layers)
+        for n in [std.num.min(k.number, LOST), k.cover.0, k.cover.1] { push_number(n, mut layers) }
+        count += 1
         // What is painted over a picture hides it.
         let next = if i + 1 < p.pictures.len() { p.pictures[i + 1].over } else { p.fills.len() }
         while painted < next {
             let f = p.fills[painted]
             painted += 1
-            if f.picture || f.ink == NO_INK || !(f.cover is .All) || count >= 2 * MAX_PICTURES { continue }
+            if f.picture || f.ink == NO_INK || !(f.cover is .All) { continue }
+            if count >= 2 * MAX_PICTURES {
+                lost = true
+                continue
+            }
             let a = [f.area[0] - crop[0], crop[3] - f.area[3], f.area[2] - crop[0], crop[3] - f.area[1]]
             for v in [a[2] - a[0], 0.0, 0.0, a[3] - a[1], a[0], a[1], a[0], a[1], a[2], a[3]] { push_measure(v, mut layers) }
             for n in [f.ink.to_u64(), NONE, 0, 0] { push_number(n, mut layers) }
             count += 1
         }
+    }
+    if lost {
+        let (w, h) = (crop[2] - crop[0], crop[3] - crop[1])
+        for v in [w, 0.0, 0.0, h, 0.0, 0.0, 0.0, 0.0, w, h] { push_measure(v, mut layers) }
+        for n in [NONE, LOST, 0, 0] { push_number(n, mut layers) }
+        count += 1
     }
     let out: Vec<u8> = Vec.with_capacity(20 + layers.len() + package.bytes.len())
     out.push_str("scan")
@@ -188,7 +202,7 @@ priv fn Package.add_drawn(mut p: Package, mut doc: Doc, id: u64) -> Known {
             for (key, kind) in [("SMask", 1u64), ("Mask", 2)] {
                 if k.cover.0 == 0 && doc.get(dict, key) is .Stream { dict: d, at, id } {
                     let number = p.add(mut doc, d, at, id, kind == 2)
-                    if number != NONE { k.cover = (kind, number) }
+                    k.cover = (kind, std.num.min(number, LOST))
                 }
             }
         }
@@ -267,15 +281,23 @@ priv fn Doc.picture(mut doc: Doc, dict: Dict, at: u64, id: u64, stencil: bool, m
     doc.keep(bytes.len())
     let bits = if stencil || codec is .Jbig2 || codec is .Fax { .. } { 1 } else { doc.get(dict, "BitsPerComponent").uint() ?? 8 }
     let p = Picture { codec, width, height, bits, parts: 1, flipped: false, veiled: false, key: [], palette: [], common: [], bytes }
-    if !stencil && !(codec is .Jpeg) && !(codec is .Jpeg2000) {
+    // These say themselves how many samples a pixel has.
+    let own = codec is .Jpeg || codec is .Jpeg2000
+    if !stencil {
         let space = doc.get(dict, "ColorSpace")
         if space is .Name(n) && space_parts(mut doc, space) == 0 { space = doc.resolve(dict.at("ColorSpace")) }
         p.parts = match space_parts(mut doc, space) {
-            0 => return .None,
+            0 => {
+                if !own { return .None }
+                1
+            }
             LAB => 3,
             // How strong the ink is, so that none of it is 0.
             TINTS => {
-                p.flipped = true
+                if doc.looks_the_same(space) { return .Some(Picture { codec: .Plain, width: 1, height: 1, bits: 8, bytes: [255], ..p }) }
+                let .Arr(a) = space else { return .None }
+                // JPEG programs already take several inks for colours.
+                p.flipped = !own || doc.resolve(a[0]) is .Name("Separation")
                 1
             }
             NUMBERED => {
@@ -288,14 +310,16 @@ priv fn Doc.picture(mut doc: Doc, dict: Dict, at: u64, id: u64, stencil: bool, m
     let inks = codec is .Jpeg && !stencil && space_parts(mut doc, doc.get(dict, "ColorSpace")) == 4
     if doc.get(dict, "Decode") is .Arr(d) {
         let ends = [o.num() ?? 0.0 for o in d]
-        let most = if p.palette.is_empty() { 1.0 } else { ((1u64 << std.num.min(bits, 16)) - 1).to_f64() }
+        if !p.palette.is_empty() && ends.len() > 1 {
+            p.palette = renumbered(p.palette, ends[0], ends[1], (1u64 << std.num.min(bits, 8)) - 1)
+            ends = []
+        }
         if ends.len() > 1 && ends[0] > ends[1] { p.flipped = !p.flipped }
         // If no sample makes a difference, the picture has one colour.
         let flat = ends.len() > 1 && !stencil
-        for i in 0..ends.len() / 2 { flat = flat && (ends[2 * i] - ends[2 * i + 1]).abs() < most * 0.06 }
+        for i in 0..ends.len() / 2 { flat = flat && (ends[2 * i] - ends[2 * i + 1]).abs() < 0.06 }
         if flat {
-            let level = std.f64.clamp(ends[0], 0.0, 255.0)
-            let n = if !p.palette.is_empty() { level.to_u8() } else { (std.f64.min(level, 1.0) * 255.0).to_u8() }
+            let n = (std.f64.clamp(ends[0], 0.0, 1.0) * 255.0).to_u8()
             return .Some(Picture { codec: .Plain, width: 1, height: 1, bits: 8, parts: 1, flipped: inks || p.parts == 4, bytes: [n], ..p })
         }
     }
@@ -308,6 +332,41 @@ priv fn Doc.picture(mut doc: Doc, dict: Dict, at: u64, id: u64, stencil: bool, m
     .Some(p)
 }
 
+/// The colours in the order of the samples, where the lowest sample stands for colour `first` and the highest, `most`, for `last`.
+priv fn renumbered(palette: Vec<u8>, first: f64, last: f64, most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..most + 1 {
+        let at = std.f64.clamp(first + (last - first) * i.to_f64() / most.to_f64(), 0.0, 255.0).round().to_u64() * 3
+        for k in at..at + 3 { out.push(if k < palette.len() { palette[k] } else { 0 }) }
+    }
+    out
+}
+
+/// Whether the ink that is the colour space `o` cannot be seen, however strong it is. Programs are not run to find out.
+priv fn Doc.looks_the_same(mut doc: Doc, o: Obj) -> bool {
+    let .Arr(a) = o else { return false }
+    if a.len() < 4 { return false }
+    let how = doc.resolve(a[3])
+    let d = how.clone().to_dict()
+    match doc.get(d, "FunctionType").uint() ?? 9 {
+        2 => {
+            let (none, full) = (doc.get(d, "C0"), doc.get(d, "C1"))
+            let (.Arr(x), .Arr(y)) = (none, full) else { return false }
+            for i in 0..std.num.min(x.len(), y.len()) { if ((doc.resolve(x[i]).num() ?? 0.0) - (doc.resolve(y[i]).num() ?? 1.0)).abs() > 0.06 { return false } }
+            x.len() > 0 && x.len() == y.len()
+        }
+        0 => {
+            let parts = space_parts(mut doc, doc.resolve(a[2])).to_u64()
+            if doc.get(d, "BitsPerSample").uint() != .Some(8) || parts == 0 || parts > 4 { return false }
+            let .Stream { dict, at, id } = how else { return false }
+            let table = doc.stream_data(dict, at, id)
+            for i in parts..table.len() { if (table[i].to_i64() - table[i % parts].to_i64()).abs() > 15 { return false } }
+            table.len() > parts
+        }
+        _ => false,
+    }
+}
+
 /// Red, green and blue of the colours that the colour space `o` numbers.
 priv fn Doc.colours(mut doc: Doc, o: Obj) -> Vec<u8> {
     let kept: Vec<u32> = []
@@ -315,6 +374,12 @@ priv fn Doc.colours(mut doc: Doc, o: Obj) -> Vec<u8> {
     let out: Vec<u8> = []
     for c in kept { for shift in [16u32, 8, 0] { out.push((c >> shift & 255).to_u8()) } }
     out
+}
+
+/// Whether a page shows more than what was read.
+fn is_partial(found: Vec<Found>) -> bool {
+    for f in found { if f.partial { return true } }
+    false
 }
 
 /// The lines of each page, by their places in `found`. Page 0 is not one.

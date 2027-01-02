@@ -149,3 +149,42 @@ test "lines that nobody would see are listed as hidden, and none is lost to a bl
     assert r.document.text == "Seen here\n"
     assert r.document.hidden.len() == 3
 }
+
+/// How the picture with this dictionary and the samples "ab" is packed: reversed or not, and its colours.
+priv fn packed_as(more: str) -> (u64, u64, Vec<u8>) {
+    let m = Maker.new()
+    let x = m.stream("/Type/XObject/Subtype/Image/Width 2/Height 1/BitsPerComponent 8$more", "ab")
+    m.with_picture(x, "600 0 0 800 0 0 cm /X Do")
+    let s = packed(m, 1)
+    let at = pictures(s)
+    (nth(s, at + 1).to_u64(), nth(s, at + 5).to_u64(), s[4 + 4 * (at + 11)..4 + 4 * (at + 11) + nth(s, at + 10).to_u64()].to_vec())
+}
+
+test "numbered colours come in the order of the samples, in files of every kind" {
+    for kind in ["", "/Filter/DCTDecode", "/Filter/JPXDecode"] {
+        let (wide, flipped, colours) = packed_as("$kind/ColorSpace[/Indexed/DeviceGray 255<FF00FF80>]/Decode[3 0]")
+        assert wide == 2 && flipped == 0 && colours.len() == 768
+        // The lowest sample stands for the last of the four colours, and the highest for the first.
+        assert colours[0] == 0x80 && colours[765] == 0xFF
+    }
+}
+
+test "an ink that leaves no trace makes a picture of one colour" {
+    for kind in ["", "/Filter/DCTDecode", "/Filter/JPXDecode"] {
+        for (ends, wide) in [("/C0[1]/C1[1]", 1u64), ("/C0[1]/C1[0]", 2)] {
+            assert packed_as("$kind/ColorSpace[/Separation/Spot/DeviceGray<</FunctionType 2/Domain[0 1]/N 1$ends>>]").0 == wide
+        }
+    }
+}
+
+test "a picture that cannot be handed out is a layer all the same, and a line says if something is missing" {
+    let m = Maker.new()
+    m.with_picture(m.stream("/Type/XObject/Subtype/Image/Width 0/Height 1", "a"), "600 0 0 800 0 0 cm /X Do")
+    let s = packed(m, 1)
+    assert nth(s, 2) == 1 && layer(s, 0).1 == [NO, 0xFFFF_FFFE, 0, 0]
+    for partial in [false, true] {
+        let limits = Limits { found: [Found { partial, ..line("Seen", 200.0) }] }
+        let r = read(m.build(Shape {}), limits)?
+        assert (r.warnings.find { w => w is .LeftOut } is .Some(_)) == partial
+    }
+}

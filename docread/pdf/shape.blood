@@ -53,7 +53,7 @@ pub fn read(data: [u8], limits: Limits) -> Read fails { Error } {
     let doc = Doc.open(move copy)?
     let fonts = FontSet.new(move limits.cjk.clone())
     let pages = doc.pages()?
-    let more = doc.has_more()
+    let more = doc.has_more() || is_partial(limits.found)
     let warnings: Vec<Warning> = []
     let scanned: u64 = 0
     let size: u64 = 0

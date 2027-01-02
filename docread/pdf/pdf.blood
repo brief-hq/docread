@@ -45,7 +45,7 @@ pub fn text(data: [u8], limits: Limits) -> Text fails { Error } {
     let lines: Vec<Vec<Line>> = []
     let warnings: Vec<Warning> = []
     let scanned: u64 = 0
-    let left_out = doc.has_more()
+    let left_out = doc.has_more() || is_partial(limits.found)
     let size: u64 = 0
     let lines_of = by_page(limits.found, pages.len())
     for page in pages {

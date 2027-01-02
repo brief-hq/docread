@@ -181,7 +181,7 @@ pub fn answer_scan(data: [u8], page: u32, mut out: [u8]) -> i32 {
     answer_attachment(scan, mut out)
 }
 
-/// Lines that were read from pictures. For each: page, left, top, right, bottom (as floats), quarter turns (and 4 more if it is faint), length and text.
+/// Lines that were read from pictures. For each: page, left, top, right, bottom (as floats), quarter turns (and 4 more if it is faint, and 8 if the page shows more than was read), length and text.
 pub fn found(data: [u8]) -> Vec<pdf.Found> {
     let out: Vec<pdf.Found> = []
     let r = std.bytes.Reader.new(data)
@@ -194,7 +194,7 @@ priv fn next_found(mut r: std.bytes.Reader) -> Option<pdf.Found> {
     let (x0, y0, x1, y1) = (measure(mut r)?, measure(mut r)?, measure(mut r)?, measure(mut r)?)
     let way = r.u32_le()?
     let length = r.u32_le()?.to_u64()
-    .Some(pdf.Found { page, text: std.text.from_utf8_lossy(r.take(length)?), x0, y0, x1, y1, turn: (way & 3).to_u8(), faint: way & 4 > 0 })
+    .Some(pdf.Found { page, text: std.text.from_utf8_lossy(r.take(length)?), x0, y0, x1, y1, turn: (way & 3).to_u8(), faint: way & 4 > 0, partial: way & 8 > 0 })
 }
 
 priv fn measure(mut r: std.bytes.Reader) -> Option<f64> { .Some(std.f32.from_bits(r.u32_le()?).to_f64()) }
