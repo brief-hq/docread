@@ -23,16 +23,26 @@ const LINES = [[.09, .125, .1, .66], ...[.19, .225, .26, .295].map((y, i) => [y,
 const SECRET = [[.795, .815, .1, .84], [.835, .855, .1, .6]];
 const inside = (lines, u, v) => lines.some(([a, b, l, r]) => v > a && v < b && u > l && u < r);
 
+// The corner at the top right is folded over. Sizes are in heights of the sheet, which is .72 wide.
+const WIDE = .72, FOLD = .15;
+
 /** A sheet of paper with a beam at `beam` (0 top, 1 bottom) that shows what is written in the colour of the paper. */
 export function sheet(width, height, beam) {
-  const turn = -.13, c = Math.cos(turn), s = Math.sin(turn), h = height * .84, w = h * .72;
+  const turn = -.13, c = Math.cos(turn), s = Math.sin(turn), h = height * .84, w = h * WIDE;
   return (x, y) => {
     const a = x - width / 2, b = y - height / 2, u = (a * c + b * s) / w + .5, v = (b * c - a * s) / h + .5;
     const near = v - beam, glow = Math.exp(-near * near * 900);
-    if (u < 0 || u > 1 || v < 0 || v > 1) return glow > .1 && u > -.14 && u < 1.14 ? [0, glow * .55 * (1 - Math.max(-u, u - 1) / .14)] : null;
-    const fold = u + (1 - v) * .72 > 1.56;
-    if (fold && u - .86 + (.19 - v) * .72 > 0) return null;
-    const light = fold ? .28 : .94 - .5 * u * u - .32 * v + .05 * Math.sin(v * 9 + u * 4);
+    // How far from the right edge, and how far past the crease.
+    const right = (1 - u) * WIDE, past = (FOLD - right - v) * Math.SQRT1_2;
+    if (u < 0 || v < 0 || v > 1 || right < 0 || past > 0) {
+      const off = Math.max(-u, u - 1, v < FOLD ? past / WIDE : 0) / .14;
+      return glow > .1 && off < 1 ? [0, glow * .55 * (1 - off)] : null;
+    }
+    // The flap shows the back of the paper: bright at the crease, darker to its tip, with a shadow under it.
+    const out = Math.max(right, v) - FOLD;
+    if (out < 0) return past > -.005 ? [1, glow * .8] : [.98 + past * 3.6, glow * .8];
+    const shade = out < .03 && right < FOLD + .03 && v < FOLD + .03 ? .12 + .88 * (out / .03) ** 2 : 1;
+    const light = (.94 - .5 * u * u - .32 * v + .05 * Math.sin(v * 9 + u * 4)) * shade;
     if (inside(SECRET, u, v)) { const shown = beam > v ? Math.max(0, 1 - (beam - v) * .55) : glow; return [light, shown]; }
     return [inside(LINES, u, v) ? .05 : light, glow * .8];
   };
